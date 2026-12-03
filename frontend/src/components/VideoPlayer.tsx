@@ -111,6 +111,7 @@ function destroyMpegtsPlayer(player: MpegtsPlayer): void {
 export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const modeDropdownOpenRef = useRef(false);
 
   const [mode, setMode] = useState<PlayerModeOption>(
     stream.player_mode === "native" ? "native" : "mpegts",
@@ -136,6 +137,12 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
   useEffect(() => {
     setRestartError(null);
   }, [stream.id, stream.runtime_state]);
+
+  useEffect(() => {
+    if (!controlsVisible || stream.runtime_state !== "running") {
+      modeDropdownOpenRef.current = false;
+    }
+  }, [controlsVisible, stream.runtime_state]);
 
   const toggleFullscreen = useCallback(async () => {
     const container = containerRef.current;
@@ -349,7 +356,10 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
       const video = videoRef.current;
       const key = event.key;
       const targetElement = event.target instanceof HTMLElement ? event.target : null;
-      const comboboxExpanded = targetElement?.getAttribute("aria-expanded") === "true";
+      const dropdownExpanded =
+        modeDropdownOpenRef.current ||
+        targetElement?.getAttribute("data-expanded") === "true" ||
+        targetElement?.getAttribute("aria-expanded") === "true";
 
       if (event.keyCode === 413 || key === "MediaStop") {
         event.preventDefault();
@@ -412,15 +422,18 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
         return;
       }
 
-      if (key === "Escape" && !comboboxExpanded) {
+      if (key === "Escape") {
+        if (dropdownExpanded) {
+          return;
+        }
         event.preventDefault();
         setControlsVisible((prev) => !prev);
       }
     };
 
-    document.addEventListener("keydown", handleKeyDown);
+    document.addEventListener("keydown", handleKeyDown, true);
     return () => {
-      document.removeEventListener("keydown", handleKeyDown);
+      document.removeEventListener("keydown", handleKeyDown, true);
     };
   }, [onBack, toggleFullscreen]);
 
@@ -665,6 +678,12 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
                   if (value === "mpegts" || value === "native") {
                     setMode(value);
                   }
+                }}
+                onDropdownOpen={() => {
+                  modeDropdownOpenRef.current = true;
+                }}
+                onDropdownClose={() => {
+                  modeDropdownOpenRef.current = false;
                 }}
                 allowDeselect={false}
                 comboboxProps={{ transitionProps: { duration: 0 } }}

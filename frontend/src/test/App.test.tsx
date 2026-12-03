@@ -67,6 +67,7 @@ describe("App routing and state wiring", () => {
     vi.mocked(socketHook.useStreamsSocket).mockReturnValue({
       streams: [runningStream],
       connected: true,
+      initialized: true,
       error: null,
     });
   });
@@ -91,21 +92,38 @@ describe("App routing and state wiring", () => {
     await waitFor(() => expect(screen.getByTestId("player-controls")).toBeInTheDocument());
   });
 
-  it("shows loading state on /watch/:id while WS connects, then Stream not found when missing", async () => {
+  it("shows loading state on /watch/:id until initial snapshot arrives, then Stream not found when missing", async () => {
     const user = userEvent.setup();
     window.history.replaceState(null, "", "/watch/missing");
     vi.mocked(socketHook.useStreamsSocket).mockReturnValue({
       streams: [],
       connected: false,
+      initialized: false,
       error: null,
     });
 
     const { rerender } = renderApp();
     expect(screen.getByText(/loading stream/i)).toBeInTheDocument();
 
+    // Connected before initial snapshot arrives must still show Loading rather than flashing Stream not found.
     vi.mocked(socketHook.useStreamsSocket).mockReturnValue({
       streams: [],
       connected: true,
+      initialized: false,
+      error: null,
+    });
+    rerender(
+      <MantineProvider forceColorScheme="dark">
+        <App />
+      </MantineProvider>,
+    );
+    expect(screen.getByText(/loading stream/i)).toBeInTheDocument();
+    expect(screen.queryByText(/stream not found/i)).not.toBeInTheDocument();
+
+    vi.mocked(socketHook.useStreamsSocket).mockReturnValue({
+      streams: [],
+      connected: true,
+      initialized: true,
       error: null,
     });
     rerender(

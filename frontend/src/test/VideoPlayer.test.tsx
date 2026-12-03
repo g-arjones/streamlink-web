@@ -127,6 +127,23 @@ describe("VideoPlayer", () => {
     expect(screen.getByRole("button", { name: /controls/i })).toBeVisible();
   });
 
+  it("closes Playback mode dropdown on Escape without hiding player-controls", async () => {
+    const user = userEvent.setup();
+    renderPlayer();
+
+    const modeSelect = screen.getByRole("textbox", { name: /playback mode/i });
+    await user.click(modeSelect);
+    expect(modeSelect).toHaveAttribute("data-expanded", "true");
+
+    await user.keyboard("{Escape}");
+    expect(screen.getByTestId("player-controls")).toBeVisible();
+    expect(modeSelect).not.toHaveAttribute("data-expanded");
+
+    // Pressing Escape again when dropdown is closed hides controls normally.
+    await user.keyboard("{Escape}");
+    expect(screen.getByRole("button", { name: /controls/i })).toBeVisible();
+  });
+
   it("shows stopped overlay when stream becomes stopped over WebSocket and supports Restart and Back", async () => {
     const user = userEvent.setup();
     vi.mocked(api.startStream).mockResolvedValue(runningStream);

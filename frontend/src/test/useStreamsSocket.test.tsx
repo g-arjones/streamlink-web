@@ -45,15 +45,23 @@ describe("useStreamsSocket", () => {
     vi.useRealTimers();
   });
 
-  it("applies snapshot, stream_updated, and stream_deleted events", () => {
+  it("applies snapshot, stream_updated, and stream_deleted events and tracks initialized state", () => {
     const { result } = renderHook(() => useStreamsSocket());
     const ws = FakeWebSocket.instances[0];
 
+    expect(result.current.initialized).toBe(false);
+
     act(() => {
       ws.onopen?.();
+    });
+    expect(result.current.connected).toBe(true);
+    expect(result.current.initialized).toBe(false);
+
+    act(() => {
       ws.onmessage?.({ data: JSON.stringify({ type: "snapshot", streams: [sampleStream] }) });
     });
     expect(result.current.connected).toBe(true);
+    expect(result.current.initialized).toBe(true);
     expect(result.current.error).toBeNull();
     expect(result.current.streams).toHaveLength(1);
 
@@ -90,14 +98,17 @@ describe("useStreamsSocket", () => {
 
     act(() => {
       ws1.onopen?.();
+      ws1.onmessage?.({ data: JSON.stringify({ type: "snapshot", streams: [sampleStream] }) });
     });
     expect(result.current.connected).toBe(true);
+    expect(result.current.initialized).toBe(true);
 
     act(() => {
       ws1.onerror?.();
       ws1.onclose?.();
     });
     expect(result.current.connected).toBe(false);
+    expect(result.current.initialized).toBe(true);
     expect(result.current.error).toBeTruthy();
 
     act(() => {

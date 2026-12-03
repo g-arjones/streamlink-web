@@ -4,6 +4,7 @@ import type { StreamView, WsEvent } from "./types";
 export interface StreamsSocketState {
   streams: StreamView[];
   connected: boolean;
+  initialized: boolean;
   error: string | null;
 }
 
@@ -36,6 +37,7 @@ function applyWsEvent(prev: StreamView[], event: WsEvent): StreamView[] {
 export function useStreamsSocket(): StreamsSocketState {
   const [streams, setStreams] = useState<StreamView[]>([]);
   const [connected, setConnected] = useState(false);
+  const [initialized, setInitialized] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -53,7 +55,7 @@ export function useStreamsSocket(): StreamsSocketState {
       socket = ws;
 
       ws.onopen = () => {
-        if (disposed) {
+        if (disposed || socket !== ws) {
           return;
         }
         attempt = 0;
@@ -62,26 +64,29 @@ export function useStreamsSocket(): StreamsSocketState {
       };
 
       ws.onmessage = (messageEvent) => {
-        if (disposed) {
+        if (disposed || socket !== ws) {
           return;
         }
         try {
           const parsed = JSON.parse(String(messageEvent.data)) as WsEvent;
           setStreams((prev) => applyWsEvent(prev, parsed));
+          if (parsed.type === "snapshot") {
+            setInitialized(true);
+          }
         } catch {
           setError("Received malformed WebSocket payload");
         }
       };
 
       ws.onerror = () => {
-        if (disposed) {
+        if (disposed || socket !== ws) {
           return;
         }
         setError("WebSocket connection error");
       };
 
       ws.onclose = () => {
-        if (disposed) {
+        if (disposed || socket !== ws) {
           return;
         }
         setConnected(false);
@@ -109,5 +114,5 @@ export function useStreamsSocket(): StreamsSocketState {
     };
   }, []);
 
-  return { streams, connected, error };
+  return { streams, connected, initialized, error };
 }

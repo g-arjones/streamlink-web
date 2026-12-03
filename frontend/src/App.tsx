@@ -19,7 +19,7 @@ function parseWatchStreamId(pathname: string): string | null {
 }
 
 export function App() {
-  const { streams, connected } = useStreamsSocket();
+  const { streams, connected, initialized } = useStreamsSocket();
   const [lanUrls, setLanUrls] = useState<string[]>([]);
   const [watchStreamId, setWatchStreamId] = useState<string | null>(() =>
     parseWatchStreamId(window.location.pathname),
@@ -77,14 +77,14 @@ export function App() {
       <Center mih="100vh" p="xl">
         <Paper withBorder p="xl" radius="md" maw={460} w="100%">
           <Stack gap="md" align="center" ta="center">
-            {!connected ? (
+            {!initialized ? (
               <>
                 <Loader size="md" />
                 <Title order={2} size="h3">
                   Loading stream...
                 </Title>
                 <Text size="sm" c="dimmed">
-                  Connecting to server state...
+                  {connected ? "Waiting for stream state..." : "Connecting to server state..."}
                 </Text>
               </>
             ) : (
