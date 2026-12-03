@@ -748,3 +748,238 @@ def test_real_streamlink_client_discovers_bundled_wsl_plugin() -> None:
         "https://www.worldsurfleague.com/posts/562658/sample"
     )
     assert plugin_name == "worldsurfleague"
+
+
+def test_homepage_follows_live_featured_event_ignoring_content_feed_vod() -> None:
+    home_url = "https://www.worldsurfleague.com/"
+    live_post_url = (
+        "https://www.worldsurfleague.com/posts/563500/"
+        "its-on-day-2-of-the-bioglan-bells-beach-longboard-classic"
+    )
+    embed_url = (
+        "https://www.worldsurfleague.com/videoembed?"
+        "contentId=563500&isLive=1&providerCode=aws&providerVideoId=360000"
+    )
+    publish_url = (
+        "https://api.worldsurfleague.com/v1/video/publishpoint?"
+        "appKey=fmproduction&providerCode=aws&providerVideoId=360000"
+    )
+    hls_url = "https://cdn.example/bells_live.m3u8"
+
+    home_html = (
+        "<!DOCTYPE html><html><head>"
+        "<title>World Surf League - The global home of surfing</title>"
+        '<meta property="og:title" content="World Surf League - The global home of surfing">'
+        "</head><body>"
+        '<div class="featured-event-card" data-event="481" data-event-status="live">'
+        '<a class="live-intro-ctas-cta live-intro-ctas-cta--primary" '
+        'href="/posts/563500/its-on-day-2-of-the-bioglan-bells-beach-longboard-classic">'
+        "Watch Live</a>"
+        "</div>"
+        '<div class="video-item-player video-item-player--is-paused '
+        'video-item-player--is-content-feed proxy-img" '
+        'data-content-id="532688" data-provider-code="aws" '
+        'data-provider-video-id="vod-carissa" '
+        'data-embed-url="/videoembed?contentId=532688'
+        '&amp;providerCode=aws&amp;providerVideoId=vod-carissa" '
+        'data-video-title="Hawaii\'s Ambassador Of Aloha, Carissa Moore"></div>'
+        "</body></html>"
+    )
+    live_post_html = (
+        "<!DOCTYPE html><html><head>"
+        "<title>It's ON! Day 2 of the Bioglan Bells Beach Longboard Classic"
+        " | World Surf League</title>"
+        "</head><body>"
+        '<div class="video-item-player video-item-player--is-paused video-item-player--is-live" '
+        'data-content-id="563500" data-provider-code="aws" data-provider-video-id="360000" '
+        'data-embed-url="/videoembed?contentId=563500'
+        '&amp;isLive=1&amp;providerCode=aws&amp;providerVideoId=360000" '
+        'data-video-title=""></div>'
+        '<script>var d={"event_names":"Bioglan Bells Beach Longboard Classic"};</script>'
+        "</body></html>"
+    )
+    embed_html = _embed_html(
+        {
+            "publishPointUrl": publish_url,
+            "publishPointType": "aws",
+            "providerVideoId": "360000",
+            "contentId": "563500",
+            "isLive": True,
+            "playerConfig": {
+                "title": "It's ON! Day 2 of the Bioglan Bells Beach Longboard Classic"
+            },
+        }
+    )
+    publish_json = json.dumps({"videoPublishPoints": {"aws": {"360000": hls_url}}})
+
+    session, adapter = _make_session(
+        {
+            home_url: (200, home_html, "text/html"),
+            live_post_url: (200, live_post_html, "text/html"),
+            embed_url: (200, embed_html, "text/html"),
+            publish_url: (200, publish_json, "application/json"),
+            hls_url: (200, SAMPLE_MASTER_M3U8, "application/vnd.apple.mpegurl"),
+        }
+    )
+
+    _name, plugin_cls, resolved = session.resolve_url_no_redirect(home_url)
+    plugin = plugin_cls(session, resolved)
+    streams = plugin.streams()
+
+    assert "720p" in streams
+    assert hls_url in adapter.requested_urls
+    assert plugin.get_id() == "563500"
+    assert plugin.get_title() == "It's ON! Day 2 of the Bioglan Bells Beach Longboard Classic"
+    assert plugin.get_category() == "Bioglan Bells Beach Longboard Classic"
+
+
+def test_homepage_falls_back_to_schedule_watch_live_and_uses_page_title_for_youtube(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home_url = "https://www.worldsurfleague.com/"
+    morro_post_url = (
+        "https://www.worldsurfleague.com/posts/563885/"
+        "its-on-day-1-of-the-slo-cal-open-morro-bay"
+    )
+
+    home_html = (
+        "<!DOCTYPE html><html><body>"
+        f'<a class="event-item" href="{morro_post_url}">'
+        '<div class="event-item__status event-item__watch-live">Live</div>'
+        "</a>"
+        '<div class="video-item-player video-item-player--is-content-feed" '
+        'data-content-id="532688" data-provider-code="aws" data-provider-video-id="vod-carissa" '
+        'data-embed-url="/videoembed?contentId=532688" '
+        'data-video-title="Carissa Moore"></div>'
+        "</body></html>"
+    )
+    morro_post_html = (
+        "<!DOCTYPE html><html><head>"
+        "<title>It's ON! Day 1 of the SLO CAL Open Morro Bay | World Surf League</title>"
+        "</head><body>"
+        '<div class="video-item-player video-item-player--is-live" '
+        'data-content-id="563885" data-embed-url="" '
+        'data-provider-code="youtube" data-provider-video-id="6pMpOVGX00I" '
+        'data-video-title=""></div>'
+        '<script>var d={"event_names":"SLO CAL Open Morro Bay"};</script>'
+        "</body></html>"
+    )
+
+    session, _ = _make_session(
+        {
+            home_url: (200, home_html, "text/html"),
+            morro_post_url: (200, morro_post_html, "text/html"),
+        }
+    )
+    delegated_urls: list[str] = []
+    sentinel = HLSStream(session, "https://yt.example/morro.m3u8")
+
+    def fake_streams(url: str, **_kwargs: Any) -> dict[str, Any]:
+        delegated_urls.append(url)
+        return {"best": sentinel}
+
+    monkeypatch.setattr(session, "streams", fake_streams)
+    _name, plugin_cls, resolved = session.resolve_url_no_redirect(home_url)
+    plugin = plugin_cls(session, resolved)
+    streams = plugin.streams()
+
+    assert delegated_urls == ["https://www.youtube.com/watch?v=6pMpOVGX00I"]
+    assert streams["best"] is sentinel
+    assert plugin.get_id() == "563885"
+    assert plugin.get_title() == "It's ON! Day 1 of the SLO CAL Open Morro Bay"
+    assert plugin.get_category() == "SLO CAL Open Morro Bay"
+
+
+def test_homepage_returns_no_streams_when_only_content_feed_vod_present() -> None:
+    home_url = "https://www.worldsurfleague.com/"
+    home_html = (
+        "<!DOCTYPE html><html><body>"
+        '<div class="featured-event-card" data-event="481" data-event-status="post">'
+        '<a class="live-intro-ctas-cta live-intro-ctas-cta--secondary" '
+        'href="/posts/563761/replay">Replay</a>'
+        "</div>"
+        '<div class="video-item-player video-item-player--is-paused '
+        'video-item-player--is-content-feed" '
+        'data-content-id="532688" data-provider-code="aws" data-provider-video-id="vod-carissa" '
+        'data-embed-url="/videoembed?contentId=532688" '
+        'data-video-title="Carissa Moore"></div>'
+        "</body></html>"
+    )
+    session, _ = _make_session({home_url: (200, home_html, "text/html")})
+    _name, plugin_cls, resolved = session.resolve_url_no_redirect(home_url)
+    assert plugin_cls(session, resolved).streams() == {}
+
+
+def test_live_event_main_page_follows_watch_live_cta_and_offline_replay_returns_empty() -> None:
+    live_event_url = (
+        "https://www.worldsurfleague.com/events/2026/lt/481/"
+        "bioglan-bells-beach-longboard-classic/main"
+    )
+    live_post_url = (
+        "https://www.worldsurfleague.com/posts/563500/"
+        "its-on-day-2-of-the-bioglan-bells-beach-longboard-classic"
+    )
+    embed_url = (
+        "https://www.worldsurfleague.com/videoembed?"
+        "contentId=563500&isLive=1&providerCode=aws&providerVideoId=360000"
+    )
+    publish_url = "https://api.worldsurfleague.com/v1/video/publishpoint?id=360000"
+    hls_url = "https://cdn.example/bells_event_live.m3u8"
+
+    live_event_html = (
+        "<!DOCTYPE html><html><body>"
+        '<a class="live-intro-ctas-cta live-intro-ctas-cta--primary" '
+        'href="/posts/563500/its-on-day-2-of-the-bioglan-bells-beach-longboard-classic">'
+        "Watch Live</a>"
+        '<a class="live-intro-ctas-cta live-intro-ctas-cta--secondary" '
+        'href="/posts/563761/replay">Replay</a>'
+        "</body></html>"
+    )
+    live_post_html = (
+        "<!DOCTYPE html><html><body>"
+        '<div class="video-item-player video-item-player--is-live" '
+        'data-content-id="563500" data-provider-code="aws" data-provider-video-id="360000" '
+        'data-embed-url="/videoembed?contentId=563500&amp;isLive=1&amp;providerCode=aws&amp;providerVideoId=360000">'
+        "</div>"
+        "</body></html>"
+    )
+    embed_html = _embed_html(
+        {
+            "publishPointUrl": publish_url,
+            "publishPointType": "aws",
+            "providerVideoId": "360000",
+            "contentId": "563500",
+            "isLive": True,
+            "playerConfig": {"title": "Bells Live"},
+        },
+        tracking={"event_names": "Bioglan Bells Beach Longboard Classic"},
+    )
+    publish_json = json.dumps({"videoPublishPoints": {"aws": {"360000": hls_url}}})
+
+    session_live, _ = _make_session(
+        {
+            live_event_url: (200, live_event_html, "text/html"),
+            live_post_url: (200, live_post_html, "text/html"),
+            embed_url: (200, embed_html, "text/html"),
+            publish_url: (200, publish_json, "application/json"),
+            hls_url: (200, SAMPLE_MASTER_M3U8, "application/vnd.apple.mpegurl"),
+        }
+    )
+    _n, cls_live, res_live = session_live.resolve_url_no_redirect(live_event_url)
+    plugin_live = cls_live(session_live, res_live)
+    assert "720p" in plugin_live.streams()
+    assert plugin_live.get_id() == "563500"
+    assert plugin_live.get_title() == "Bells Live"
+    assert plugin_live.get_category() == "Bioglan Bells Beach Longboard Classic"
+
+    # Offline event page with only secondary Replay CTA must return {}
+    offline_event_url = "https://www.worldsurfleague.com/events/2026/ct/543/philippines-pro/main"
+    offline_event_html = (
+        "<!DOCTYPE html><html><body>"
+        '<a class="live-intro-ctas-cta live-intro-ctas-cta--secondary" '
+        'href="/posts/562488/replay">Replay</a>'
+        "</body></html>"
+    )
+    session_off, _ = _make_session({offline_event_url: (200, offline_event_html, "text/html")})
+    _n2, cls_off, res_off = session_off.resolve_url_no_redirect(offline_event_url)
+    assert cls_off(session_off, res_off).streams() == {}

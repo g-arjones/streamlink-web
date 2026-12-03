@@ -73,6 +73,7 @@ def _non_empty_str(value: object) -> str | None:
 class WorldSurfLeague(Plugin):
     _AUTHOR = "World Surf League"
     _DEFAULT_CATEGORY = "Surfing"
+    _WSL_HOSTS = frozenset({"worldsurfleague.com", "www.worldsurfleague.com"})
 
     _YOUTUBE_NOCOOKIE_HOSTS = frozenset(
         {
@@ -96,6 +97,14 @@ class WorldSurfLeague(Plugin):
     _RE_VIDEO_TRACKING = re.compile(r"VideoTracking\.init\(\s*")
     _RE_EVENT_NAME = re.compile(r'"event_names"\s*:\s*"((?:[^"\\]|\\.)*)"')
     _RE_JSONP = re.compile(r"^\s*[A-Za-z_$][\w$]*\s*\(\s*(\{.*\})\s*\)\s*;?\s*$", re.DOTALL)
+    _RE_TITLE_SUFFIX = re.compile(r"\s*[|\-]\s*World Surf League\s*$", re.IGNORECASE)
+    _RE_POST_ID = re.compile(r"/posts/(\d+)(?=[/?#]|$)")
+
+    _XPATH_PLAYABLE_ATTRS = (
+        "(string-length(normalize-space(@data-embed-url)) > 0 or "
+        "(string-length(normalize-space(@data-provider-code)) > 0 and "
+        "string-length(normalize-space(@data-provider-video-id)) > 0))"
+    )
 
     @staticmethod
     def _clean_ad_query(raw_query: object) -> str:
@@ -271,13 +280,13 @@ class WorldSurfLeague(Plugin):
 
         return self._resolve_hls(hls_url, is_live=bool(config.get("isLive")))
 
-    def _iter_youtube_iframe_urls(self, doc: Any) -> list[str]:
+    def _iter_youtube_iframe_urls(self, doc: Any, base_url: str) -> list[str]:
         urls: list[str] = []
         for iframe in doc.xpath(".//iframe[@src]"):
             raw_src = _non_empty_str(iframe.get("src"))
             if not raw_src:
                 continue
-            resolved = urljoin(self.url, raw_src)
+            resolved = urljoin(base_url, raw_src)
             parts = urlsplit(resolved)
             host = (parts.hostname or "").lower()
             if host not in self._YOUTUBE_HOSTS:
@@ -290,36 +299,138 @@ class WorldSurfLeague(Plugin):
             urls.append(resolved)
         return urls
 
-    def _get_streams(self):
-        self.author = self._AUTHOR
-
-        if self.matches["embed"]:
-            return self._resolve_embed(self.url)
-
-        if self.matches["post"]:
-            self.id = self.match["content_id"]
-
-        res = self.session.http.get(self.url)
-        html_text = res.text
-        doc = validate.Schema(validate.parse_html()).validate(html_text)
-        if doc is None:
-            log.debug("Empty HTML response for %s", self.url)
-            return None
-
+    @classmethod
+    def _extract_page_title(cls, doc: Any) -> str | None:
         og_title = _non_empty_str(doc.xpath("string(.//meta[@property='og:title']/@content)"))
-        self.category = self._extract_event_name(html_text)
+        if og_title:
+            return og_title
+        raw_title = _non_empty_str(doc.xpath("string(.//title)"))
+        if not raw_title:
+            return None
+        return _non_empty_str(cls._RE_TITLE_SUFFIX.sub("", raw_title))
+
+    @classmethod
+    def _has_class(cls, element: Any, token: str) -> bool:
+        classes = (element.get("class") or "").split()
+        return token in classes
+
+    def _find_player_element(
+        self,
+        doc: Any,
+        *,
+        live_only: bool,
+        exclude_content_feed: bool,
+    ) -> Any | None:
+        live_players = doc.xpath(
+            ".//div[contains(concat(' ', normalize-space(@class), ' '), ' video-item-player ')"
+            " and contains(concat(' ', normalize-space(@class), ' '),"
+            " ' video-item-player--is-live ')"
+            f" and {self._XPATH_PLAYABLE_ATTRS}]"
+        )
+        if live_players:
+            return live_players[0]
+        if live_only:
+            return None
 
         players = doc.xpath(
             ".//div[contains(concat(' ', normalize-space(@class), ' '), ' video-item-player ')"
-            " and (@data-embed-url or (@data-provider-code and @data-provider-video-id))]"
+            f" and {self._XPATH_PLAYABLE_ATTRS}]"
         )
         if not players:
-            players = doc.xpath(
-                ".//*[@data-embed-url or (@data-provider-code and @data-provider-video-id)]"
-            )
+            players = doc.xpath(f".//*[{self._XPATH_PLAYABLE_ATTRS}]")
 
-        if not players:
-            for yt_iframe in self._iter_youtube_iframe_urls(doc):
+        for candidate in players:
+            if exclude_content_feed and self._has_class(
+                candidate, "video-item-player--is-content-feed"
+            ):
+                continue
+            return candidate
+        return None
+
+    def _find_live_post_urls(self, doc: Any, page_url: str) -> list[str]:
+        candidates: list[str] = []
+        seen: set[str] = {page_url}
+
+        def _add_href(raw_href: object) -> None:
+            href = _non_empty_str(raw_href)
+            if not href:
+                return
+            resolved = urljoin(page_url, href)
+            parts = urlsplit(resolved)
+            host = (parts.hostname or "").lower()
+            if parts.scheme.lower() not in {"http", "https"} or host not in self._WSL_HOSTS:
+                return
+            if resolved not in seen:
+                seen.add(resolved)
+                candidates.append(resolved)
+
+        # 1. Featured live event hero CTA on homepage
+        for anchor in doc.xpath(
+            ".//*[contains(concat(' ', normalize-space(@class), ' '), ' featured-event-card ')"
+            " and @data-event-status='live']"
+            "//a[contains(concat(' ', normalize-space(@class), ' '),"
+            " ' live-intro-ctas-cta--primary ') and @href]"
+        ):
+            _add_href(anchor.get("href"))
+
+        # 2. Primary "Watch Live" CTA button (homepage & live /events/.../main pages)
+        for anchor in doc.xpath(
+            ".//a[contains(concat(' ', normalize-space(@class), ' '),"
+            " ' live-intro-ctas-cta--primary ') and @href]"
+        ):
+            label = " ".join(anchor.itertext()).strip().lower()
+            if "live" in label:
+                _add_href(anchor.get("href"))
+
+        # 3. Schedule strip watch-live event links (additional simultaneous live events)
+        for anchor in doc.xpath(
+            ".//a[@href and .//*[contains(concat(' ', normalize-space(@class), ' '), "
+            "' event-item__watch-live ')]]"
+        ):
+            _add_href(anchor.get("href"))
+
+        return candidates
+
+    def _resolve_page(
+        self,
+        page_url: str,
+        *,
+        allow_live_redirect: bool,
+        live_only: bool,
+        exclude_content_feed: bool,
+    ):
+        res = self.session.http.get(page_url)
+        html_text = res.text
+        doc = validate.Schema(validate.parse_html()).validate(html_text)
+        if doc is None:
+            log.debug("Empty HTML response for %s", page_url)
+            return None
+
+        page_title = self._extract_page_title(doc)
+        event_name = self._extract_event_name(html_text)
+        player = self._find_player_element(
+            doc,
+            live_only=live_only,
+            exclude_content_feed=exclude_content_feed,
+        )
+
+        if player is None:
+            if allow_live_redirect:
+                for live_url in self._find_live_post_urls(doc, page_url):
+                    log.debug("Following live WSL broadcast link: %s", live_url)
+                    self.id = None
+                    self.title = None
+                    self.category = None
+                    streams = self._resolve_page(
+                        live_url,
+                        allow_live_redirect=False,
+                        live_only=False,
+                        exclude_content_feed=False,
+                    )
+                    if streams:
+                        return streams
+
+            for yt_iframe in self._iter_youtube_iframe_urls(doc, page_url):
                 log.debug("Delegating embedded YouTube iframe: %s", yt_iframe)
                 try:
                     streams = self.session.streams(yt_iframe)
@@ -327,36 +438,40 @@ class WorldSurfLeague(Plugin):
                     log.debug("Skipping non-playable YouTube iframe: %s", yt_iframe)
                     continue
                 if streams:
-                    self.title = self.title or og_title
-                    self.category = self.category or self._DEFAULT_CATEGORY
+                    self.title = self.title or page_title
+                    self.category = self.category or event_name or self._DEFAULT_CATEGORY
                     return streams
-            log.debug("No playable WSL video player found on %s", self.url)
+
+            log.debug("No playable WSL video player found on %s", page_url)
             return None
 
-        player = players[0]
         content_id = _non_empty_str(player.get("data-content-id"))
         provider_code = _non_empty_str(player.get("data-provider-code")) or ""
         provider_video_id = _non_empty_str(player.get("data-provider-video-id"))
         embed_path = _non_empty_str(player.get("data-embed-url"))
         video_title = _non_empty_str(player.get("data-video-title"))
 
-        self.id = content_id or self.id
+        url_post_match = self._RE_POST_ID.search(urlsplit(page_url).path)
+        url_post_id = url_post_match.group(1) if url_post_match else None
+
+        self.id = content_id or url_post_id or self.id
         self.title = video_title
+        self.category = event_name
 
         if provider_code.lower() == "youtube" and provider_video_id:
             self.id = self.id or provider_video_id
-            self.title = self.title or og_title
+            self.title = self.title or page_title
             self.category = self.category or self._DEFAULT_CATEGORY
             yt_url = f"https://www.youtube.com/watch?v={provider_video_id}"
             log.debug("Delegating YouTube provider video: %s", yt_url)
             return self.session.streams(yt_url)
 
         if embed_path:
-            embed_url = urljoin(self.url, embed_path)
+            embed_url = urljoin(page_url, embed_path)
             return self._resolve_embed(
                 embed_url,
                 fallback_id=provider_video_id,
-                fallback_title=og_title,
+                fallback_title=page_title,
             )
 
         if provider_code and provider_video_id:
@@ -366,14 +481,45 @@ class WorldSurfLeague(Plugin):
             }
             if self.id:
                 query["contentId"] = self.id
-            embed_url = urljoin(self.url, f"/videoembed?{urlencode(query)}")
+            embed_url = urljoin(page_url, f"/videoembed?{urlencode(query)}")
             return self._resolve_embed(
                 embed_url,
                 fallback_id=provider_video_id,
-                fallback_title=og_title,
+                fallback_title=page_title,
             )
 
         return None
+
+    def _get_streams(self):
+        self.author = self._AUTHOR
+
+        if self.matches["embed"]:
+            return self._resolve_embed(self.url)
+
+        if self.matches["home"]:
+            return self._resolve_page(
+                self.url,
+                allow_live_redirect=True,
+                live_only=True,
+                exclude_content_feed=True,
+            )
+
+        if self.matches["event"]:
+            return self._resolve_page(
+                self.url,
+                allow_live_redirect=True,
+                live_only=False,
+                exclude_content_feed=True,
+            )
+
+        if self.matches["post"]:
+            self.id = self.match["content_id"]
+        return self._resolve_page(
+            self.url,
+            allow_live_redirect=False,
+            live_only=False,
+            exclude_content_feed=False,
+        )
 
 
 __plugin__ = WorldSurfLeague
