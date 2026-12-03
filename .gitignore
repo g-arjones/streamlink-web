@@ -1,0 +1,25 @@
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+
+# Runtime data
+data/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/playwright-report/
+frontend/test-results/
+playwright-report/
+test-results/
+
+# Built static assets (populated by Vite)
+src/streamlink_web/static/*
+!src/streamlink_web/static/.gitkeep
