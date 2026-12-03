@@ -1,0 +1,107 @@
+# streamlink-web
+
+Self-hosted web interface for managing and watching live streams via [Streamlink](https://streamlink.github.io/) across desktop browsers and smart TVs (including LG webOS).
+
+## Features
+
+- **Favorites & Persistence:** Save channels, probe available qualities, choose preferred quality/pipeline, and persist state in `state.json` so streams marked as running automatically restore on server restart.
+- **Quick Play:** Start ephemeral, non-persisted streams immediately and optionally promote them to favorites.
+- **Lazy 1-to-N Fan-Out:** Opens a single upstream Streamlink connection when the first viewer connects, broadcasts 188-byte aligned MPEG-TS packets to all concurrent viewers, and disconnects after an idle grace period when the last viewer leaves.
+- **Real-Time Sync:** Dashboard and player state stay synchronized across all connected clients over WebSocket (`/ws`).
+- **Browser & TV Player:** Plays live MPEG-TS streams in-browser via `mpegts.js` (MSE) with automatic muted-autoplay fallback and a switch to native `<video>` playback, plus TV-safe control positioning and media remote shortcuts.
+
+## Prerequisites
+
+- Python `>=3.12` and [`uv`](https://docs.astral.sh/uv/)
+- Node.js and `npm`
+- `ffmpeg` (only required for running the Playwright E2E test server)
+
+## Setup
+
+```bash
+uv sync --dev
+npm --prefix frontend ci
+```
+
+## Development
+
+Run the FastAPI backend and the Vite dev server in separate terminals:
+
+```bash
+# Terminal 1: FastAPI backend (default http://0.0.0.0:8000)
+uv run streamlink-web
+
+# Terminal 2: Vite dev server (proxies /api, /streams, and /ws to 127.0.0.1:8000)
+npm --prefix frontend run dev
+```
+
+## Production Build & Run
+
+Build the frontend bundle into `src/streamlink_web/static/` and serve both the SPA and API/media endpoints from `streamlink-web`:
+
+```bash
+npm --prefix frontend run build && uv run streamlink-web
+```
+
+On startup, `streamlink-web` prints both its **Local URL** and any detected **TV / LAN URL** addresses for opening the dashboard on other devices on your network.
+
+## Configuration
+
+Settings are resolved in precedence order:
+
+1. `STREAMLINK_WEB_*` environment variables
+2. `<data_dir>/config.json` (auto-created with defaults on first run if missing)
+3. Built-in defaults
+
+| `config.json` key | Environment variable | Default | Description |
+| --- | --- | --- | --- |
+| — | `STREAMLINK_WEB_DATA_DIR` | `./data` | Directory containing `config.json` and `state.json`. |
+| `host` | `STREAMLINK_WEB_HOST` | `"0.0.0.0"` | Bind address for `uvicorn`. |
+| `port` | `STREAMLINK_WEB_PORT` | `8000` | HTTP/WebSocket listening port. |
+| `default_pipeline` | `STREAMLINK_WEB_DEFAULT_PIPELINE` | `"direct_ts"` | Default media pipeline for new streams and Quick Play. |
+| `default_quality` | `STREAMLINK_WEB_DEFAULT_QUALITY` | `"best"` | Default quality key when none is specified. |
+| `idle_disconnect_grace_seconds` | `STREAMLINK_WEB_IDLE_DISCONNECT_GRACE_SECONDS` | `3.0` | Delay before closing an upstream stream after the last viewer disconnects. |
+| `probe_timeout_seconds` | `STREAMLINK_WEB_PROBE_TIMEOUT_SECONDS` | `15.0` | Timeout in seconds for probing stream metadata. |
+| `streamlink_options` | `STREAMLINK_WEB_STREAMLINK_OPTIONS` | `{}` | Mapping of Streamlink session options (e.g. `{"twitch-disable-ads": true}`). |
+
+Example `STREAMLINK_WEB_STREAMLINK_OPTIONS`:
+
+```bash
+STREAMLINK_WEB_PORT=8080 \
+STREAMLINK_WEB_DATA_DIR=/var/lib/streamlink-web \
+STREAMLINK_WEB_STREAMLINK_OPTIONS='{"twitch-disable-ads": true}' \
+uv run streamlink-web
+```
+
+## Player Shortcuts
+
+- `H` or `Esc`: Show/hide the player controls bar
+- `F`: Toggle fullscreen
+- `Space`: Play/pause (when focus is not on a button or input)
+- TV remote media keys: `MediaPlay`, `MediaPause`, `MediaPlayPause`, and `MediaStop` (returns to dashboard)
+
+## Testing, Linting, and Verification
+
+Install Playwright's Chromium browser once before running E2E tests:
+
+```bash
+npx --prefix frontend playwright install chromium
+```
+
+Run the full check suite:
+
+```bash
+# Backend unit & integration tests + lint
+uv run pytest -v
+uv run ruff check src tests
+
+# Frontend typecheck, lint, format check, unit tests, and production build
+npm --prefix frontend run typecheck
+npm --prefix frontend run lint
+npm --prefix frontend run format:check
+npm --prefix frontend test
+npm --prefix frontend run build
+
+# End-to-end tests (real FastAPI + WebSocket + ffmpeg MPEG-TS + multi-viewer Chromium MSE)
+npm --prefix frontend run test:e2e
+```
