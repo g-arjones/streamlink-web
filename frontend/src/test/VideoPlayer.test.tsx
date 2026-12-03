@@ -313,4 +313,68 @@ describe("VideoPlayer", () => {
     );
     expect(screen.getByText(/upstream connection lost/i)).toBeInTheDocument();
   });
+
+  it("auto-focuses unmute button and unmutes on Enter without hijacking other buttons", async () => {
+    const notAllowed = new DOMException("Autoplay blocked", "NotAllowedError");
+    HTMLMediaElement.prototype.play = vi
+      .fn()
+      .mockRejectedValueOnce(notAllowed)
+      .mockResolvedValue(undefined);
+
+    const { container, unmount } = renderPlayer();
+    const video = container.querySelector("video") as HTMLVideoElement;
+    const unmuteBtn = await screen.findByRole("button", {
+      name: /click \/ press ok to unmute/i,
+    });
+    expect(unmuteBtn).toHaveFocus();
+
+    // Even if focus moves away to non-interactive video/body, Enter still unmutes.
+    unmuteBtn.blur();
+    expect(unmuteBtn).not.toHaveFocus();
+    fireEvent.keyDown(document.body, { key: "Enter" });
+    expect(video.muted).toBe(false);
+    expect(
+      screen.queryByRole("button", { name: /click \/ press ok to unmute/i }),
+    ).not.toBeInTheDocument();
+    unmount();
+
+    // When focus is on another button (e.g. Back), Enter must not hijack it;
+    // pressing Enter on the unmute button itself unmutes cleanly.
+    HTMLMediaElement.prototype.play = vi
+      .fn()
+      .mockRejectedValueOnce(notAllowed)
+      .mockResolvedValue(undefined);
+    const { container: container2 } = renderPlayer({ ...runningStream, id: "s-focus" });
+    const video2 = container2.querySelector("video") as HTMLVideoElement;
+    const unmuteBtn2 = await screen.findByRole("button", {
+      name: /click \/ press ok to unmute/i,
+    });
+    const backBtn = screen.getByRole("button", { name: /^back$/i });
+    backBtn.focus();
+    fireEvent.keyDown(backBtn, { key: "Enter" });
+    expect(video2.muted).toBe(true);
+    expect(
+      screen.getByRole("button", { name: /click \/ press ok to unmute/i }),
+    ).toBeInTheDocument();
+
+    unmuteBtn2.focus();
+    fireEvent.keyDown(unmuteBtn2, { key: "Enter" });
+    expect(video2.muted).toBe(false);
+    expect(
+      screen.queryByRole("button", { name: /click \/ press ok to unmute/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("surfaces native fallback playback error when mseLivePlayback is unavailable", () => {
+    getFeatureListMock.mockReturnValue({ mseLivePlayback: false });
+    const { container } = renderPlayer();
+
+    expect(createPlayerMock).not.toHaveBeenCalled();
+    const video = container.querySelector("video") as HTMLVideoElement;
+    expect(video.getAttribute("src")).toBe("/streams/s1/stream.ts");
+
+    fireEvent(video, new Event("error"));
+    expect(screen.getByText(/native fallback playback failed/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /reconnect/i })).toBeInTheDocument();
+  });
 });

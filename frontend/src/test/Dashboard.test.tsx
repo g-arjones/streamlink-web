@@ -229,4 +229,124 @@ describe("Dashboard", () => {
     );
     expect(await screen.findByText("Breaking Stream")).toBeInTheDocument();
   });
+
+  it("resets unsupported probed quality, clears stale metadata on URL edit, and submits Quick Play on Enter", async () => {
+    const user = userEvent.setup();
+    const onWatch = vi.fn();
+    vi.mocked(api.probeUrl)
+      .mockResolvedValueOnce({
+        plugin: "twitch",
+        id: "1",
+        author: "FirstChan",
+        title: "First Stream Title",
+        category: "Gaming",
+        available_qualities: ["1080p60", "720p60", "best"],
+        probed_at: "2026-12-03T12:00:00Z",
+      })
+      .mockResolvedValueOnce({
+        plugin: "youtube",
+        id: "2",
+        author: "SecondChan",
+        title: "Second Stream Title",
+        category: "News",
+        available_qualities: ["720p", "480p", "best"],
+        probed_at: "2026-12-03T12:01:00Z",
+      })
+      .mockResolvedValueOnce({
+        plugin: "twitch",
+        id: "3",
+        author: "FavOne",
+        title: "Fav First Title",
+        category: "Art",
+        available_qualities: ["1080p60", "720p", "best"],
+        probed_at: "2026-12-03T12:02:00Z",
+      })
+      .mockResolvedValueOnce({
+        plugin: "twitch",
+        id: "4",
+        author: "FavTwo",
+        title: "Fav Second Title",
+        category: "Music",
+        available_qualities: ["480p", "best"],
+        probed_at: "2026-12-03T12:03:00Z",
+      });
+    vi.mocked(api.quickPlay).mockResolvedValue({ ...quickPlayActive, id: "qp-enter" });
+
+    renderDashboard(onWatch, []);
+
+    const quickUrlInput = screen.getByLabelText(/quick play url/i);
+    const quickQualitySelect = screen.getByRole("textbox", { name: /quick play quality/i });
+
+    await user.type(quickUrlInput, "https://twitch.tv/first");
+    await user.click(screen.getByRole("button", { name: /inspect/i }));
+    expect(await screen.findByText("First Stream Title")).toBeInTheDocument();
+
+    await user.click(quickQualitySelect);
+    await user.click(screen.getByText("1080p60"));
+    expect(quickQualitySelect).toHaveValue("1080p60");
+
+    // Editing URL clears stale probed metadata.
+    await user.clear(quickUrlInput);
+    expect(screen.queryByText("First Stream Title")).not.toBeInTheDocument();
+
+    // Probing a URL without 1080p60 resets unsupported quality back to best.
+    await user.type(quickUrlInput, "https://youtube.com/@second");
+    await user.click(screen.getByRole("button", { name: /inspect/i }));
+    expect(await screen.findByText("Second Stream Title")).toBeInTheDocument();
+    expect(quickQualitySelect).toHaveValue("best");
+
+    // Pressing Enter inside the URL input submits Quick Play.
+    await user.type(quickUrlInput, "{Enter}");
+    await waitFor(() =>
+      expect(api.quickPlay).toHaveBeenCalledWith({
+        url: "https://youtube.com/@second",
+        quality: "best",
+      }),
+    );
+    expect(onWatch).toHaveBeenCalledWith("qp-enter");
+
+    // FavoriteModal also resets unsupported quality when re-probing.
+    await user.click(screen.getByRole("button", { name: /add favorite/i }));
+    const modalUrlInput = screen.getByLabelText(/stream url/i);
+    const modalQualitySelect = screen.getByRole("textbox", { name: /^quality$/i });
+
+    await user.type(modalUrlInput, "https://twitch.tv/fav1");
+    await user.click(screen.getByRole("button", { name: /probe/i }));
+    expect(await screen.findByText("Fav First Title")).toBeInTheDocument();
+
+    await user.click(modalQualitySelect);
+    await user.click(screen.getByText("1080p60"));
+    expect(modalQualitySelect).toHaveValue("1080p60");
+
+    await user.clear(modalUrlInput);
+    expect(screen.queryByText("Fav First Title")).not.toBeInTheDocument();
+
+    await user.type(modalUrlInput, "https://twitch.tv/fav2");
+    await user.click(screen.getByRole("button", { name: /probe/i }));
+    expect(await screen.findByText("Fav Second Title")).toBeInTheDocument();
+    expect(modalQualitySelect).toHaveValue("best");
+  });
+
+  it("displays error message and Restart button for errored Active Quick Play cards", async () => {
+    const user = userEvent.setup();
+    const quickPlayErrored: StreamView = {
+      ...quickPlayActive,
+      id: "qp-err",
+      runtime_state: "error",
+      error_message: "Upstream stream ended",
+    };
+    vi.mocked(api.startStream).mockResolvedValue({
+      ...quickPlayErrored,
+      runtime_state: "running",
+      error_message: null,
+    });
+
+    renderDashboard(vi.fn(), [quickPlayErrored]);
+
+    expect(screen.getByText("Upstream stream ended")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^watch$/i })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /restart/i }));
+    await waitFor(() => expect(api.startStream).toHaveBeenCalledWith("qp-err"));
+  });
 });

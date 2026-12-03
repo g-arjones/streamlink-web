@@ -111,6 +111,7 @@ function destroyMpegtsPlayer(player: MpegtsPlayer): void {
 export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const unmuteButtonRef = useRef<HTMLButtonElement | null>(null);
   const modeDropdownOpenRef = useRef(false);
 
   const [mode, setMode] = useState<PlayerModeOption>(
@@ -192,6 +193,8 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
       }));
     };
 
+    const canUseMpegts = mode === "mpegts" && Boolean(mpegts.getFeatureList?.().mseLivePlayback);
+
     const handleVolumeChange = () => {
       if (!video.muted) {
         setNeedsUnmute(false);
@@ -199,8 +202,12 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
     };
 
     const handleVideoError = () => {
-      if (!disposed && mode === "native") {
-        setPlayerError("Native playback failed. Try MPEG-TS mode or reconnect.");
+      if (!disposed && !canUseMpegts) {
+        setPlayerError(
+          mode === "native"
+            ? "Native playback failed. Try MPEG-TS mode or reconnect."
+            : "Native fallback playback failed. MSE live playback is unavailable in this browser.",
+        );
       }
     };
 
@@ -252,8 +259,6 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
         }
       }
     };
-
-    const canUseMpegts = mode === "mpegts" && Boolean(mpegts.getFeatureList?.().mseLivePlayback);
 
     if (canUseMpegts) {
       mpegtsPlayer = mpegts.createPlayer(
@@ -351,6 +356,25 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
     reloadNonce,
   ]);
 
+  const isRunning = stream.runtime_state === "running";
+
+  const handleUnmute = useCallback(() => {
+    const video = videoRef.current;
+    if (video) {
+      video.muted = false;
+      if (video.paused) {
+        void video.play().catch(() => {});
+      }
+    }
+    setNeedsUnmute(false);
+  }, []);
+
+  useEffect(() => {
+    if (isRunning && needsUnmute) {
+      unmuteButtonRef.current?.focus();
+    }
+  }, [isRunning, needsUnmute]);
+
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       const video = videoRef.current;
@@ -360,6 +384,26 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
         modeDropdownOpenRef.current ||
         targetElement?.getAttribute("data-expanded") === "true" ||
         targetElement?.getAttribute("aria-expanded") === "true";
+      const unmuteButton = unmuteButtonRef.current;
+      const isUnmuteButtonTarget =
+        targetElement !== null && unmuteButton !== null && unmuteButton.contains(targetElement);
+      const isOtherInteractiveTarget =
+        targetElement !== null &&
+        !isUnmuteButtonTarget &&
+        (isInteractiveTarget(targetElement) ||
+          targetElement.closest("button, input, textarea, select") !== null);
+
+      if (
+        key === "Enter" &&
+        isRunning &&
+        needsUnmute &&
+        !dropdownExpanded &&
+        !isOtherInteractiveTarget
+      ) {
+        event.preventDefault();
+        handleUnmute();
+        return;
+      }
 
       if (event.keyCode === 413 || key === "MediaStop") {
         event.preventDefault();
@@ -435,18 +479,7 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
     return () => {
       document.removeEventListener("keydown", handleKeyDown, true);
     };
-  }, [onBack, toggleFullscreen]);
-
-  function handleUnmute() {
-    const video = videoRef.current;
-    if (video) {
-      video.muted = false;
-      if (video.paused) {
-        void video.play().catch(() => {});
-      }
-    }
-    setNeedsUnmute(false);
-  }
+  }, [handleUnmute, isRunning, needsUnmute, onBack, toggleFullscreen]);
 
   async function handleRestart() {
     setRestartError(null);
@@ -460,7 +493,6 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
     }
   }
 
-  const isRunning = stream.runtime_state === "running";
   const statusHeadline =
     stream.runtime_state === "starting"
       ? "Stream is starting..."
@@ -514,6 +546,7 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
           }}
         >
           <Button
+            ref={unmuteButtonRef}
             size="xl"
             color="yellow"
             leftSection={<Volume2 size={22} />}

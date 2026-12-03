@@ -10,9 +10,9 @@ import {
   Text,
   Title,
 } from "@mantine/core";
-import { AlertCircle, BookmarkPlus, Plus, Square, Tv, Users, Wifi } from "lucide-react";
+import { AlertCircle, BookmarkPlus, Plus, RotateCw, Square, Tv, Users, Wifi } from "lucide-react";
 import { useState } from "react";
-import { stopStream, updateStream } from "../api/client";
+import { startStream, stopStream, updateStream } from "../api/client";
 import type { StreamView } from "../api/types";
 import { FavoriteModal } from "./FavoriteModal";
 import { QuickPlayBar } from "./QuickPlayBar";
@@ -184,16 +184,39 @@ export function Dashboard({ streams, connected, lanUrls, onWatch }: DashboardPro
                         <Text size="sm" c="dimmed" lineClamp={1}>
                           {stream.url}
                         </Text>
+                        {stream.error_message && (
+                          <Alert color="red" icon={<AlertCircle size={16} />} p="xs">
+                            {stream.error_message}
+                          </Alert>
+                        )}
                       </Stack>
 
                       <Group gap="sm" wrap="wrap">
-                        <Button
-                          size="md"
-                          leftSection={<Tv size={18} />}
-                          onClick={() => onWatch(stream.id)}
-                        >
-                          Watch
-                        </Button>
+                        {stream.runtime_state === "error" ? (
+                          <Button
+                            size="md"
+                            color="green"
+                            leftSection={<RotateCw size={18} />}
+                            loading={isBusy}
+                            onClick={() =>
+                              void runQuickPlayAction(
+                                stream.id,
+                                "Failed to restart quick-play stream",
+                                () => startStream(stream.id),
+                              )
+                            }
+                          >
+                            Restart
+                          </Button>
+                        ) : (
+                          <Button
+                            size="md"
+                            leftSection={<Tv size={18} />}
+                            onClick={() => onWatch(stream.id)}
+                          >
+                            Watch
+                          </Button>
+                        )}
                         <Button
                           size="md"
                           color="red"

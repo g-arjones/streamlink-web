@@ -31,6 +31,24 @@ export function buildQualityOptions(
   return Array.from(seen);
 }
 
+export function resolveSupportedQuality(
+  currentQuality: string,
+  availableQualities?: readonly string[],
+): string {
+  const cleaned = currentQuality.trim();
+  if (
+    cleaned &&
+    (cleaned === "best" || cleaned === "worst" || (availableQualities ?? []).includes(cleaned))
+  ) {
+    return cleaned;
+  }
+  const fallback = buildQualityOptions(availableQualities);
+  if (fallback.includes("best")) {
+    return "best";
+  }
+  return fallback[0] ?? "best";
+}
+
 export function getErrorMessage(error: unknown, fallback = "Request failed"): string {
   if (error instanceof Error && error.message.trim()) {
     return error.message;

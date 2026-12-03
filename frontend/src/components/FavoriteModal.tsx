@@ -14,7 +14,12 @@ import { AlertCircle, Search } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
 import { createStream, probeUrl, updateStream } from "../api/client";
 import type { StreamMetadata, StreamView } from "../api/types";
-import { PIPELINE_OPTIONS, buildQualityOptions, getErrorMessage } from "./streamHelpers";
+import {
+  PIPELINE_OPTIONS,
+  buildQualityOptions,
+  getErrorMessage,
+  resolveSupportedQuality,
+} from "./streamHelpers";
 
 export interface FavoriteModalProps {
   opened: boolean;
@@ -69,10 +74,7 @@ export function FavoriteModal({ opened, onClose, stream = null, onSaved }: Favor
           setName(autoName);
         }
       }
-      const nextOptions = buildQualityOptions(metadata.available_qualities, quality);
-      if (!nextOptions.includes(quality)) {
-        setQuality(nextOptions[0] ?? "best");
-      }
+      setQuality((current) => resolveSupportedQuality(current, metadata.available_qualities));
     } catch (err) {
       setError(getErrorMessage(err, "Failed to probe stream URL"));
     } finally {
@@ -131,7 +133,12 @@ export function FavoriteModal({ opened, onClose, stream = null, onSaved }: Favor
               label="Stream URL"
               placeholder="https://twitch.tv/channel"
               value={url}
-              onChange={(event) => setUrl(event.currentTarget.value)}
+              onChange={(event) => {
+                setUrl(event.currentTarget.value);
+                if (probedMetadata) {
+                  setProbedMetadata(null);
+                }
+              }}
               required
               size="md"
               style={{ flex: 1 }}
@@ -185,6 +192,7 @@ export function FavoriteModal({ opened, onClose, stream = null, onSaved }: Favor
               value={quality}
               onChange={(value) => setQuality(value ?? "best")}
               allowDeselect={false}
+              comboboxProps={{ transitionProps: { duration: 0 } }}
               size="md"
               disabled={saving}
             />
@@ -194,6 +202,7 @@ export function FavoriteModal({ opened, onClose, stream = null, onSaved }: Favor
               value={pipeline}
               onChange={(value) => setPipeline(value ?? "direct_ts")}
               allowDeselect={false}
+              comboboxProps={{ transitionProps: { duration: 0 } }}
               size="md"
               disabled={saving}
             />
