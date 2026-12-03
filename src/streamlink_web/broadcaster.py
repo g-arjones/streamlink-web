@@ -1,4 +1,4 @@
-"""Lazy 1-to-N stream broadcaster with connect retry, slow-viewer eviction, and grace shutdown."""
+"""Lazy 1-to-N stream broadcaster with retry, slow-viewer eviction, and grace shutdown."""
 
 import asyncio
 import logging
@@ -7,9 +7,21 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import suppress
 
 from streamlink_web.pipelines.base import StreamPipeline
-from streamlink_web.streamlink_client import OpenedStream
+from streamlink_web.streamlink_client import (
+    NoPluginFoundError,
+    OpenedStream,
+    QualityNotAvailableError,
+    StreamOfflineError,
+)
 
 logger = logging.getLogger(__name__)
+
+_NON_RETRYABLE_ERRORS = (
+    StreamOfflineError,
+    NoPluginFoundError,
+    QualityNotAvailableError,
+)
+_MAX_MIDSTREAM_RETRY_DELAY_SECONDS = 15.0
 
 
 def _push_terminal_sentinel(
@@ -38,8 +50,11 @@ class StreamBroadcaster:
         self,
         pipeline: StreamPipeline,
         open_fn: Callable[[], OpenedStream],
-        idle_grace_seconds: float = 3.0,
-        subscriber_queue_size: int = 64,
+        idle_grace_seconds: float = 10.0,
+        subscriber_queue_size: int = 256,
+        midstream_retry_attempts: int = 2,
+        midstream_retry_delay_seconds: float = 1.0,
+        midstream_healthy_reset_seconds: float = 30.0,
         on_viewer_count_change: Callable[[int], Awaitable[None]] | None = None,
         on_stream_error: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
@@ -47,11 +62,20 @@ class StreamBroadcaster:
             raise ValueError("idle_grace_seconds must be non-negative")
         if subscriber_queue_size <= 0:
             raise ValueError("subscriber_queue_size must be positive")
+        if midstream_retry_attempts < 0:
+            raise ValueError("midstream_retry_attempts must be non-negative")
+        if midstream_retry_delay_seconds < 0:
+            raise ValueError("midstream_retry_delay_seconds must be non-negative")
+        if midstream_healthy_reset_seconds < 0:
+            raise ValueError("midstream_healthy_reset_seconds must be non-negative")
 
         self._pipeline = pipeline
         self._open_fn = open_fn
         self._idle_grace_seconds = idle_grace_seconds
         self._subscriber_queue_size = subscriber_queue_size
+        self._midstream_retry_attempts = midstream_retry_attempts
+        self._midstream_retry_delay_seconds = midstream_retry_delay_seconds
+        self._midstream_healthy_reset_seconds = midstream_healthy_reset_seconds
         self._on_viewer_count_change = on_viewer_count_change
         self._on_stream_error = on_stream_error
 
@@ -62,6 +86,7 @@ class StreamBroadcaster:
         self._run_abort: asyncio.Event | None = None
         self._closing_tasks: set[asyncio.Task[None]] = set()
         self._notification_tasks: set[asyncio.Task[None]] = set()
+        self._awaiting_reconnecting_viewers = False
         self._closed = False
 
     @property
@@ -80,6 +105,7 @@ class StreamBroadcaster:
             return
 
         self._cancel_grace_task()
+        self._awaiting_reconnecting_viewers = False
         queue: asyncio.Queue[bytes | None] = asyncio.Queue(
             maxsize=self._subscriber_queue_size,
         )
@@ -198,6 +224,7 @@ class StreamBroadcaster:
             self._reader_task = None
             self._stop_event = None
             self._run_abort = None
+            self._awaiting_reconnecting_viewers = False
 
     async def _invoke_callback[T](
         self,
@@ -260,10 +287,14 @@ class StreamBroadcaster:
         current_task = asyncio.current_task()
         await self._await_closing_tasks()
 
+        loop = asyncio.get_running_loop()
         error_msg: str | None = None
-        yielded_any = False
+        initial_retries_used = 0
+        has_ever_yielded = False
+        midstream_retries_used = 0
+        stale_subscribers: set[asyncio.Queue[bytes | None]] = set()
         try:
-            for attempt in range(2):
+            while True:
                 if self._closed or run_abort.is_set():
                     return
 
@@ -271,8 +302,9 @@ class StreamBroadcaster:
                 # sets stop_event in its finally block on any exit.
                 stop_event = threading.Event()
                 self._stop_event = stop_event
-                yielded_any = False
-                error_msg = None
+                attempt_yielded = False
+                attempt_started_at: float | None = None
+                attempt_error: Exception | None = None
 
                 stream_iter = self._pipeline.stream_chunks(self._open_fn, stop_event)
                 try:
@@ -281,12 +313,29 @@ class StreamBroadcaster:
                             return
                         if not chunk:
                             continue
-                        yielded_any = True
+                        if not attempt_yielded:
+                            attempt_yielded = True
+                            has_ever_yielded = True
+                            attempt_started_at = loop.time()
+                            if stale_subscribers:
+                                to_reset = list(stale_subscribers)
+                                stale_subscribers.clear()
+                                if self._disconnect_subscribers(to_reset):
+                                    if (
+                                        not self._closed
+                                        and not run_abort.is_set()
+                                        and not self._subscribers
+                                    ):
+                                        self._awaiting_reconnecting_viewers = True
+                                        self._schedule_grace_disconnect()
+                                    await self._notify_viewer_count()
+                                    if self._closed or run_abort.is_set():
+                                        return
                         await self._broadcast_chunk(chunk, run_abort)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    error_msg = str(exc) or type(exc).__name__
+                    attempt_error = exc
                 finally:
                     stop_event.set()
                     aclose = getattr(stream_iter, "aclose", None)
@@ -300,23 +349,63 @@ class StreamBroadcaster:
 
                 if self._closed or run_abort.is_set():
                     return
-                if not yielded_any and attempt == 0:
-                    continue
-                break
 
-            if not self._closed and not run_abort.is_set() and error_msg is None:
-                error_msg = (
-                    "Upstream stream ended"
-                    if yielded_any
-                    else "Upstream stream closed without playable MPEG-TS data"
+                if attempt_error is not None:
+                    error_msg = str(attempt_error) or type(attempt_error).__name__
+                else:
+                    error_msg = (
+                        "Upstream stream ended"
+                        if has_ever_yielded
+                        else "Upstream stream closed without playable MPEG-TS data"
+                    )
+
+                if isinstance(attempt_error, _NON_RETRYABLE_ERRORS):
+                    break
+
+                if not has_ever_yielded:
+                    if initial_retries_used < 1 and self._subscribers:
+                        initial_retries_used += 1
+                        continue
+                    break
+
+                if (
+                    attempt_yielded
+                    and attempt_started_at is not None
+                    and (loop.time() - attempt_started_at) >= self._midstream_healthy_reset_seconds
+                ):
+                    midstream_retries_used = 0
+
+                if not self._subscribers and not self._awaiting_reconnecting_viewers:
+                    return
+
+                if midstream_retries_used >= self._midstream_retry_attempts:
+                    break
+
+                if attempt_yielded:
+                    stale_subscribers.update(self._subscribers)
+
+                delay = min(
+                    self._midstream_retry_delay_seconds * (2**midstream_retries_used),
+                    _MAX_MIDSTREAM_RETRY_DELAY_SECONDS,
                 )
+                midstream_retries_used += 1
+                if delay > 0:
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(run_abort.wait(), timeout=delay)
+
+                if (
+                    self._closed
+                    or run_abort.is_set()
+                    or (not self._subscribers and not self._awaiting_reconnecting_viewers)
+                ):
+                    return
 
             self._clear_active_reader(current_task)
 
-            stale_subscribers = list(self._subscribers)
+            remaining_subscribers = list(self._subscribers)
             if error_msg is not None and not self._closed and not run_abort.is_set():
                 await self._notify_stream_error(error_msg)
-            if self._disconnect_subscribers(stale_subscribers, drain=self._closed):
+            if self._disconnect_subscribers(remaining_subscribers, drain=self._closed):
                 await self._notify_viewer_count()
         finally:
             self._clear_active_reader(current_task)
