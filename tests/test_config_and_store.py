@@ -45,6 +45,19 @@ def test_load_config_uses_env_data_dir_when_argument_omitted(tmp_path, monkeypat
     assert (env_dir / "config.json").exists()
 
 
+def test_load_config_does_not_persist_env_override_into_new_config_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("STREAMLINK_WEB_PORT", "9123")
+    cfg = load_config(data_dir=tmp_path)
+    assert cfg.port == 9123
+
+    written = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    assert written["port"] == 8000
+
+    monkeypatch.delenv("STREAMLINK_WEB_PORT")
+    cfg_after = load_config(data_dir=tmp_path)
+    assert cfg_after.port == 8000
+
+
 @pytest.mark.parametrize(
     "bad_url",
     ["file:///etc/passwd", "javascript:alert(1)", "   ", "ftp://host/s", "https://"],

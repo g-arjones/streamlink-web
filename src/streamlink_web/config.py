@@ -31,7 +31,7 @@ def load_config(data_dir: Path | None = None) -> AppConfig:
 
     config_path = resolved_dir / "config.json"
     if not config_path.exists():
-        defaults = AppConfig().model_dump(mode="json", exclude={"data_dir"})
+        defaults = AppConfig.model_construct().model_dump(mode="json", exclude={"data_dir"})
         config_path.write_text(json.dumps(defaults, indent=2) + "\n", encoding="utf-8")
         file_data: dict[str, object] = {}
     else:
@@ -45,4 +45,4 @@ def load_config(data_dir: Path | None = None) -> AppConfig:
     env_overrides.pop("data_dir", None)
 
     merged = {**file_data, **env_overrides, "data_dir": resolved_dir}
-    return AppConfig(**merged)
+    return AppConfig.model_validate(merged)
