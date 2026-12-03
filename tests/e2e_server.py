@@ -257,6 +257,7 @@ def main() -> None:
         host=args.host,
         port=args.port,
         timeout_keep_alive=30,
+        timeout_graceful_shutdown=3,
         log_level="warning",
     )
 

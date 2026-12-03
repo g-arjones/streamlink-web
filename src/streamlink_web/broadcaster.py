@@ -61,6 +61,7 @@ class StreamBroadcaster:
         self._stop_event: threading.Event | None = None
         self._run_abort: asyncio.Event | None = None
         self._closing_tasks: set[asyncio.Task[None]] = set()
+        self._notification_tasks: set[asyncio.Task[None]] = set()
         self._closed = False
 
     @property
@@ -103,7 +104,7 @@ class StreamBroadcaster:
             if was_present:
                 if not self._closed and not self._subscribers and self.is_active:
                     self._schedule_grace_disconnect()
-                await self._notify_viewer_count()
+                await self._notify_viewer_count_shielded()
 
     async def close(self) -> None:
         """Idempotently stop upstream reading, wake all subscribers, and await cleanup."""
@@ -116,6 +117,7 @@ class StreamBroadcaster:
 
         if had_subscribers:
             await self._notify_viewer_count()
+        await self._await_notification_tasks()
 
     def _ensure_reader_started(self) -> None:
         if self._reader_task is None or self._reader_task.done():
@@ -212,6 +214,23 @@ class StreamBroadcaster:
         except Exception:
             logger.exception("%s callback failed", name)
 
+    async def _await_notification_tasks(self) -> None:
+        current = asyncio.current_task()
+        while self._notification_tasks:
+            pending = [task for task in self._notification_tasks if task is not current]
+            if not pending:
+                break
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    async def _notify_viewer_count_shielded(self) -> None:
+        if self._on_viewer_count_change is None:
+            return
+        task = asyncio.create_task(self._notify_viewer_count())
+        self._notification_tasks.add(task)
+        task.add_done_callback(self._notification_tasks.discard)
+        with suppress(asyncio.CancelledError):
+            await asyncio.shield(task)
+
     async def _notify_viewer_count(self) -> None:
         await self._invoke_callback(
             self._on_viewer_count_change,
@@ -242,6 +261,7 @@ class StreamBroadcaster:
         await self._await_closing_tasks()
 
         error_msg: str | None = None
+        yielded_any = False
         try:
             for attempt in range(2):
                 if self._closed or run_abort.is_set():
@@ -283,6 +303,13 @@ class StreamBroadcaster:
                 if not yielded_any and attempt == 0:
                     continue
                 break
+
+            if not self._closed and not run_abort.is_set() and error_msg is None:
+                error_msg = (
+                    "Upstream stream ended"
+                    if yielded_any
+                    else "Upstream stream closed without playable MPEG-TS data"
+                )
 
             self._clear_active_reader(current_task)
 

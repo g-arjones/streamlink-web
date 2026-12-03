@@ -232,4 +232,8 @@ class DirectMpegTsPipeline:
             stop_event.set()
             with cond:
                 cond.notify_all()
-            close_opened()
+            with opened_lock:
+                should_close = opened is not None and not close_called
+            if should_close:
+                close_task = asyncio.create_task(asyncio.to_thread(close_opened))
+                await asyncio.shield(close_task)

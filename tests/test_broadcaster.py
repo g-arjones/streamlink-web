@@ -4,6 +4,7 @@ import asyncio
 import io
 import threading
 from collections.abc import AsyncIterator, Callable
+from contextlib import aclosing
 
 import pytest
 
@@ -80,10 +81,11 @@ async def test_lazy_connect_multi_viewer_fanout_and_idle_grace_disconnect() -> N
 
     async def consume(n_chunks: int) -> list[bytes]:
         got: list[bytes] = []
-        async for chunk in bc.subscribe():
-            got.append(chunk)
-            if len(got) >= n_chunks:
-                break
+        async with aclosing(bc.subscribe()) as chunks:
+            async for chunk in chunks:
+                got.append(chunk)
+                if len(got) >= n_chunks:
+                    break
         return got
 
     t1 = asyncio.create_task(consume(3))
@@ -533,3 +535,79 @@ def test_broadcaster_validates_arguments() -> None:
 
     with pytest.raises(ValueError, match="subscriber_queue_size"):
         StreamBroadcaster(FakePipeline(noop), _unused_open, subscriber_queue_size=0)
+
+
+@pytest.mark.asyncio
+async def test_unexpected_eof_and_zero_byte_eof_trigger_on_stream_error() -> None:
+    midstream_errors: list[str] = []
+
+    async def on_midstream_err(msg: str) -> None:
+        midstream_errors.append(msg)
+
+    async def midstream_eof(attempt: int, stop_event: threading.Event) -> AsyncIterator[bytes]:
+        yield make_ts_packet(5)
+
+    pipe_mid = FakePipeline(midstream_eof)
+    bc_mid = StreamBroadcaster(pipe_mid, _unused_open, on_stream_error=on_midstream_err)
+    got = [chunk async for chunk in bc_mid.subscribe()]
+    assert got == [make_ts_packet(5)]
+    assert pipe_mid.open_count == 1
+    assert midstream_errors == ["Upstream stream ended"]
+    assert bc_mid.is_active is False
+
+    zero_byte_errors: list[str] = []
+
+    async def on_zero_err(msg: str) -> None:
+        zero_byte_errors.append(msg)
+
+    async def zero_byte_eof(attempt: int, stop_event: threading.Event) -> AsyncIterator[bytes]:
+        if False:
+            yield b""
+
+    pipe_zero = FakePipeline(zero_byte_eof)
+    bc_zero = StreamBroadcaster(pipe_zero, _unused_open, on_stream_error=on_zero_err)
+    got_zero = [chunk async for chunk in bc_zero.subscribe()]
+    assert got_zero == []
+    assert pipe_zero.open_count == 2
+    assert zero_byte_errors == ["Upstream stream closed without playable MPEG-TS data"]
+    assert bc_zero.is_active is False
+
+
+@pytest.mark.asyncio
+async def test_close_awaits_pending_shielded_viewer_count_notification() -> None:
+    counts: list[int] = []
+    zero_started = asyncio.Event()
+    allow_zero_finish = asyncio.Event()
+
+    async def on_count(n: int) -> None:
+        if n == 0:
+            zero_started.set()
+            await allow_zero_finish.wait()
+        counts.append(n)
+
+    async def infinite_script(attempt: int, stop_event: threading.Event) -> AsyncIterator[bytes]:
+        while not stop_event.is_set():
+            yield make_ts_packet(8)
+            await asyncio.sleep(0.01)
+
+    bc = StreamBroadcaster(
+        FakePipeline(infinite_script),
+        _unused_open,
+        idle_grace_seconds=5.0,
+        on_viewer_count_change=on_count,
+    )
+
+    async def consume_one() -> None:
+        async with aclosing(bc.subscribe()) as chunks:
+            async for _ in chunks:
+                break
+
+    viewer_task = asyncio.create_task(consume_one())
+    await zero_started.wait()
+    close_task = asyncio.create_task(bc.close())
+    await asyncio.sleep(0.02)
+    assert not close_task.done()
+
+    allow_zero_finish.set()
+    await asyncio.gather(viewer_task, close_task)
+    assert counts == [1, 0]

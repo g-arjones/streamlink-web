@@ -32,6 +32,7 @@ def main() -> None:
         host=config.host,
         port=config.port,
         timeout_keep_alive=30,
+        timeout_graceful_shutdown=3,
     )
 
 

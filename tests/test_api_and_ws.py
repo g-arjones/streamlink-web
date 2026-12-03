@@ -2,6 +2,7 @@
 
 import asyncio
 import io
+import json
 import threading
 from pathlib import Path
 
@@ -21,11 +22,35 @@ from streamlink_web.streamlink_client import (
 )
 
 
-class ApiFakeClient:
-    """Fake StreamlinkClient supporting normal streams and error injection."""
+class _KeepAliveFakeIO:
+    """Fake TS stream that emits one chunk and stays open until closed."""
 
-    def __init__(self, *, error_by_url: dict[str, Exception] | None = None) -> None:
+    def __init__(self, payload: bytes) -> None:
+        self._buf = io.BytesIO(payload)
+        self._closed = threading.Event()
+
+    def read(self, size: int = 65536) -> bytes:
+        data = self._buf.read(size)
+        if data:
+            return data
+        self._closed.wait(timeout=5.0)
+        return b""
+
+    def close(self) -> None:
+        self._closed.set()
+
+
+class ApiFakeClient:
+    """Fake StreamlinkClient supporting normal streams, EOF streams, and error injection."""
+
+    def __init__(
+        self,
+        *,
+        error_by_url: dict[str, Exception] | None = None,
+        eof_immediately: bool = False,
+    ) -> None:
         self.error_by_url = dict(error_by_url or {})
+        self.eof_immediately = eof_immediately
 
     async def probe(self, url: str) -> StreamMetadata:
         if url in self.error_by_url:
@@ -39,8 +64,11 @@ class ApiFakeClient:
 
     def open_stream(self, url: str, quality: str) -> OpenedStream:
         pkt = bytes([0x47]) + bytes([1]) * 187
+        stream_io: object = (
+            io.BytesIO(pkt * 8) if self.eof_immediately else _KeepAliveFakeIO(pkt * 8)
+        )
         return OpenedStream(
-            io.BytesIO(pkt * 8),
+            stream_io,  # type: ignore[arg-type]
             StreamMetadata(plugin="twitch", available_qualities=["best"]),
             quality,
         )
@@ -162,18 +190,60 @@ def test_rest_lifecycle_media_headers_and_ws_events(tmp_path: Path) -> None:
             assert started.status_code == 200
             assert started.json()["runtime_state"] == "running"
 
-            media = client.get(f"/streams/{sid}/stream.ts")
-            assert media.status_code == 200
-            assert media.headers["content-type"].startswith("video/mp2t")
-            assert media.headers["access-control-allow-origin"] == "*"
-            assert media.headers["cache-control"] == "no-cache, no-store"
-            assert media.headers["x-content-type-options"] == "nosniff"
-            assert media.content[0] == 0x47
-            assert len(media.content) % 188 == 0
+            with client.stream("GET", f"/streams/{sid}/stream.ts") as media:
+                assert media.status_code == 200
+                assert media.headers["content-type"].startswith("video/mp2t")
+                assert media.headers["access-control-allow-origin"] == "*"
+                assert media.headers["cache-control"] == "no-cache, no-store"
+                assert media.headers["x-content-type-options"] == "nosniff"
+                first_chunk = next(media.iter_bytes())
+                assert first_chunk[0] == 0x47
+                assert len(first_chunk) % 188 == 0
 
             # Stop and delete
-            assert client.post(f"/api/streams/{sid}/stop").status_code == 200
+            stopped = client.post(f"/api/streams/{sid}/stop")
+            assert stopped.status_code == 200
+            assert stopped.json()["runtime_state"] == "stopped"
             assert client.delete(f"/api/streams/{sid}").status_code == 204
+
+
+def test_unexpected_upstream_eof_transitions_stream_to_error_over_ws(tmp_path: Path) -> None:
+    app = create_app(
+        config=AppConfig(data_dir=tmp_path),
+        streamlink_client=ApiFakeClient(eof_immediately=True),
+        static_dir=tmp_path / "static",
+    )
+
+    with TestClient(app) as client, client.websocket_connect("/ws") as ws:
+        assert ws.receive_json() == {"type": "snapshot", "streams": []}
+        created = client.post(
+            "/api/streams",
+            json={"name": "EofChan", "url": "https://twitch.tv/alice", "start": True},
+        )
+        assert created.status_code in (200, 201)
+        sid = created.json()["id"]
+
+        media = client.get(f"/streams/{sid}/stream.ts")
+        assert media.status_code == 200
+
+        states: list[tuple[str, str | None]] = []
+        while True:
+            ev = ws.receive_json()
+            if ev["type"] == "stream_updated" and ev["stream"]["id"] == sid:
+                states.append((ev["stream"]["runtime_state"], ev["stream"]["error_message"]))
+                if ev["stream"]["runtime_state"] == "error":
+                    break
+
+        assert states[-1] == ("error", "Upstream stream ended")
+        listed = client.get("/api/streams").json()
+        assert listed[0]["runtime_state"] == "error"
+        assert listed[0]["error_message"] == "Upstream stream ended"
+
+        stopped = client.post(f"/api/streams/{sid}/stop")
+        assert stopped.status_code == 200
+        assert stopped.json()["runtime_state"] == "stopped"
+        assert stopped.json()["error_message"] is None
+        assert client.delete(f"/api/streams/{sid}").status_code == 204
 
 
 @pytest.mark.asyncio
@@ -280,6 +350,122 @@ async def test_media_viewer_disconnect_decrements_viewer_count(tmp_path: Path) -
 
             streams_after_disconnect = (await client.get("/api/streams")).json()
             assert streams_after_disconnect[0]["viewer_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_http_disconnect_while_ws_broadcast_yields_still_delivers_viewer_count_zero(
+    tmp_path: Path,
+) -> None:
+    loop = asyncio.get_running_loop()
+    second_read_reached = asyncio.Event()
+    fake_client = BlockingFakeClient(loop, second_read_reached)
+    app = create_app(
+        config=AppConfig(data_dir=tmp_path, idle_disconnect_grace_seconds=5.0),
+        streamlink_client=fake_client,
+        static_dir=tmp_path / "empty_static",
+    )
+
+    async with app.router.lifespan_context(app):
+        ws_in: asyncio.Queue[dict[str, object]] = asyncio.Queue()
+        ws_out: asyncio.Queue[dict[str, object]] = asyncio.Queue()
+        await ws_in.put({"type": "websocket.connect"})
+
+        async def ws_receive() -> dict[str, object]:
+            return await ws_in.get()
+
+        async def ws_send(message: dict[str, object]) -> None:
+            if message.get("type") == "websocket.send":
+                # Force ConnectionManager.broadcast() to yield on every send_json()
+                # so an unshielded subscribe() finally block would be cancelled by AnyIO.
+                await asyncio.sleep(0.01)
+            await ws_out.put(message)
+
+        ws_scope = {
+            "type": "websocket",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "scheme": "ws",
+            "path": "/ws",
+            "raw_path": b"/ws",
+            "query_string": b"",
+            "headers": [],
+            "server": ("test", 80),
+            "client": ("127.0.0.1", 12346),
+        }
+        ws_task = asyncio.create_task(app(ws_scope, ws_receive, ws_send))
+
+        accept_msg = await asyncio.wait_for(ws_out.get(), timeout=2.0)
+        assert accept_msg["type"] == "websocket.accept"
+        snapshot_msg = await asyncio.wait_for(ws_out.get(), timeout=2.0)
+        snapshot_text = snapshot_msg["text"]
+        assert isinstance(snapshot_text, str)
+        assert json.loads(snapshot_text) == {"type": "snapshot", "streams": []}
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            created = await client.post(
+                "/api/streams",
+                json={
+                    "name": "ViewerWsTest",
+                    "url": "https://twitch.tv/bob",
+                    "quality": "best",
+                    "start": True,
+                },
+            )
+            sid = created.json()["id"]
+
+            async def next_ws_event() -> dict[str, object]:
+                msg = await asyncio.wait_for(ws_out.get(), timeout=2.0)
+                text = msg["text"]
+                assert isinstance(text, str)
+                return json.loads(text)
+
+            created_ev = await next_ws_event()
+            assert created_ev["type"] == "stream_updated"
+            assert created_ev["stream"]["id"] == sid
+
+            disconnect_event = asyncio.Event()
+            first_chunk_sent = asyncio.Event()
+
+            async def http_receive() -> dict[str, object]:
+                await disconnect_event.wait()
+                return {"type": "http.disconnect"}
+
+            async def http_send(message: dict[str, object]) -> None:
+                if message.get("type") == "http.response.body" and message.get("body"):
+                    first_chunk_sent.set()
+
+            http_scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": f"/streams/{sid}/stream.ts",
+                "raw_path": f"/streams/{sid}/stream.ts".encode(),
+                "query_string": b"",
+                "headers": [],
+                "server": ("test", 80),
+                "client": ("127.0.0.1", 12345),
+            }
+
+            http_task = asyncio.create_task(app(http_scope, http_receive, http_send))
+            await asyncio.wait_for(first_chunk_sent.wait(), timeout=2.0)
+
+            ev_one = await next_ws_event()
+            assert ev_one["type"] == "stream_updated"
+            assert ev_one["stream"]["viewer_count"] == 1
+
+            disconnect_event.set()
+            await asyncio.wait_for(http_task, timeout=2.0)
+
+            ev_zero = await next_ws_event()
+            assert ev_zero["type"] == "stream_updated"
+            assert ev_zero["stream"]["id"] == sid
+            assert ev_zero["stream"]["viewer_count"] == 0
+
+        await ws_in.put({"type": "websocket.disconnect", "code": 1000})
+        await asyncio.wait_for(ws_task, timeout=2.0)
 
 
 def test_api_crud_bodyless_start_probe_and_quick_play(tmp_path: Path) -> None:
@@ -448,3 +634,4 @@ def test_cli_main_prints_urls_and_runs_uvicorn(
     assert calls[0]["host"] == "0.0.0.0"
     assert calls[0]["port"] == 8123
     assert calls[0]["timeout_keep_alive"] == 30
+    assert calls[0]["timeout_graceful_shutdown"] == 3

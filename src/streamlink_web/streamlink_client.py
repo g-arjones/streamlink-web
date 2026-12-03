@@ -105,8 +105,8 @@ class RealStreamlinkClient:
         except (PluginError, StreamlinkError) as exc:
             raise StreamProbeError(f"Failed to resolve URL '{url}': {exc}") from exc
 
-        plugin = plugin_class(session, resolved_url)
         try:
+            plugin = plugin_class(session, resolved_url)
             streams = plugin.streams()
         except NoStreamsError as exc:
             raise StreamOfflineError(f"No streams found for URL: {url}") from exc
@@ -116,12 +116,28 @@ class RealStreamlinkClient:
         if not streams:
             raise StreamOfflineError(f"Stream is offline or has no playable qualities: {url}")
 
+        raw_metadata: Mapping[str, Any] = {}
+        get_metadata = getattr(plugin, "get_metadata", None)
+        if callable(get_metadata):
+            try:
+                loaded_metadata = get_metadata()
+            except (PluginError, StreamlinkError) as exc:
+                raise StreamProbeError(f"Failed to fetch metadata for '{url}': {exc}") from exc
+            if isinstance(loaded_metadata, Mapping):
+                raw_metadata = loaded_metadata
+
+        def metadata_field(name: str) -> str | None:
+            value = raw_metadata.get(name)
+            if value is None:
+                value = getattr(plugin, name, None)
+            return _optional_str(value)
+
         metadata = StreamMetadata(
             plugin=plugin_name,
-            id=_optional_str(getattr(plugin, "id", None)),
-            author=_optional_str(getattr(plugin, "author", None)),
-            title=_optional_str(getattr(plugin, "title", None)),
-            category=_optional_str(getattr(plugin, "category", None)),
+            id=metadata_field("id"),
+            author=metadata_field("author"),
+            title=metadata_field("title"),
+            category=metadata_field("category"),
             available_qualities=list(streams.keys()),
         )
         return metadata, streams

@@ -300,3 +300,71 @@ def test_pipeline_registry_supports_custom_pipelines() -> None:
     with pytest.raises(ValueError, match="must not be empty"):
         custom.name = ""
         empty_reg.register(custom)
+
+
+@pytest.mark.asyncio
+async def test_direct_mpegts_pipeline_closes_opened_off_event_loop_thread() -> None:
+    loop_thread_id = threading.get_ident()
+    close_thread_id: int | None = None
+    close_entered = threading.Event()
+    allow_close_finish = threading.Event()
+    closed = threading.Event()
+
+    class BlockingCloseIO:
+        def __init__(self) -> None:
+            self._sent_first = False
+
+        def read(self, size: int = 65536) -> bytes:
+            if not self._sent_first:
+                self._sent_first = True
+                return make_ts_packet(4) * 2
+            closed.wait(timeout=2.0)
+            return b""
+
+        def close(self) -> None:
+            nonlocal close_thread_id
+            close_thread_id = threading.get_ident()
+            close_entered.set()
+            allow_close_finish.wait(timeout=2.0)
+            closed.set()
+
+    meta = StreamMetadata(plugin="test", available_qualities=["best"])
+    opened = OpenedStream(BlockingCloseIO(), meta, "best")
+    pipeline = DirectMpegTsPipeline(chunk_size=188 * 2)
+    stop_event = threading.Event()
+    gen = pipeline.stream_chunks(lambda: opened, stop_event)
+
+    first = await gen.__anext__()
+    assert first == make_ts_packet(4) * 2
+
+    aclose_task = asyncio.create_task(gen.aclose())
+    while not close_entered.is_set():
+        await asyncio.sleep(0.005)
+
+    # Event loop remains responsive while opened.close() blocks in worker thread.
+    ticks = 0
+
+    async def tick() -> None:
+        nonlocal ticks
+        for _ in range(3):
+            await asyncio.sleep(0.005)
+            ticks += 1
+
+    await tick()
+    assert ticks == 3
+    assert not aclose_task.done()
+
+    # Secondary cancellation interrupts awaiting close, yet shielded close still finishes.
+    aclose_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await aclose_task
+
+    allow_close_finish.set()
+    for _ in range(100):
+        if closed.is_set():
+            break
+        await asyncio.sleep(0.01)
+
+    assert closed.is_set()
+    assert close_thread_id is not None
+    assert close_thread_id != loop_thread_id

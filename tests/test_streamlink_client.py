@@ -199,3 +199,77 @@ def test_open_stream_maps_open_error_and_is_thread_safe_on_close() -> None:
 
     assert good.closed is True
     assert good.close_count == 1
+
+
+@pytest.mark.asyncio
+async def test_probe_invokes_get_metadata_for_lazy_metadata_plugins() -> None:
+    class LazyMetadataPlugin:
+        def __init__(self, session, url) -> None:
+            self.id = None
+            self.author = None
+            self.title = None
+            self.category = None
+            self.metadata_calls = 0
+
+        def streams(self):
+            return {"1080p60": FakeStream(), "best": FakeStream()}
+
+        def get_metadata(self):
+            self.metadata_calls += 1
+            self.id = "98765"
+            self.author = "LazyChannel"
+            self.title = "Streamlink 8.x Lazy Title"
+            self.category = "Software and Game Development"
+            return {
+                "id": self.id,
+                "author": self.author,
+                "title": self.title,
+                "category": self.category,
+            }
+
+    plugins: list[LazyMetadataPlugin] = []
+
+    def plugin_factory(session, url):
+        plugin = LazyMetadataPlugin(session, url)
+        plugins.append(plugin)
+        return plugin
+
+    client = RealStreamlinkClient(
+        AppConfig(),
+        session_factory=lambda: FakeSession(plugin_factory=plugin_factory),
+    )
+    meta = await client.probe("https://twitch.tv/lazychannel")
+
+    assert len(plugins) == 1
+    assert plugins[0].metadata_calls == 1
+    assert meta.id == "98765"
+    assert meta.author == "LazyChannel"
+    assert meta.title == "Streamlink 8.x Lazy Title"
+    assert meta.category == "Software and Game Development"
+    assert meta.available_qualities == ["1080p60", "best"]
+
+
+@pytest.mark.asyncio
+async def test_probe_and_open_map_plugin_init_and_metadata_errors() -> None:
+    def failing_init_plugin(session, url):
+        raise PluginError("The input URL did not match any of this plugin's matchers")
+
+    c_init = RealStreamlinkClient(
+        AppConfig(),
+        session_factory=lambda: FakeSession(plugin_factory=failing_init_plugin),
+    )
+    with pytest.raises(StreamProbeError, match="Failed to fetch streams"):
+        await c_init.probe("https://twitch.tv/bad-match")
+    with pytest.raises(StreamProbeError, match="Failed to fetch streams"):
+        c_init.open_stream("https://twitch.tv/bad-match", "best")
+
+    class BrokenMetaPlugin(FakePlugin):
+        def get_metadata(self):
+            raise PluginError("metadata API failed")
+
+    c_meta = RealStreamlinkClient(
+        AppConfig(),
+        session_factory=lambda: FakeSession(plugin_factory=lambda s, u: BrokenMetaPlugin(s, u)),
+    )
+    with pytest.raises(StreamProbeError, match="Failed to fetch metadata"):
+        await c_meta.probe("https://twitch.tv/broken-meta")
