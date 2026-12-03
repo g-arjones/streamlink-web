@@ -536,6 +536,9 @@ class StreamManager:
             pipeline=pipeline,
             open_fn=open_fn,
             idle_grace_seconds=self._config.idle_disconnect_grace_seconds,
+            subscriber_queue_size=self._config.subscriber_queue_size,
+            midstream_retry_attempts=self._config.midstream_retry_attempts,
+            midstream_retry_delay_seconds=self._config.midstream_retry_delay_seconds,
             on_viewer_count_change=on_viewer_count_change,
             on_stream_error=on_stream_error,
         )

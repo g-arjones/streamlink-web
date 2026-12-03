@@ -28,7 +28,10 @@ def test_load_config_creates_default_file_and_applies_env_override(tmp_path, mon
     assert (tmp_path / "config.json").exists()
     assert cfg.port == 8000
     assert cfg.default_pipeline == "direct_ts"
-    assert cfg.idle_disconnect_grace_seconds == 3.0
+    assert cfg.idle_disconnect_grace_seconds == 10.0
+    assert cfg.subscriber_queue_size == 256
+    assert cfg.midstream_retry_attempts == 2
+    assert cfg.midstream_retry_delay_seconds == 1.0
 
     (tmp_path / "config.json").write_text(json.dumps({"port": 9000, "default_quality": "720p"}))
     monkeypatch.setenv("STREAMLINK_WEB_PORT", "9123")
@@ -71,6 +74,41 @@ def test_load_config_plugin_dirs_from_file_and_env(tmp_path, monkeypatch):
     monkeypatch.setenv("STREAMLINK_WEB_PLUGIN_DIRS", json.dumps([str(dir_b)]))
     cfg_env = load_config(data_dir=tmp_path)
     assert cfg_env.plugin_dirs == [dir_b]
+
+
+def test_load_config_resilience_overrides_and_validation(tmp_path, monkeypatch):
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "idle_disconnect_grace_seconds": 12.5,
+                "subscriber_queue_size": 512,
+                "midstream_retry_attempts": 4,
+                "midstream_retry_delay_seconds": 0.5,
+            }
+        )
+    )
+    cfg_file = load_config(data_dir=tmp_path)
+    assert cfg_file.idle_disconnect_grace_seconds == 12.5
+    assert cfg_file.subscriber_queue_size == 512
+    assert cfg_file.midstream_retry_attempts == 4
+    assert cfg_file.midstream_retry_delay_seconds == 0.5
+
+    monkeypatch.setenv("STREAMLINK_WEB_SUBSCRIBER_QUEUE_SIZE", "128")
+    monkeypatch.setenv("STREAMLINK_WEB_MIDSTREAM_RETRY_ATTEMPTS", "1")
+    monkeypatch.setenv("STREAMLINK_WEB_MIDSTREAM_RETRY_DELAY_SECONDS", "2.5")
+    cfg_env = load_config(data_dir=tmp_path)
+    assert cfg_env.subscriber_queue_size == 128
+    assert cfg_env.midstream_retry_attempts == 1
+    assert cfg_env.midstream_retry_delay_seconds == 2.5
+
+    with pytest.raises(ValidationError):
+        AppConfig(subscriber_queue_size=0)
+    with pytest.raises(ValidationError):
+        AppConfig(midstream_retry_attempts=-1)
+    with pytest.raises(ValidationError):
+        AppConfig(midstream_retry_delay_seconds=-0.5)
+    with pytest.raises(ValidationError):
+        AppConfig(idle_disconnect_grace_seconds=-1.0)
 
 
 @pytest.mark.parametrize(

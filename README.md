@@ -60,7 +60,10 @@ Settings are resolved in precedence order:
 | `port` | `STREAMLINK_WEB_PORT` | `8000` | HTTP/WebSocket listening port. |
 | `default_pipeline` | `STREAMLINK_WEB_DEFAULT_PIPELINE` | `"direct_ts"` | Default media pipeline for new streams and Quick Play. |
 | `default_quality` | `STREAMLINK_WEB_DEFAULT_QUALITY` | `"best"` | Default quality key when none is specified. |
-| `idle_disconnect_grace_seconds` | `STREAMLINK_WEB_IDLE_DISCONNECT_GRACE_SECONDS` | `3.0` | Delay before closing an upstream stream after the last viewer disconnects. |
+| `idle_disconnect_grace_seconds` | `STREAMLINK_WEB_IDLE_DISCONNECT_GRACE_SECONDS` | `10.0` | Delay before closing an upstream stream after the last viewer disconnects. |
+| `subscriber_queue_size` | `STREAMLINK_WEB_SUBSCRIBER_QUEUE_SIZE` | `256` | Per-viewer MPEG-TS chunk queue capacity (~16 MB at 64 KB chunks) before evicting a slow consumer. |
+| `midstream_retry_attempts` | `STREAMLINK_WEB_MIDSTREAM_RETRY_ATTEMPTS` | `2` | Maximum bounded upstream reopen attempts after a transient mid-stream failure. |
+| `midstream_retry_delay_seconds` | `STREAMLINK_WEB_MIDSTREAM_RETRY_DELAY_SECONDS` | `1.0` | Base exponential backoff delay in seconds between mid-stream upstream retry attempts. |
 | `probe_timeout_seconds` | `STREAMLINK_WEB_PROBE_TIMEOUT_SECONDS` | `15.0` | Timeout in seconds for probing stream metadata. |
 | `streamlink_options` | `STREAMLINK_WEB_STREAMLINK_OPTIONS` | `{}` | Mapping of Streamlink session options (e.g. `{"twitch-disable-ads": true}`). |
 | `plugin_dirs` | `STREAMLINK_WEB_PLUGIN_DIRS` | `[]` | Extra directories of custom Streamlink plugins loaded after bundled plugins (user plugins override bundled ones). |

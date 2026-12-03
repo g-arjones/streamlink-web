@@ -209,7 +209,7 @@ def test_rest_lifecycle_media_headers_and_ws_events(tmp_path: Path) -> None:
 
 def test_unexpected_upstream_eof_transitions_stream_to_error_over_ws(tmp_path: Path) -> None:
     app = create_app(
-        config=AppConfig(data_dir=tmp_path),
+        config=AppConfig(data_dir=tmp_path, midstream_retry_delay_seconds=0.0),
         streamlink_client=ApiFakeClient(eof_immediately=True),
         static_dir=tmp_path / "static",
     )

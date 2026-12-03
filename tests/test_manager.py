@@ -433,7 +433,12 @@ async def test_update_running_stream_recreates_broadcaster_and_closes_old(tmp_pa
 
 @pytest.mark.asyncio
 async def test_probe_stream_and_midstream_error_and_ws_serialization(tmp_path) -> None:
-    cfg = AppConfig(data_dir=tmp_path, idle_disconnect_grace_seconds=0.05)
+    cfg = AppConfig(
+        data_dir=tmp_path,
+        idle_disconnect_grace_seconds=0.05,
+        midstream_retry_attempts=0,
+        midstream_retry_delay_seconds=0.0,
+    )
     store = StateStore(tmp_path / "state.json")
     client = BlockingInfiniteClient(fail_after_packets=1)
     ws = RecordingWs()
@@ -774,3 +779,111 @@ async def test_concurrent_shutdown_during_probe_in_update_and_restore(tmp_path) 
     assert restored.desired_state == "running"
     assert mgr2._entries[s.id].broadcaster is None
     assert (await store.load()).streams[0].desired_state == "running"
+
+
+@pytest.mark.asyncio
+async def test_manager_wires_resilience_config_and_recovers_from_transient_drop(tmp_path) -> None:
+    attempt2_ready = threading.Event()
+    attempt2_closed = threading.Event()
+
+    class TransientThenOfflineClient(FakeClient):
+        def __init__(self, *, mode: str) -> None:
+            super().__init__()
+            self._mode = mode
+
+        def open_stream(self, url: str, quality: str) -> OpenedStream:
+            self.open_calls += 1
+            self.open_requests.append((url, quality))
+            pkt = bytes([0x47]) + bytes([self.open_calls]) * 187
+
+            if self._mode == "transient":
+                if self.open_calls == 1:
+                    return OpenedStream(
+                        io.BytesIO(pkt * 2),
+                        StreamMetadata(plugin="twitch", available_qualities=list(self.qualities)),
+                        quality,
+                    )
+
+                class LiveAfterRecoveryIO:
+                    def __init__(self) -> None:
+                        self._sent = False
+
+                    def read(self, size: int = 65536) -> bytes:
+                        if not self._sent:
+                            self._sent = True
+                            attempt2_ready.set()
+                            return pkt * 2
+                        attempt2_closed.wait(timeout=2.0)
+                        return b""
+
+                    def close(self) -> None:
+                        attempt2_closed.set()
+
+                return OpenedStream(
+                    LiveAfterRecoveryIO(),
+                    StreamMetadata(plugin="twitch", available_qualities=list(self.qualities)),
+                    quality,
+                )
+
+            if self.open_calls == 1:
+                return OpenedStream(
+                    io.BytesIO(pkt * 2),
+                    StreamMetadata(plugin="twitch", available_qualities=list(self.qualities)),
+                    quality,
+                )
+            raise StreamOfflineError("Channel ended")
+
+    cfg = AppConfig(
+        data_dir=tmp_path,
+        idle_disconnect_grace_seconds=0.2,
+        subscriber_queue_size=128,
+        midstream_retry_attempts=2,
+        midstream_retry_delay_seconds=0.0,
+    )
+    store = StateStore(tmp_path / "state.json")
+    client = TransientThenOfflineClient(mode="transient")
+    ws = RecordingWs()
+    mgr = StreamManager(cfg, store, client, create_default_registry(), ws)
+    await mgr.startup()
+
+    s = await mgr.create_favorite(
+        CreateStreamRequest(name="Resilient", url="https://twitch.tv/resilient", start=True)
+    )
+    bc, _ = mgr.get_broadcaster(s.id)
+    assert bc._subscriber_queue_size == 128
+    assert bc._midstream_retry_attempts == 2
+    assert bc._midstream_retry_delay_seconds == 0.0
+    assert bc._idle_grace_seconds == 0.2
+
+    # First viewer gets attempt 1's chunks; attempt 2 recovers cleanly without runtime_state="error"
+    got1 = [chunk async for chunk in bc.subscribe()]
+    assert len(got1) >= 1
+    assert attempt2_ready.wait(timeout=1.0)
+    view_after_recovery = mgr.get_stream(s.id)
+    assert view_after_recovery is not None
+    assert view_after_recovery.runtime_state == "running"
+    assert client.open_calls == 2
+    await mgr.shutdown()
+
+    # Permanent StreamOfflineError on mid-stream retry fails fast to runtime_state="error"
+    offline_client = TransientThenOfflineClient(mode="offline")
+    mgr2 = StreamManager(
+        cfg,
+        StateStore(tmp_path / "state2.json"),
+        offline_client,
+        create_default_registry(),
+        RecordingWs(),
+    )
+    await mgr2.startup()
+    s2 = await mgr2.create_favorite(
+        CreateStreamRequest(name="Ending", url="https://twitch.tv/ending", start=True)
+    )
+    bc2, _ = mgr2.get_broadcaster(s2.id)
+    got2 = [chunk async for chunk in bc2.subscribe()]
+    assert len(got2) >= 1
+    assert offline_client.open_calls == 2
+    ended_view = mgr2.get_stream(s2.id)
+    assert ended_view is not None
+    assert ended_view.runtime_state == "error"
+    assert ended_view.error_message is not None and "Channel ended" in ended_view.error_message
+    await mgr2.shutdown()
