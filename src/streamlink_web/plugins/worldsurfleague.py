@@ -15,7 +15,7 @@ import re
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
-from streamlink.exceptions import PluginError
+from streamlink.exceptions import NoPluginError, PluginError
 from streamlink.logger import getLogger
 from streamlink.plugin import Plugin, pluginmatcher
 from streamlink.plugin.api import validate
@@ -74,14 +74,22 @@ class WorldSurfLeague(Plugin):
     _AUTHOR = "World Surf League"
     _DEFAULT_CATEGORY = "Surfing"
 
-    _YOUTUBE_HOSTS = frozenset(
+    _YOUTUBE_NOCOOKIE_HOSTS = frozenset(
         {
-            "youtube.com",
-            "www.youtube.com",
             "youtube-nocookie.com",
             "www.youtube-nocookie.com",
-            "youtu.be",
         }
+    )
+
+    _YOUTUBE_HOSTS = (
+        frozenset(
+            {
+                "youtube.com",
+                "www.youtube.com",
+                "youtu.be",
+            }
+        )
+        | _YOUTUBE_NOCOOKIE_HOSTS
     )
 
     _RE_EMBED_CONFIG = re.compile(r"\bvar\s+config\s*=\s*")
@@ -131,14 +139,15 @@ class WorldSurfLeague(Plugin):
 
     @classmethod
     def _extract_event_name(cls, text: str) -> str | None:
-        match = cls._RE_EVENT_NAME.search(text)
-        if not match:
-            return None
-        try:
-            decoded = json.loads(f'"{match.group(1)}"')
-        except json.JSONDecodeError:
-            decoded = match.group(1)
-        return _non_empty_str(decoded)
+        for match in cls._RE_EVENT_NAME.finditer(text):
+            try:
+                decoded = json.loads(f'"{match.group(1)}"')
+            except json.JSONDecodeError:
+                decoded = match.group(1)
+            cleaned = _non_empty_str(decoded)
+            if cleaned:
+                return cleaned
+        return None
 
     def _is_http_url(self, value: object) -> bool:
         if not isinstance(value, str):
@@ -212,7 +221,13 @@ class WorldSurfLeague(Plugin):
             return publish_url.strip()
         return None
 
-    def _resolve_embed(self, embed_url: str) -> dict[str, HLSStream] | None:
+    def _resolve_embed(
+        self,
+        embed_url: str,
+        *,
+        fallback_id: str | None = None,
+        fallback_title: str | None = None,
+    ) -> dict[str, HLSStream] | None:
         res = self.session.http.get(embed_url)
         html_text = res.text
 
@@ -235,11 +250,13 @@ class WorldSurfLeague(Plugin):
             or _non_empty_str(config.get("contentId"))
             or _non_empty_str(tracking.get("content_id"))
             or _non_empty_str(config.get("providerVideoId"))
+            or fallback_id
         )
         self.title = (
             self.title
             or _non_empty_str(player_config.get("title"))
             or _non_empty_str(tracking.get("content_title"))
+            or fallback_title
         )
         self.category = (
             self.category
@@ -254,16 +271,24 @@ class WorldSurfLeague(Plugin):
 
         return self._resolve_hls(hls_url, is_live=bool(config.get("isLive")))
 
-    def _find_youtube_iframe_url(self, doc: Any) -> str | None:
+    def _iter_youtube_iframe_urls(self, doc: Any) -> list[str]:
+        urls: list[str] = []
         for iframe in doc.xpath(".//iframe[@src]"):
             raw_src = _non_empty_str(iframe.get("src"))
             if not raw_src:
                 continue
             resolved = urljoin(self.url, raw_src)
-            host = (urlsplit(resolved).hostname or "").lower()
-            if host in self._YOUTUBE_HOSTS:
-                return resolved
-        return None
+            parts = urlsplit(resolved)
+            host = (parts.hostname or "").lower()
+            if host not in self._YOUTUBE_HOSTS:
+                continue
+            if host in self._YOUTUBE_NOCOOKIE_HOSTS:
+                netloc = f"www.youtube.com:{parts.port}" if parts.port else "www.youtube.com"
+                resolved = urlunsplit(
+                    (parts.scheme, netloc, parts.path, parts.query, parts.fragment)
+                )
+            urls.append(resolved)
+        return urls
 
     def _get_streams(self):
         self.author = self._AUTHOR
@@ -277,12 +302,16 @@ class WorldSurfLeague(Plugin):
         res = self.session.http.get(self.url)
         html_text = res.text
         doc = validate.Schema(validate.parse_html()).validate(html_text)
+        if doc is None:
+            log.debug("Empty HTML response for %s", self.url)
+            return None
 
-        og_title = doc.xpath("string(.//meta[@property='og:title']/@content)")
+        og_title = _non_empty_str(doc.xpath("string(.//meta[@property='og:title']/@content)"))
         self.category = self._extract_event_name(html_text)
 
         players = doc.xpath(
-            ".//div[contains(concat(' ', normalize-space(@class), ' '), ' video-item-player ')]"
+            ".//div[contains(concat(' ', normalize-space(@class), ' '), ' video-item-player ')"
+            " and (@data-embed-url or (@data-provider-code and @data-provider-video-id))]"
         )
         if not players:
             players = doc.xpath(
@@ -290,10 +319,17 @@ class WorldSurfLeague(Plugin):
             )
 
         if not players:
-            yt_iframe = self._find_youtube_iframe_url(doc)
-            if yt_iframe:
+            for yt_iframe in self._iter_youtube_iframe_urls(doc):
                 log.debug("Delegating embedded YouTube iframe: %s", yt_iframe)
-                return self.session.streams(yt_iframe)
+                try:
+                    streams = self.session.streams(yt_iframe)
+                except NoPluginError:
+                    log.debug("Skipping non-playable YouTube iframe: %s", yt_iframe)
+                    continue
+                if streams:
+                    self.title = self.title or og_title
+                    self.category = self.category or self._DEFAULT_CATEGORY
+                    return streams
             log.debug("No playable WSL video player found on %s", self.url)
             return None
 
@@ -304,18 +340,24 @@ class WorldSurfLeague(Plugin):
         embed_path = _non_empty_str(player.get("data-embed-url"))
         video_title = _non_empty_str(player.get("data-video-title"))
 
-        self.id = content_id or self.id or provider_video_id
-        self.title = video_title or _non_empty_str(og_title)
-        self.category = self.category or self._DEFAULT_CATEGORY
+        self.id = content_id or self.id
+        self.title = video_title
 
         if provider_code.lower() == "youtube" and provider_video_id:
+            self.id = self.id or provider_video_id
+            self.title = self.title or og_title
+            self.category = self.category or self._DEFAULT_CATEGORY
             yt_url = f"https://www.youtube.com/watch?v={provider_video_id}"
             log.debug("Delegating YouTube provider video: %s", yt_url)
             return self.session.streams(yt_url)
 
         if embed_path:
             embed_url = urljoin(self.url, embed_path)
-            return self._resolve_embed(embed_url)
+            return self._resolve_embed(
+                embed_url,
+                fallback_id=provider_video_id,
+                fallback_title=og_title,
+            )
 
         if provider_code and provider_video_id:
             query: dict[str, str] = {
@@ -325,7 +367,11 @@ class WorldSurfLeague(Plugin):
             if self.id:
                 query["contentId"] = self.id
             embed_url = urljoin(self.url, f"/videoembed?{urlencode(query)}")
-            return self._resolve_embed(embed_url)
+            return self._resolve_embed(
+                embed_url,
+                fallback_id=provider_video_id,
+                fallback_title=og_title,
+            )
 
         return None
 

@@ -575,17 +575,132 @@ def test_youtube_provider_and_iframe_delegation(monkeypatch: pytest.MonkeyPatch)
     # 2. YouTube iframe fallback on an event page without video-item-player
     event_url = "https://www.worldsurfleague.com/events/2026/ct/543/philippines-pro/main"
     event_html = (
-        "<html><body>"
-        '<iframe src="https://www.youtube.com/embed/abc123XYZ09?autoplay=1"></iframe>'
+        '<html><head><meta property="og:title" content="Live Event Stream"></head><body>'
+        '<div class="video-item-player"></div>'
+        '<iframe src="https://www.youtube.com/subscribe_embed?channel=wsl"></iframe>'
+        '<iframe src="https://www.youtube-nocookie.com/embed/abc123XYZ09?autoplay=1"></iframe>'
         "</body></html>"
     )
     session2, _ = _make_session({event_url: (200, event_html, "text/html")})
     delegated_urls.clear()
-    monkeypatch.setattr(session2, "streams", fake_streams)
+
+    def selective_fake_streams(url: str, **_kwargs: Any) -> dict[str, Any]:
+        delegated_urls.append(url)
+        if "subscribe_embed" in url:
+            raise NoPluginError
+        return {"best": sentinel}
+
+    monkeypatch.setattr(session2, "streams", selective_fake_streams)
     _name, plugin_cls2, resolved2 = session2.resolve_url_no_redirect(event_url)
-    streams2 = plugin_cls2(session2, resolved2).streams()
-    assert delegated_urls == ["https://www.youtube.com/embed/abc123XYZ09?autoplay=1"]
+    plugin2 = plugin_cls2(session2, resolved2)
+    streams2 = plugin2.streams()
+    assert delegated_urls == [
+        "https://www.youtube.com/subscribe_embed?channel=wsl",
+        "https://www.youtube.com/embed/abc123XYZ09?autoplay=1",
+    ]
     assert streams2["best"] is sentinel
+    assert plugin2.get_title() == "Live Event Stream"
+    assert plugin2.get_category() == "Surfing"
+
+
+def test_empty_html_response_returns_no_streams_without_crashing() -> None:
+    event_url = "https://www.worldsurfleague.com/events/2026/ct/543/philippines-pro/main"
+    session, _ = _make_session({event_url: (200, "", "text/html")})
+    _name, plugin_cls, resolved = session.resolve_url_no_redirect(event_url)
+    assert plugin_cls(session, resolved).streams() == {}
+
+
+def test_embed_metadata_not_shadowed_by_page_fallbacks_and_empty_event_names_skipped() -> None:
+    event_url = "https://www.worldsurfleague.com/events/2026/ct/543/philippines-pro/main"
+    embed_url = (
+        "https://www.worldsurfleague.com/videoembed?providerCode=aws&providerVideoId=uuid-meta"
+    )
+    publish_url = "https://api.worldsurfleague.com/v1/video/publishpoint?id=uuid-meta"
+    hls_url = "https://cdn.example/meta.m3u8"
+
+    # Outer page has generic og:title, empty data-content-id/data-video-title,
+    # and an earlier empty event_names before a later populated event_names.
+    event_html = (
+        "<!DOCTYPE html><html><head>"
+        '<meta property="og:title" content="Generic Event Page Title">'
+        "</head><body>"
+        '<div class="video-item-player" '
+        'data-provider-code="aws" '
+        'data-provider-video-id="uuid-meta" '
+        'data-embed-url="/videoembed?providerCode=aws&amp;providerVideoId=uuid-meta"></div>'
+        '<script>var a = {"event_names":""};</script>'
+        "</body></html>"
+    )
+    embed_html = _embed_html(
+        {
+            "publishPointUrl": publish_url,
+            "publishPointType": "aws",
+            "providerVideoId": "uuid-meta",
+            "contentId": "777888",
+            "isLive": True,
+            "playerConfig": {"title": "Specific Broadcast Title"},
+        },
+        tracking={"event_names": "Pipe Pro", "content_id": "777888"},
+    )
+    publish_json = json.dumps({"videoPublishPoints": {"aws": {"uuid-meta": hls_url}}})
+
+    session, _ = _make_session(
+        {
+            event_url: (200, event_html, "text/html"),
+            embed_url: (200, embed_html, "text/html"),
+            publish_url: (200, publish_json, "application/json"),
+            hls_url: (200, SAMPLE_MASTER_M3U8, "application/vnd.apple.mpegurl"),
+        }
+    )
+
+    _name, plugin_cls, resolved = session.resolve_url_no_redirect(event_url)
+    plugin = plugin_cls(session, resolved)
+    streams = plugin.streams()
+
+    assert "720p" in streams
+    assert plugin.get_id() == "777888"
+    assert plugin.get_title() == "Specific Broadcast Title"
+    assert plugin.get_category() == "Pipe Pro"
+
+
+def test_extract_event_name_skips_earlier_empty_value() -> None:
+    post_url = "https://www.worldsurfleague.com/posts/562659/sample"
+    embed_url = "https://www.worldsurfleague.com/videoembed?providerCode=aws&providerVideoId=uuid-e"
+    publish_url = "https://api.worldsurfleague.com/v1/video/publishpoint?id=uuid-e"
+    hls_url = "https://cdn.example/e.m3u8"
+
+    post_html = (
+        "<html><body>"
+        '<div class="video-item-player" data-content-id="562659" '
+        'data-provider-code="aws" data-provider-video-id="uuid-e" '
+        'data-embed-url="/videoembed?providerCode=aws&amp;providerVideoId=uuid-e" '
+        'data-video-title="Heat 2"></div>'
+        '<script>var x={"event_names":""}; var y={"event_names":"Margaret River Pro"};</script>'
+        "</body></html>"
+    )
+    embed_html = _embed_html(
+        {
+            "publishPointUrl": publish_url,
+            "publishPointType": "aws",
+            "providerVideoId": "uuid-e",
+            "isLive": False,
+        }
+    )
+    publish_json = json.dumps({"videoPublishPoints": {"aws": {"uuid-e": hls_url}}})
+
+    session, _ = _make_session(
+        {
+            post_url: (200, post_html, "text/html"),
+            embed_url: (200, embed_html, "text/html"),
+            publish_url: (200, publish_json, "application/json"),
+            hls_url: (200, SAMPLE_MASTER_M3U8, "application/vnd.apple.mpegurl"),
+        }
+    )
+
+    _name, plugin_cls, resolved = session.resolve_url_no_redirect(post_url)
+    plugin = plugin_cls(session, resolved)
+    assert "720p" in plugin.streams()
+    assert plugin.get_category() == "Margaret River Pro"
 
 
 def test_offline_event_and_malformed_responses_return_no_streams() -> None:
