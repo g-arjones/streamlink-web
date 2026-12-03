@@ -67,7 +67,7 @@ export function Dashboard({ streams, connected, lanUrls, onWatch }: DashboardPro
   }
 
   return (
-    <Container size="xl" pt={28} pb="xl" px="md">
+    <Container size="xl" pt={28} pb="xl" pl="md" pr="md">
       <Stack gap="xl">
         <Group justify="space-between" align="center" wrap="wrap" gap="md">
           <Group gap="md" wrap="wrap" align="center">

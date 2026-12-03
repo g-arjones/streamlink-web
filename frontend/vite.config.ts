@@ -2,6 +2,7 @@ import { writeFileSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import react from '@vitejs/plugin-react';
 import { defineConfig, type Plugin } from 'vite';
+import { postcssWebosCompat } from './src/compat/postcssWebosCompat';
 
 const staticOutDir = resolve(__dirname, '../src/streamlink_web/static');
 
@@ -17,7 +18,14 @@ function preserveStaticGitkeep(): Plugin {
 
 export default defineConfig({
   plugins: [react(), preserveStaticGitkeep()],
+  css: {
+    postcss: {
+      plugins: [postcssWebosCompat()],
+    },
+  },
   build: {
+    target: 'chrome68',
+    cssTarget: 'chrome68',
     outDir: '../src/streamlink_web/static',
     emptyOutDir: true,
   },
