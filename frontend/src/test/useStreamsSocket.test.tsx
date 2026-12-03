@@ -1,0 +1,118 @@
+import { act, renderHook } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useStreamsSocket } from "../api/useStreamsSocket";
+import type { StreamView } from "../api/types";
+
+class FakeWebSocket {
+  static instances: FakeWebSocket[] = [];
+  onopen: (() => void) | null = null;
+  onmessage: ((ev: { data: string }) => void) | null = null;
+  onclose: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  closed = false;
+
+  constructor(public url: string) {
+    FakeWebSocket.instances.push(this);
+  }
+  close() {
+    this.closed = true;
+  }
+}
+
+const sampleStream: StreamView = {
+  id: "s1",
+  name: "Alice",
+  url: "https://twitch.tv/alice",
+  quality: "1080p60",
+  pipeline: "direct_ts",
+  desired_state: "running",
+  runtime_state: "running",
+  is_favorite: true,
+  viewer_count: 1,
+  error_message: null,
+  stream_url: "/streams/s1/stream.ts",
+  player_mode: "mpegts",
+  last_metadata: null,
+};
+
+describe("useStreamsSocket", () => {
+  beforeEach(() => {
+    FakeWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it("applies snapshot, stream_updated, and stream_deleted events", () => {
+    const { result } = renderHook(() => useStreamsSocket());
+    const ws = FakeWebSocket.instances[0];
+
+    act(() => {
+      ws.onopen?.();
+      ws.onmessage?.({ data: JSON.stringify({ type: "snapshot", streams: [sampleStream] }) });
+    });
+    expect(result.current.connected).toBe(true);
+    expect(result.current.error).toBeNull();
+    expect(result.current.streams).toHaveLength(1);
+
+    act(() => {
+      ws.onmessage?.({
+        data: JSON.stringify({
+          type: "stream_updated",
+          stream: { ...sampleStream, viewer_count: 2 },
+        }),
+      });
+    });
+    expect(result.current.streams[0].viewer_count).toBe(2);
+
+    const secondStream: StreamView = { ...sampleStream, id: "s2", name: "Bob" };
+    act(() => {
+      ws.onmessage?.({
+        data: JSON.stringify({ type: "stream_updated", stream: secondStream }),
+      });
+    });
+    expect(result.current.streams).toHaveLength(2);
+
+    act(() => {
+      ws.onmessage?.({ data: JSON.stringify({ type: "stream_deleted", stream_id: "s1" }) });
+    });
+    expect(result.current.streams).toHaveLength(1);
+    expect(result.current.streams[0].id).toBe("s2");
+  });
+
+  it("reconnects with bounded backoff on close and cleans up on unmount", () => {
+    vi.useFakeTimers();
+    const { result, unmount } = renderHook(() => useStreamsSocket());
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    const ws1 = FakeWebSocket.instances[0];
+
+    act(() => {
+      ws1.onopen?.();
+    });
+    expect(result.current.connected).toBe(true);
+
+    act(() => {
+      ws1.onerror?.();
+      ws1.onclose?.();
+    });
+    expect(result.current.connected).toBe(false);
+    expect(result.current.error).toBeTruthy();
+
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    const ws2 = FakeWebSocket.instances[1];
+
+    act(() => {
+      ws2.onopen?.();
+    });
+    expect(result.current.connected).toBe(true);
+    expect(result.current.error).toBeNull();
+
+    unmount();
+    expect(ws2.closed).toBe(true);
+  });
+});
