@@ -379,9 +379,11 @@ async def test_sole_slow_viewer_eviction_schedules_idle_grace() -> None:
 async def test_reentrant_close_inside_on_stream_error_does_not_deadlock() -> None:
     errors: list[str] = []
     bc_ref: list[StreamBroadcaster] = []
+    first_consumed = asyncio.Event()
 
     async def fail_script(attempt: int, stop_event: threading.Event) -> AsyncIterator[bytes]:
         yield make_ts_packet(1)
+        await first_consumed.wait()
         raise RuntimeError("upstream reset")
 
     async def on_err_closing(msg: str) -> None:
@@ -395,10 +397,130 @@ async def test_reentrant_close_inside_on_stream_error_does_not_deadlock() -> Non
     )
     bc_ref.append(bc)
 
-    got = [chunk async for chunk in bc.subscribe()]
+    got: list[bytes] = []
+    async for chunk in bc.subscribe():
+        got.append(chunk)
+        first_consumed.set()
+
     assert got == [make_ts_packet(1)]
     assert errors == ["upstream reset"]
     assert bc.is_active is False
+
+
+@pytest.mark.asyncio
+async def test_stream_error_fires_before_subscribers_disconnected_or_viewer_count_zero() -> None:
+    events: list[tuple[str, object]] = []
+    viewer_exited = asyncio.Event()
+    first_consumed = asyncio.Event()
+
+    async def fail_script(attempt: int, stop_event: threading.Event) -> AsyncIterator[bytes]:
+        yield make_ts_packet(3)
+        await first_consumed.wait()
+        raise RuntimeError("midstream boom")
+
+    bc_ref: list[StreamBroadcaster] = []
+
+    async def on_count(n: int) -> None:
+        events.append(("count", n))
+        if n == 0:
+            await asyncio.sleep(0)
+
+    async def on_err(msg: str) -> None:
+        assert not viewer_exited.is_set()
+        assert bc_ref[0].viewer_count == 1
+        assert bc_ref[0].is_active is False
+        events.append(("error", msg))
+        # Even if on_stream_error yields, subscribers stay connected until it completes
+        await asyncio.sleep(0.02)
+        assert not viewer_exited.is_set()
+
+    bc = StreamBroadcaster(
+        FakePipeline(fail_script),
+        _unused_open,
+        on_viewer_count_change=on_count,
+        on_stream_error=on_err,
+    )
+    bc_ref.append(bc)
+
+    got: list[bytes] = []
+    async for chunk in bc.subscribe():
+        got.append(chunk)
+        first_consumed.set()
+    viewer_exited.set()
+
+    assert got == [make_ts_packet(3)]
+    assert events == [
+        ("count", 1),
+        ("error", "midstream boom"),
+        ("count", 0),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_close_terminates_buffered_subscriber_immediately_while_eof_drains() -> None:
+    chunks = [make_ts_packet(i) for i in range(6)]
+    emitted_all = asyncio.Event()
+    resume_consumer = asyncio.Event()
+
+    async def burst_script(attempt: int, stop_event: threading.Event) -> AsyncIterator[bytes]:
+        for chunk in chunks:
+            yield chunk
+        emitted_all.set()
+        while not stop_event.is_set():
+            await asyncio.sleep(0.01)
+
+    bc = StreamBroadcaster(
+        FakePipeline(burst_script),
+        _unused_open,
+        subscriber_queue_size=16,
+    )
+
+    got_on_close: list[bytes] = []
+
+    async def buffered_consumer() -> None:
+        async for chunk in bc.subscribe():
+            got_on_close.append(chunk)
+            if len(got_on_close) == 1:
+                await resume_consumer.wait()
+
+    consumer_task = asyncio.create_task(buffered_consumer())
+    await emitted_all.wait()
+    await asyncio.sleep(0.01)  # allow remaining 5 chunks to buffer in subscriber queue
+
+    await bc.close()
+    resume_consumer.set()
+    await asyncio.wait_for(consumer_task, timeout=1.0)
+    assert got_on_close == [chunks[0]]
+
+    # Non-closed EOF still drains all buffered chunks cleanly
+    eof_emitted = asyncio.Event()
+    resume_eof_consumer = asyncio.Event()
+
+    async def eof_burst_script(attempt: int, stop_event: threading.Event) -> AsyncIterator[bytes]:
+        for chunk in chunks:
+            yield chunk
+        eof_emitted.set()
+
+    bc_eof = StreamBroadcaster(
+        FakePipeline(eof_burst_script),
+        _unused_open,
+        subscriber_queue_size=16,
+    )
+
+    got_on_eof: list[bytes] = []
+
+    async def eof_consumer() -> None:
+        async for chunk in bc_eof.subscribe():
+            got_on_eof.append(chunk)
+            if len(got_on_eof) == 1:
+                await resume_eof_consumer.wait()
+
+    eof_task = asyncio.create_task(eof_consumer())
+    await eof_emitted.wait()
+    await asyncio.sleep(0.01)
+    resume_eof_consumer.set()
+    await asyncio.wait_for(eof_task, timeout=1.0)
+    assert got_on_eof == chunks
 
 
 def test_broadcaster_validates_arguments() -> None:

@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import threading
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import suppress
 
 from streamlink_web.pipelines.base import StreamPipeline
@@ -12,8 +12,16 @@ from streamlink_web.streamlink_client import OpenedStream
 logger = logging.getLogger(__name__)
 
 
-def _push_terminal_sentinel(queue: asyncio.Queue[bytes | None]) -> None:
-    """Enqueue ``None`` without blocking, dropping one queued item if full."""
+def _push_terminal_sentinel(
+    queue: asyncio.Queue[bytes | None],
+    *,
+    drain: bool = False,
+) -> None:
+    """Enqueue ``None`` without blocking, optionally draining buffered items first."""
+    if drain:
+        while not queue.empty():
+            with suppress(asyncio.QueueEmpty):
+                queue.get_nowait()
     try:
         queue.put_nowait(None)
     except asyncio.QueueFull:
@@ -83,8 +91,10 @@ class StreamBroadcaster:
                 return
 
             while True:
+                if self._closed:
+                    break
                 chunk = await queue.get()
-                if chunk is None:
+                if chunk is None or self._closed:
                     break
                 yield chunk
         finally:
@@ -100,8 +110,7 @@ class StreamBroadcaster:
         self._closed = True
         self._cancel_grace_task()
 
-        had_subscribers = bool(self._subscribers)
-        self._disconnect_all_subscribers()
+        had_subscribers = self._disconnect_subscribers(drain=True)
         self._begin_stop_reader()
         await self._await_closing_tasks()
 
@@ -166,14 +175,20 @@ class StreamBroadcaster:
         self._begin_stop_reader()
         await self._await_closing_tasks()
 
-    def _disconnect_all_subscribers(self) -> bool:
-        if not self._subscribers:
-            return False
-        subscribers = list(self._subscribers)
-        self._subscribers.clear()
-        for queue in subscribers:
-            _push_terminal_sentinel(queue)
-        return True
+    def _disconnect_subscribers(
+        self,
+        targets: Iterable[asyncio.Queue[bytes | None]] | None = None,
+        *,
+        drain: bool = False,
+    ) -> bool:
+        candidates = list(self._subscribers) if targets is None else list(targets)
+        disconnected = False
+        for queue in candidates:
+            if queue in self._subscribers:
+                self._subscribers.discard(queue)
+                _push_terminal_sentinel(queue, drain=drain)
+                disconnected = True
+        return disconnected
 
     def _clear_active_reader(self, task: asyncio.Task[None] | None) -> None:
         if task is not None and self._reader_task is task:
@@ -271,9 +286,10 @@ class StreamBroadcaster:
 
             self._clear_active_reader(current_task)
 
-            if self._disconnect_all_subscribers():
-                await self._notify_viewer_count()
+            stale_subscribers = list(self._subscribers)
             if error_msg is not None and not self._closed and not run_abort.is_set():
                 await self._notify_stream_error(error_msg)
+            if self._disconnect_subscribers(stale_subscribers, drain=self._closed):
+                await self._notify_viewer_count()
         finally:
             self._clear_active_reader(current_task)
