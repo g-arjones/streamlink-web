@@ -45,6 +45,16 @@ npm --prefix frontend run build && uv run streamlink-web
 
 On startup, `streamlink-web` prints both its **Local URL** and any detected **TV / LAN URL** addresses for opening the dashboard on other devices on your network.
 
+## Docker
+
+A multi-stage Alpine image (Vite frontend build + Python venv → slim non-root runtime with `ffmpeg` for muxed Streamlink sources) and a `docker-compose.yml` that auto-builds it are included:
+
+```bash
+docker compose up -d          # builds the image and serves on :8000
+```
+
+Configuration (`config.json`) and stream state (`state.json`) persist in the `streamlink-data` named volume mounted at `/data` (via `STREAMLINK_WEB_DATA_DIR=/data`), so restarts preserve your favorites and running streams. For accurate **TV / LAN URL** auto-detection instead of the Docker bridge IP, switch the service to host networking — see the commented `network_mode: host` note in `docker-compose.yml`.
+
 ## Configuration
 
 Settings are resolved in precedence order:

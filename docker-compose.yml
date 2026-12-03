@@ -1,0 +1,21 @@
+services:
+  streamlink-web:
+    build: .
+    image: streamlink-web:local
+    ports:
+      - "8000:8000"
+    # For accurate LAN/TV URL auto-detection (printed on startup and shown in
+    # the dashboard), host networking lets streamlink-web see the host's LAN IP
+    # instead of the Docker bridge IP. To use it, comment out `ports` above and
+    # uncomment:
+    # network_mode: host
+    # Under host networking, set the bind port directly (Docker port remapping
+    # is unavailable), e.g. add an `environment:` block with STREAMLINK_WEB_PORT
+    # (and optionally STREAMLINK_WEB_HOST).
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - streamlink-data:/data
+    restart: unless-stopped
+
+volumes:
+  streamlink-data:
