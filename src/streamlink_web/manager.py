@@ -127,14 +127,14 @@ class StreamManager:
 
         if to_restore:
             results = await asyncio.gather(*(self._restore_entry(entry) for entry in to_restore))
-            if any(results):
+            if not self._shutting_down and any(results):
                 await self._persist()
 
     async def shutdown(self) -> None:
         """Close all active broadcasters cleanly without modifying persisted ``desired_state``."""
         self._shutting_down = True
         broadcasters: list[StreamBroadcaster] = []
-        for entry in self._entries.values():
+        for entry in list(self._entries.values()):
             if entry.broadcaster is not None:
                 broadcasters.append(entry.broadcaster)
                 entry.broadcaster = None
@@ -167,9 +167,15 @@ class StreamManager:
         """Refresh cached metadata and available qualities for a managed stream."""
         entry = self._require_entry(stream_id)
         async with entry.lock:
+            if self._shutting_down:
+                raise RuntimeError("StreamManager is shutting down")
             if self._entries.get(stream_id) is not entry:
                 raise KeyError(stream_id)
             metadata = await self._client.probe(entry.url)
+            if self._shutting_down or self._entries.get(stream_id) is not entry:
+                if self._shutting_down:
+                    raise RuntimeError("StreamManager is shutting down")
+                raise KeyError(stream_id)
             entry.last_metadata = metadata
             if entry.is_favorite:
                 await self._persist()
@@ -179,6 +185,9 @@ class StreamManager:
 
     async def create_favorite(self, req: CreateStreamRequest) -> StreamView:
         """Create a persisted favorite stream, optionally probing and starting it immediately."""
+        if self._shutting_down:
+            raise RuntimeError("StreamManager is shutting down")
+
         pipeline_name = (
             req.pipeline
             if "pipeline" in req.model_fields_set
@@ -211,19 +220,33 @@ class StreamManager:
             is_favorite=True,
             last_metadata=metadata,
         )
-        if req.start:
-            entry.broadcaster = self._create_broadcaster(entry, pipeline)
+        async with entry.lock:
+            if self._shutting_down:
+                raise RuntimeError("StreamManager is shutting down")
+            if req.start:
+                entry.broadcaster = self._create_broadcaster(entry, pipeline)
 
-        self._entries[entry.id] = entry
-        await self._persist()
-        view = self._build_view(entry)
-        await self._broadcast_view(view)
-        return view
+            self._entries[entry.id] = entry
+            try:
+                await self._persist()
+            except BaseException:
+                bc = entry.broadcaster
+                entry.broadcaster = None
+                self._entries.pop(entry.id, None)
+                if bc is not None:
+                    await bc.close()
+                raise
+
+            view = self._build_view(entry)
+            await self._broadcast_view(view)
+            return view
 
     async def update_stream(self, stream_id: str, req: UpdateStreamRequest) -> StreamView:
         """Update stream settings, resetting active broadcasters when transport fields change."""
         entry = self._require_entry(stream_id)
         async with entry.lock:
+            if self._shutting_down:
+                raise RuntimeError("StreamManager is shutting down")
             if self._entries.get(stream_id) is not entry:
                 raise KeyError(stream_id)
 
@@ -247,12 +270,16 @@ class StreamManager:
             if is_running and transport_changed:
                 if url_changed or quality_changed:
                     metadata = await self._client.probe(new_url)
+                    if self._shutting_down:
+                        raise RuntimeError("StreamManager is shutting down")
                     _validate_quality(new_quality, metadata.available_qualities)
 
                 old_bc = entry.broadcaster
                 entry.broadcaster = None
                 if old_bc is not None:
                     await old_bc.close()
+                if self._shutting_down:
+                    raise RuntimeError("StreamManager is shutting down")
 
             was_favorite = entry.is_favorite
             entry.name = new_name
@@ -299,6 +326,8 @@ class StreamManager:
         """Probe a stream, validate quality, and arm a lazy ``StreamBroadcaster``."""
         entry = self._require_entry(stream_id)
         async with entry.lock:
+            if self._shutting_down:
+                raise RuntimeError("StreamManager is shutting down")
             if self._entries.get(stream_id) is not entry:
                 raise KeyError(stream_id)
 
@@ -317,9 +346,9 @@ class StreamManager:
             entry.error_message = None
             try:
                 metadata = await self._client.probe(entry.url)
-                _validate_quality(target_quality, metadata.available_qualities)
                 if self._shutting_down:
                     raise RuntimeError("StreamManager is shutting down")
+                _validate_quality(target_quality, metadata.available_qualities)
             except Exception:
                 entry.runtime_state = prev_runtime
                 entry.error_message = prev_error
@@ -329,6 +358,10 @@ class StreamManager:
             entry.broadcaster = None
             if old_bc is not None:
                 await old_bc.close()
+            if self._shutting_down:
+                entry.runtime_state = prev_runtime
+                entry.error_message = prev_error
+                raise RuntimeError("StreamManager is shutting down")
 
             entry.quality = target_quality
             entry.desired_state = "running"
@@ -374,6 +407,8 @@ class StreamManager:
 
     async def quick_play(self, req: QuickPlayRequest) -> StreamView:
         """Start an ephemeral non-persisted stream for immediate playback."""
+        if self._shutting_down:
+            raise RuntimeError("StreamManager is shutting down")
         pipeline_name = self._config.default_pipeline
         pipeline = self._require_pipeline(pipeline_name)
         quality = _normalize_quality(req.quality, self._config.default_quality)
@@ -394,12 +429,14 @@ class StreamManager:
             is_favorite=False,
             last_metadata=metadata,
         )
-        entry.broadcaster = self._create_broadcaster(entry, pipeline)
-
-        self._entries[entry.id] = entry
-        view = self._build_view(entry)
-        await self._broadcast_view(view)
-        return view
+        async with entry.lock:
+            if self._shutting_down:
+                raise RuntimeError("StreamManager is shutting down")
+            entry.broadcaster = self._create_broadcaster(entry, pipeline)
+            self._entries[entry.id] = entry
+            view = self._build_view(entry)
+            await self._broadcast_view(view)
+            return view
 
     def get_broadcaster(self, stream_id: str) -> tuple[StreamBroadcaster, StreamPipeline]:
         """Return the active broadcaster and pipeline for a running stream."""
@@ -513,8 +550,16 @@ class StreamManager:
             try:
                 pipeline = self._require_pipeline(entry.pipeline)
                 metadata = await self._client.probe(entry.url)
+                if self._shutting_down or self._entries.get(entry.id) is not entry:
+                    entry.runtime_state = "stopped"
+                    entry.broadcaster = None
+                    return False
                 _validate_quality(entry.quality, metadata.available_qualities)
             except Exception as exc:
+                if self._shutting_down or self._entries.get(entry.id) is not entry:
+                    entry.runtime_state = "stopped"
+                    entry.broadcaster = None
+                    return False
                 entry.runtime_state = "error"
                 entry.error_message = str(exc) or type(exc).__name__
                 entry.broadcaster = None

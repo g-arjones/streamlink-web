@@ -640,3 +640,137 @@ async def test_stale_broadcaster_error_does_not_clobber_replacement_and_restore_
     assert restored.error_message is not None and "720p" in restored.error_message
     await mgr2.shutdown()
 
+
+@pytest.mark.asyncio
+async def test_create_favorite_rolls_back_on_persist_failure_and_serializes_delete(
+    tmp_path,
+) -> None:
+    class FailingStore(StateStore):
+        def __init__(self, path) -> None:
+            super().__init__(path)
+            self.fail_save = True
+            self.save_started = asyncio.Event()
+            self.allow_save = asyncio.Event()
+
+        async def save(self, state) -> None:
+            self.save_started.set()
+            await self.allow_save.wait()
+            if self.fail_save:
+                raise OSError("disk full")
+            await super().save(state)
+
+    cfg = AppConfig(data_dir=tmp_path)
+    store = FailingStore(tmp_path / "state.json")
+    ws = RecordingWs()
+    mgr = StreamManager(cfg, store, FakeClient(), create_default_registry(), ws)
+    await mgr.startup()
+
+    # Rollback on persist error removes entry, closes its broadcaster, and emits no WS events
+    fail_task = asyncio.create_task(
+        mgr.create_favorite(
+            CreateStreamRequest(name="FailSave", url="https://twitch.tv/fail", start=True)
+        )
+    )
+    await store.save_started.wait()
+    failing_views = mgr.list_streams()
+    assert len(failing_views) == 1
+    rolled_back_bc, _ = mgr.get_broadcaster(failing_views[0].id)
+    store.allow_save.set()
+    with pytest.raises(OSError, match="disk full"):
+        await fail_task
+    assert rolled_back_bc._closed is True
+    assert mgr.list_streams() == []
+    assert ws.events == []
+
+    # Concurrent delete_stream while create_favorite is persisting cannot invert WS event order
+    store.fail_save = False
+    store.save_started.clear()
+    store.allow_save.clear()
+
+    create_task = asyncio.create_task(
+        mgr.create_favorite(
+            CreateStreamRequest(name="RaceSave", url="https://twitch.tv/race", start=True)
+        )
+    )
+    await store.save_started.wait()
+
+    views = mgr.list_streams()
+    assert len(views) == 1
+    sid = views[0].id
+    delete_task = asyncio.create_task(mgr.delete_stream(sid))
+    await asyncio.sleep(0.01)
+
+    store.allow_save.set()
+    created, _ = await asyncio.gather(create_task, delete_task)
+    assert created.id == sid
+    assert mgr.get_stream(sid) is None
+    assert (await store.load()).streams == []
+    event_types = [e["type"] for e in ws.events]
+    assert event_types == ["stream_updated", "stream_deleted"]
+    await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_shutdown_during_probe_in_update_and_restore(tmp_path) -> None:
+    class GatedProbeClient(BlockingInfiniteClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate_probe = False
+            self.probe_entered = asyncio.Event()
+            self.allow_probe_exit = asyncio.Event()
+
+        async def probe(self, url: str) -> StreamMetadata:
+            self.probe_calls.append(url)
+            if self.gate_probe:
+                self.probe_entered.set()
+                await self.allow_probe_exit.wait()
+            return await super().probe(url)
+
+    cfg = AppConfig(data_dir=tmp_path)
+    store = StateStore(tmp_path / "state.json")
+    client = GatedProbeClient()
+    mgr = StreamManager(cfg, store, client, create_default_registry(), RecordingWs())
+    await mgr.startup()
+
+    s = await mgr.create_favorite(
+        CreateStreamRequest(
+            name="GateChan",
+            url="https://twitch.tv/gate",
+            quality="1080p60",
+            start=True,
+        )
+    )
+    old_bc, _ = mgr.get_broadcaster(s.id)
+
+    # 1. Concurrent shutdown while update_stream is awaiting probe()
+    client.gate_probe = True
+    update_task = asyncio.create_task(
+        mgr.update_stream(s.id, UpdateStreamRequest(quality="720p"))
+    )
+    await client.probe_entered.wait()
+    await mgr.shutdown()
+    assert old_bc._closed is True
+
+    client.allow_probe_exit.set()
+    with pytest.raises(RuntimeError, match="shutting down"):
+        await update_task
+    assert mgr._entries[s.id].broadcaster is None
+    with pytest.raises(RuntimeError):
+        mgr.get_broadcaster(s.id)
+
+    # 2. Concurrent shutdown while startup() is restoring a desired_state=="running" favorite
+    client2 = GatedProbeClient()
+    client2.gate_probe = True
+    mgr2 = StreamManager(cfg, store, client2, create_default_registry(), RecordingWs())
+    startup_task = asyncio.create_task(mgr2.startup())
+    await client2.probe_entered.wait()
+    await mgr2.shutdown()
+    client2.allow_probe_exit.set()
+    await startup_task
+
+    restored = mgr2.get_stream(s.id)
+    assert restored is not None
+    assert restored.runtime_state == "stopped"
+    assert restored.desired_state == "running"
+    assert mgr2._entries[s.id].broadcaster is None
+    assert (await store.load()).streams[0].desired_state == "running"
