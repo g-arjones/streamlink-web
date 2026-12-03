@@ -1,0 +1,413 @@
+"""Tests for lazy 1-to-N StreamBroadcaster."""
+
+import asyncio
+import io
+import threading
+from collections.abc import AsyncIterator, Callable
+
+import pytest
+
+from streamlink_web.broadcaster import StreamBroadcaster
+from streamlink_web.models import PlayerMode, StreamMetadata
+from streamlink_web.pipelines.direct_ts import DirectMpegTsPipeline
+from streamlink_web.streamlink_client import OpenedStream
+
+
+def make_ts_packet(fill: int) -> bytes:
+    """Create a 188-byte synthetic MPEG-TS packet starting with sync byte 0x47."""
+    return bytes([0x47]) + bytes([fill]) * 187
+
+
+class FakePipeline:
+    """Scriptable fake StreamPipeline for unit testing StreamBroadcaster."""
+
+    name = "direct_ts"
+    content_type = "video/mp2t"
+    player_mode: PlayerMode = "mpegts"
+
+    def __init__(
+        self,
+        script_fn: Callable[[int, threading.Event], AsyncIterator[bytes]],
+    ) -> None:
+        self.script_fn = script_fn
+        self.open_count = 0
+        self.stop_events: list[threading.Event] = []
+
+    async def stream_chunks(
+        self,
+        open_fn: Callable[[], OpenedStream],
+        stop_event: threading.Event,
+    ) -> AsyncIterator[bytes]:
+        self.open_count += 1
+        self.stop_events.append(stop_event)
+        async for chunk in self.script_fn(self.open_count, stop_event):
+            yield chunk
+
+
+def _unused_open() -> OpenedStream:
+    raise AssertionError("open_fn should not be called by FakePipeline")
+
+
+@pytest.mark.asyncio
+async def test_lazy_connect_multi_viewer_fanout_and_idle_grace_disconnect() -> None:
+    chunks_sent = [b"A" * 188, b"B" * 188, b"C" * 188]
+    release = asyncio.Event()
+
+    async def script(attempt: int, stop_event: threading.Event) -> AsyncIterator[bytes]:
+        await release.wait()
+        for chunk in chunks_sent:
+            if stop_event.is_set():
+                return
+            yield chunk
+            await asyncio.sleep(0.01)
+        while not stop_event.is_set():
+            await asyncio.sleep(0.01)
+
+    counts: list[int] = []
+
+    async def on_count(n: int) -> None:
+        counts.append(n)
+
+    pipe = FakePipeline(script)
+    bc = StreamBroadcaster(
+        pipe,
+        _unused_open,
+        idle_grace_seconds=0.1,
+        on_viewer_count_change=on_count,
+    )
+    assert pipe.open_count == 0  # lazy: 0 upstream opens before any viewer
+    assert bc.is_active is False
+
+    async def consume(n_chunks: int) -> list[bytes]:
+        got: list[bytes] = []
+        async for chunk in bc.subscribe():
+            got.append(chunk)
+            if len(got) >= n_chunks:
+                break
+        return got
+
+    t1 = asyncio.create_task(consume(3))
+    t2 = asyncio.create_task(consume(3))
+    await asyncio.sleep(0.02)
+    assert pipe.open_count == 1
+    assert bc.viewer_count == 2
+    assert bc.is_active is True
+    release.set()
+
+    r1, r2 = await asyncio.gather(t1, t2)
+    assert r1 == chunks_sent
+    assert r2 == chunks_sent
+    assert bc.viewer_count == 0
+    assert counts[0] == 1
+    assert 2 in counts
+    assert counts[-1] == 0
+
+    await asyncio.sleep(0.18)
+    assert bc.is_active is False
+
+
+@pytest.mark.asyncio
+async def test_grace_timer_cancelled_when_viewer_reconnects_within_window() -> None:
+    async def script(attempt: int, stop_event: threading.Event) -> AsyncIterator[bytes]:
+        while not stop_event.is_set():
+            yield b"X" * 188
+            await asyncio.sleep(0.02)
+
+    pipe = FakePipeline(script)
+    bc = StreamBroadcaster(pipe, _unused_open, idle_grace_seconds=0.15)
+
+    async for _ in bc.subscribe():
+        break  # disconnect viewer 1 -> starts 150ms grace timer
+
+    await asyncio.sleep(0.05)  # reconnect before grace expires
+    got: list[bytes] = []
+    async for chunk in bc.subscribe():
+        got.append(chunk)
+        if len(got) >= 8:  # spans well past original 150ms timer
+            break
+
+    assert pipe.open_count == 1  # reused without killing viewer 2
+    assert len(got) == 8
+    await bc.close()
+    assert bc.is_active is False
+
+
+@pytest.mark.asyncio
+async def test_one_shot_connect_retry_and_midstream_fail_fast() -> None:
+    errors: list[str] = []
+
+    async def on_err(msg: str) -> None:
+        errors.append(msg)
+
+    async def retry_then_fail_midstream(
+        attempt: int,
+        stop_event: threading.Event,
+    ) -> AsyncIterator[bytes]:
+        if attempt == 1:
+            raise RuntimeError("stale token")
+        yield b"OK" * 94
+        raise RuntimeError("channel went offline")
+
+    pipe = FakePipeline(retry_then_fail_midstream)
+    bc = StreamBroadcaster(
+        pipe,
+        _unused_open,
+        idle_grace_seconds=0.05,
+        on_stream_error=on_err,
+    )
+
+    got = [chunk async for chunk in bc.subscribe()]
+    assert got == [b"OK" * 94]
+    # 1 initial fail -> 1 transparent retry -> mid-stream fail-fast (no 3rd attempt)
+    assert pipe.open_count == 2
+    assert len(pipe.stop_events) == 2
+    assert pipe.stop_events[0] is not pipe.stop_events[1]
+    assert len(errors) == 1
+    assert "channel went offline" in errors[0]
+    assert bc.viewer_count == 0
+    assert bc.is_active is False
+
+
+@pytest.mark.asyncio
+async def test_slow_consumer_evicted_without_stalling_fast_viewer() -> None:
+    async def script(attempt: int, stop_event: threading.Event) -> AsyncIterator[bytes]:
+        for i in range(10):
+            yield bytes([i]) * 188
+            await asyncio.sleep(0.005)
+
+    pipe = FakePipeline(script)
+    bc = StreamBroadcaster(
+        pipe,
+        _unused_open,
+        subscriber_queue_size=2,
+        idle_grace_seconds=0.05,
+    )
+
+    async def slow_viewer() -> list[bytes]:
+        got: list[bytes] = []
+        async for chunk in bc.subscribe():
+            got.append(chunk)
+            await asyncio.sleep(0.2)
+        return got
+
+    async def fast_viewer() -> list[bytes]:
+        return [chunk async for chunk in bc.subscribe()]
+
+    slow_task = asyncio.create_task(slow_viewer())
+    fast_task = asyncio.create_task(fast_viewer())
+    fast_res = await fast_task
+    slow_res = await slow_task
+    assert len(fast_res) == 10
+    assert len(slow_res) < 10
+    assert bc.viewer_count == 0
+
+
+@pytest.mark.asyncio
+async def test_close_wakes_subscribers_is_idempotent_and_unblocks_direct_pipeline() -> None:
+    closed = threading.Event()
+    first_chunk_sent = threading.Event()
+
+    class BlockingStreamIO:
+        def read(self, size: int = 65536) -> bytes:
+            if not first_chunk_sent.is_set():
+                first_chunk_sent.set()
+                return make_ts_packet(7) * 2
+            closed.wait(timeout=2.0)
+            return b""
+
+        def close(self) -> None:
+            closed.set()
+
+    meta = StreamMetadata(plugin="test", available_qualities=["best"])
+    bc = StreamBroadcaster(
+        DirectMpegTsPipeline(chunk_size=188 * 2),
+        lambda: OpenedStream(BlockingStreamIO(), meta, "best"),
+        idle_grace_seconds=1.0,
+    )
+
+    async def consume_until_end() -> list[bytes]:
+        return [chunk async for chunk in bc.subscribe()]
+
+    viewer_task = asyncio.create_task(consume_until_end())
+    while not first_chunk_sent.is_set():
+        await asyncio.sleep(0.005)
+    await asyncio.sleep(0.02)
+
+    await asyncio.gather(bc.close(), bc.close())
+    chunks = await asyncio.wait_for(viewer_task, timeout=1.0)
+    assert b"".join(chunks) == make_ts_packet(7) * 2
+    assert closed.is_set()
+    assert bc.is_active is False
+    assert bc.viewer_count == 0
+
+    # Subscribing after close returns immediately without opening upstream
+    after_close = [chunk async for chunk in bc.subscribe()]
+    assert after_close == []
+
+
+@pytest.mark.asyncio
+async def test_fresh_stop_event_on_retry_and_resubscribe_after_idle_with_direct_pipeline() -> None:
+    open_calls = 0
+    closed_events: list[threading.Event] = []
+
+    def open_fn() -> OpenedStream:
+        nonlocal open_calls
+        open_calls += 1
+        closed_evt = threading.Event()
+        closed_events.append(closed_evt)
+
+        if open_calls == 1:
+            raise RuntimeError("expired redirect")
+
+        payload = make_ts_packet(open_calls) * 3
+
+        class FiniteStreamIO:
+            def __init__(self) -> None:
+                self._buf = io.BytesIO(payload)
+
+            def read(self, size: int = 65536) -> bytes:
+                data = self._buf.read(size)
+                if data:
+                    return data
+                closed_evt.wait(timeout=2.0)
+                return b""
+
+            def close(self) -> None:
+                closed_evt.set()
+
+        meta = StreamMetadata(plugin="test", available_qualities=["best"])
+        return OpenedStream(FiniteStreamIO(), meta, "best")
+
+    bc = StreamBroadcaster(
+        DirectMpegTsPipeline(chunk_size=188 * 3),
+        open_fn,
+        idle_grace_seconds=0.05,
+    )
+
+    # First viewer triggers attempt 1 (fails) -> transparent retry attempt 2 (succeeds)
+    got1: list[bytes] = []
+    async for chunk in bc.subscribe():
+        got1.append(chunk)
+        break
+    assert b"".join(got1) == make_ts_packet(2) * 3
+    assert open_calls == 2
+
+    # Wait past idle grace -> closes attempt 2's OpenedStream
+    await asyncio.sleep(0.12)
+    assert bc.is_active is False
+    assert closed_events[1].is_set()
+
+    # Second viewer later lazily opens attempt 3 with a fresh stop_event
+    got2: list[bytes] = []
+    async for chunk in bc.subscribe():
+        got2.append(chunk)
+        break
+    assert b"".join(got2) == make_ts_packet(3) * 3
+    assert open_calls == 3
+
+    await bc.close()
+    assert closed_events[2].is_set()
+
+
+@pytest.mark.asyncio
+async def test_empty_eof_retries_once_and_callback_errors_do_not_break_cleanup() -> None:
+    async def empty_then_ok(attempt: int, stop_event: threading.Event) -> AsyncIterator[bytes]:
+        if attempt == 1:
+            return
+            yield b""  # make async generator
+        yield make_ts_packet(9)
+        raise RuntimeError("boom")
+
+    async def bad_count_cb(_: int) -> None:
+        raise ValueError("ws failed")
+
+    async def bad_error_cb(_: str) -> None:
+        raise ValueError("error handler failed")
+
+    pipe = FakePipeline(empty_then_ok)
+    bc = StreamBroadcaster(
+        pipe,
+        _unused_open,
+        idle_grace_seconds=0.05,
+        on_viewer_count_change=bad_count_cb,
+        on_stream_error=bad_error_cb,
+    )
+
+    got = [chunk async for chunk in bc.subscribe()]
+    assert got == [make_ts_packet(9)]
+    assert pipe.open_count == 2
+    assert bc.viewer_count == 0
+    assert bc.is_active is False
+
+
+@pytest.mark.asyncio
+async def test_sole_slow_viewer_eviction_schedules_idle_grace() -> None:
+    async def fast_infinite(attempt: int, stop_event: threading.Event) -> AsyncIterator[bytes]:
+        i = 0
+        while not stop_event.is_set():
+            yield bytes([i % 250]) * 188
+            i += 1
+            await asyncio.sleep(0.002)
+
+    counts: list[int] = []
+
+    async def on_count(n: int) -> None:
+        counts.append(n)
+
+    pipe = FakePipeline(fast_infinite)
+    bc = StreamBroadcaster(
+        pipe,
+        _unused_open,
+        idle_grace_seconds=0.06,
+        subscriber_queue_size=2,
+        on_viewer_count_change=on_count,
+    )
+
+    got: list[bytes] = []
+    async for chunk in bc.subscribe():
+        got.append(chunk)
+        await asyncio.sleep(0.15)
+
+    assert len(got) <= 3
+    assert bc.viewer_count == 0
+    assert counts == [1, 0]
+    await asyncio.sleep(0.1)
+    assert bc.is_active is False
+
+
+@pytest.mark.asyncio
+async def test_reentrant_close_inside_on_stream_error_does_not_deadlock() -> None:
+    errors: list[str] = []
+    bc_ref: list[StreamBroadcaster] = []
+
+    async def fail_script(attempt: int, stop_event: threading.Event) -> AsyncIterator[bytes]:
+        yield make_ts_packet(1)
+        raise RuntimeError("upstream reset")
+
+    async def on_err_closing(msg: str) -> None:
+        errors.append(msg)
+        await bc_ref[0].close()
+
+    bc = StreamBroadcaster(
+        FakePipeline(fail_script),
+        _unused_open,
+        on_stream_error=on_err_closing,
+    )
+    bc_ref.append(bc)
+
+    got = [chunk async for chunk in bc.subscribe()]
+    assert got == [make_ts_packet(1)]
+    assert errors == ["upstream reset"]
+    assert bc.is_active is False
+
+
+def test_broadcaster_validates_arguments() -> None:
+    async def noop(attempt: int, stop_event: threading.Event) -> AsyncIterator[bytes]:
+        if False:
+            yield b""
+
+    with pytest.raises(ValueError, match="idle_grace_seconds"):
+        StreamBroadcaster(FakePipeline(noop), _unused_open, idle_grace_seconds=-0.1)
+
+    with pytest.raises(ValueError, match="subscriber_queue_size"):
+        StreamBroadcaster(FakePipeline(noop), _unused_open, subscriber_queue_size=0)
