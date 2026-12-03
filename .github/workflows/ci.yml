@@ -7,10 +7,8 @@ on:
   pull_request:
     branches: [main]
 
-# Allow pushing images to the GitHub Container Registry.
 permissions:
   contents: read
-  packages: write
 
 jobs:
   backend:
@@ -121,6 +119,9 @@ jobs:
     needs: [backend, frontend, e2e]
     # Only publish on pushes to main or version tags, never on pull requests.
     if: github.event_name == 'push'
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
 
