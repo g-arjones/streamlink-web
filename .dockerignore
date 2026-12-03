@@ -1,0 +1,37 @@
+# Git & GitHub
+.git
+.gitignore
+.github
+
+# Python / uv
+.venv
+**/__pycache__
+**/*.py[cod]
+.pytest_cache
+.ruff_cache
+dist
+build
+*.egg-info
+
+# Runtime data & local tooling
+data
+docs
+.superpowers
+tests
+
+# Frontend build/test artifacts
+frontend/node_modules
+frontend/dist
+frontend/playwright-report
+frontend/test-results
+playwright-report
+test-results
+
+# Locally built static assets (compiled fresh in Stage 1)
+src/streamlink_web/static/*
+!src/streamlink_web/static/.gitkeep
+
+# Container config files
+Dockerfile
+docker-compose.yml
+.dockerignore
