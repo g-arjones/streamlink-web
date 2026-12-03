@@ -58,6 +58,21 @@ def test_load_config_does_not_persist_env_override_into_new_config_file(tmp_path
     assert cfg_after.port == 8000
 
 
+def test_load_config_plugin_dirs_from_file_and_env(tmp_path, monkeypatch):
+    cfg = load_config(data_dir=tmp_path)
+    assert cfg.plugin_dirs == []
+
+    dir_a = tmp_path / "plugins_a"
+    dir_b = tmp_path / "plugins_b"
+    (tmp_path / "config.json").write_text(json.dumps({"plugin_dirs": [str(dir_a)]}))
+    cfg_file = load_config(data_dir=tmp_path)
+    assert cfg_file.plugin_dirs == [dir_a]
+
+    monkeypatch.setenv("STREAMLINK_WEB_PLUGIN_DIRS", json.dumps([str(dir_b)]))
+    cfg_env = load_config(data_dir=tmp_path)
+    assert cfg_env.plugin_dirs == [dir_b]
+
+
 @pytest.mark.parametrize(
     "bad_url",
     ["file:///etc/passwd", "javascript:alert(1)", "   ", "ftp://host/s", "https://"],

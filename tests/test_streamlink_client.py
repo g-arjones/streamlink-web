@@ -2,12 +2,14 @@
 
 import io
 import threading
+from pathlib import Path
 
 import pytest
 from streamlink.exceptions import NoPluginError, PluginError, StreamError
 
 from streamlink_web.config import AppConfig
 from streamlink_web.streamlink_client import (
+    BUNDLED_PLUGINS_DIR,
     NoPluginFoundError,
     QualityNotAvailableError,
     RealStreamlinkClient,
@@ -273,3 +275,76 @@ async def test_probe_and_open_map_plugin_init_and_metadata_errors() -> None:
     )
     with pytest.raises(StreamProbeError, match="Failed to fetch metadata"):
         await c_meta.probe("https://twitch.tv/broken-meta")
+
+
+def test_create_session_loads_bundled_and_configured_plugin_dirs_with_override_order(
+    tmp_path, caplog
+) -> None:
+    override_dir = tmp_path / "custom_plugins"
+    override_dir.mkdir()
+    missing_dir = tmp_path / "does_not_exist"
+    not_a_dir = tmp_path / "plain_file.txt"
+    not_a_dir.write_text("x", encoding="utf-8")
+
+    plugin_file = override_dir / "example_override.py"
+    plugin_file.write_text(
+        "import re\n"
+        "from streamlink.plugin import Plugin, pluginmatcher\n"
+        "@pluginmatcher(re.compile(r'https?://example\\.invalid/test'))\n"
+        "class ExampleOverride(Plugin):\n"
+        "    def _get_streams(self):\n"
+        "        return {}\n"
+        "__plugin__ = ExampleOverride\n",
+        encoding="utf-8",
+    )
+
+    loaded_paths: list[Path] = []
+
+    class RecordingPlugins:
+        def load_path(self, path: Path) -> bool:
+            loaded_paths.append(Path(path))
+            return True
+
+    class RecordingSession(FakeSession):
+        def __init__(self) -> None:
+            super().__init__()
+            self.plugins = RecordingPlugins()
+
+    cfg = AppConfig(plugin_dirs=[override_dir, missing_dir, not_a_dir])
+    client = RealStreamlinkClient(cfg, session_factory=RecordingSession)
+    with caplog.at_level("WARNING"):
+        client._create_session()
+
+    assert loaded_paths == [BUNDLED_PLUGINS_DIR, override_dir]
+    assert str(missing_dir) in caplog.text
+    assert str(not_a_dir) in caplog.text
+
+    real_client = RealStreamlinkClient(AppConfig(plugin_dirs=[override_dir]))
+    real_session = real_client._create_session()
+    name, _cls, _resolved = real_session.resolve_url("https://example.invalid/test")
+    assert name == "example_override"
+
+
+def test_create_session_expands_tilde_in_plugin_dirs(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    tilde_dir = tmp_path / "my_plugins"
+    tilde_dir.mkdir()
+
+    loaded_paths: list[Path] = []
+
+    class RecordingPlugins:
+        def load_path(self, path: Path) -> bool:
+            loaded_paths.append(Path(path))
+            return True
+
+    class RecordingSession(FakeSession):
+        def __init__(self) -> None:
+            super().__init__()
+            self.plugins = RecordingPlugins()
+
+    client = RealStreamlinkClient(
+        AppConfig(plugin_dirs=[Path("~/my_plugins")]),
+        session_factory=RecordingSession,
+    )
+    client._create_session()
+    assert loaded_paths == [BUNDLED_PLUGINS_DIR, tilde_dir]

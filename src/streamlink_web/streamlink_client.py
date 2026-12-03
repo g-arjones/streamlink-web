@@ -1,8 +1,10 @@
 """Streamlink Python API adapter for probing metadata and opening streams."""
 
 import asyncio
+import logging
 import threading
 from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import Any, BinaryIO, Protocol
 
 from streamlink import Streamlink
@@ -10,6 +12,10 @@ from streamlink.exceptions import NoPluginError, NoStreamsError, PluginError, St
 
 from streamlink_web.config import AppConfig
 from streamlink_web.models import StreamMetadata
+
+logger = logging.getLogger(__name__)
+
+BUNDLED_PLUGINS_DIR = Path(__file__).parent / "plugins"
 
 
 class StreamlinkClientError(Exception):
@@ -90,8 +96,25 @@ class RealStreamlinkClient:
         self._config = config
         self._session_factory = session_factory
 
+    def _load_plugin_dirs(self, session: Any) -> None:
+        plugins_mgr = getattr(session, "plugins", None)
+        load_path = getattr(plugins_mgr, "load_path", None)
+        if not callable(load_path):
+            return
+
+        if BUNDLED_PLUGINS_DIR.is_dir():
+            load_path(BUNDLED_PLUGINS_DIR)
+
+        for raw_dir in self._config.plugin_dirs:
+            resolved = raw_dir.expanduser()
+            if not resolved.is_dir():
+                logger.warning("Skipping invalid Streamlink plugin directory: %s", resolved)
+                continue
+            load_path(resolved)
+
     def _create_session(self) -> Any:
         session = self._session_factory()
+        self._load_plugin_dirs(session)
         for key, value in self._config.streamlink_options.items():
             session.set_option(key, value)
         return session

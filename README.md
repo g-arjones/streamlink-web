@@ -63,13 +63,17 @@ Settings are resolved in precedence order:
 | `idle_disconnect_grace_seconds` | `STREAMLINK_WEB_IDLE_DISCONNECT_GRACE_SECONDS` | `3.0` | Delay before closing an upstream stream after the last viewer disconnects. |
 | `probe_timeout_seconds` | `STREAMLINK_WEB_PROBE_TIMEOUT_SECONDS` | `15.0` | Timeout in seconds for probing stream metadata. |
 | `streamlink_options` | `STREAMLINK_WEB_STREAMLINK_OPTIONS` | `{}` | Mapping of Streamlink session options (e.g. `{"twitch-disable-ads": true}`). |
+| `plugin_dirs` | `STREAMLINK_WEB_PLUGIN_DIRS` | `[]` | Extra directories of custom Streamlink plugins loaded after bundled plugins (user plugins override bundled ones). |
 
-Example `STREAMLINK_WEB_STREAMLINK_OPTIONS`:
+`streamlink-web` automatically loads bundled custom Streamlink plugins from `src/streamlink_web/plugins/` (including `worldsurfleague.com`), followed by any directories configured via `plugin_dirs`.
+
+Example `STREAMLINK_WEB_STREAMLINK_OPTIONS` and `STREAMLINK_WEB_PLUGIN_DIRS`:
 
 ```bash
 STREAMLINK_WEB_PORT=8080 \
 STREAMLINK_WEB_DATA_DIR=/var/lib/streamlink-web \
 STREAMLINK_WEB_STREAMLINK_OPTIONS='{"twitch-disable-ads": true}' \
+STREAMLINK_WEB_PLUGIN_DIRS='["~/.local/share/streamlink/plugins"]' \
 uv run streamlink-web
 ```
 

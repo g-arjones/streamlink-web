@@ -21,6 +21,7 @@ class AppConfig(BaseSettings):
     idle_disconnect_grace_seconds: float = 3.0
     probe_timeout_seconds: float = 15.0
     streamlink_options: dict[str, str | int | float | bool] = Field(default_factory=dict)
+    plugin_dirs: list[Path] = Field(default_factory=list)
 
 
 def load_config(data_dir: Path | None = None) -> AppConfig:
