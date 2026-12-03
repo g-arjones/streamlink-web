@@ -669,4 +669,107 @@ describe("VideoPlayer", () => {
     expect(createPlayerMock).toHaveBeenCalledTimes(2);
     expect(screen.getByText(/upstream stream ended/i)).toBeInTheDocument();
   });
+
+  it("does not trigger startup stall timeout while paused before first playback, and times out 20s after unpausing", () => {
+    vi.useFakeTimers();
+    const { container } = renderPlayer();
+    const video = container.querySelector("video") as HTMLVideoElement;
+
+    let paused = true;
+    Object.defineProperty(video, "paused", {
+      configurable: true,
+      get: () => paused,
+    });
+    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+
+    // Stay paused for 25s (> 20s startup timeout) before playback ever starts
+    act(() => {
+      vi.advanceTimersByTime(25000);
+    });
+    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+
+    // User clicks Play -> must NOT immediately trigger startup timeout on the next 1s tick
+    paused = false;
+    act(() => {
+      fireEvent(video, new Event("play"));
+      vi.advanceTimersByTime(1000);
+    });
+    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(/reconnecting \(attempt/i)).not.toBeInTheDocument();
+
+    // If still no frames arrive after 20s of active unpaused waiting, startup timeout triggers reconnect
+    act(() => {
+      vi.advanceTimersByTime(19000);
+    });
+    expect(screen.getByText(/reconnecting \(attempt 1\)/i)).toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(createPlayerMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not trigger a false active stall when the user scrubs backward in the live buffer", () => {
+    vi.useFakeTimers();
+    const { container } = renderPlayer();
+    const video = container.querySelector("video") as HTMLVideoElement;
+
+    let currentTime = 0;
+    Object.defineProperty(video, "paused", { configurable: true, value: false });
+    Object.defineProperty(video, "currentTime", {
+      configurable: true,
+      get: () => currentTime,
+      set: (val: number) => {
+        currentTime = val;
+      },
+    });
+    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+
+    // Advance playback to 25s
+    act(() => {
+      fireEvent(video, new Event("playing"));
+      currentTime = 25;
+      fireEvent(video, new Event("timeupdate"));
+    });
+
+    // User scrubs backward to 5s and watches 12s (still < 25s)
+    act(() => {
+      currentTime = 5;
+      fireEvent(video, new Event("seeked"));
+    });
+
+    for (let sec = 0; sec < 12; sec += 1) {
+      act(() => {
+        currentTime += 1;
+        fireEvent(video, new Event("timeupdate"));
+        vi.advanceTimersByTime(1000);
+      });
+    }
+
+    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(/reconnecting \(attempt/i)).not.toBeInTheDocument();
+  });
+
+  it("auto-reconnects on HTMLVideoElement decode error even in mpegts MSE mode", () => {
+    vi.useFakeTimers();
+    const { container } = renderPlayer();
+    const video = container.querySelector("video") as HTMLVideoElement;
+    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+
+    Object.defineProperty(video, "error", {
+      configurable: true,
+      value: { code: 3, message: "MEDIA_ERR_DECODE" },
+    });
+
+    act(() => {
+      fireEvent(video, new Event("error"));
+    });
+    expect(screen.getByText(/MEDIA_ERR_DECODE/i)).toBeInTheDocument();
+    expect(screen.getByText(/reconnecting \(attempt 1\)/i)).toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(createPlayerMock).toHaveBeenCalledTimes(2);
+  });
 });

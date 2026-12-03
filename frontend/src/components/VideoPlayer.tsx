@@ -231,10 +231,9 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
     clearReconnectTimer();
     sessionDeadRef.current = false;
 
-    const startedAt = Date.now();
     let hasPlayed = false;
     let lastTime = video.currentTime || 0;
-    let lastProgressAt = startedAt;
+    let lastProgressAt = Date.now();
     let healthySince: number | null = null;
     let lastGapJumpStart: number | null = null;
 
@@ -299,13 +298,33 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
     };
 
     const handleVideoError = () => {
-      if (!disposed && !canUseMpegts) {
+      if (disposed) {
+        return;
+      }
+      if (!canUseMpegts) {
         const errorMsg =
           mode === "native"
             ? "Native playback failed. Try MPEG-TS mode or reconnect."
             : "Native fallback playback failed. MSE live playback is unavailable in this browser.";
         scheduleReconnect("Playback error", errorMsg);
+        return;
       }
+      if (video.error) {
+        const detail = video.error.message || `Video playback error (code ${video.error.code})`;
+        scheduleReconnect("Playback error", detail);
+      }
+    };
+
+    const handleVideoSeeked = () => {
+      if (disposed || sessionDeadRef.current) {
+        return;
+      }
+      const currentTime = video.currentTime;
+      if (lastGapJumpStart !== null && Math.abs(currentTime - (lastGapJumpStart + 0.05)) > 0.2) {
+        lastGapJumpStart = null;
+      }
+      lastTime = currentTime;
+      lastProgressAt = Date.now();
     };
 
     const handleVideoEnded = () => {
@@ -389,6 +408,7 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
     video.addEventListener("play", handleVideoPlay);
     video.addEventListener("playing", handleVideoPlaying);
     video.addEventListener("pause", handleVideoPause);
+    video.addEventListener("seeked", handleVideoSeeked);
     video.addEventListener("ended", handleVideoEnded);
     video.addEventListener("error", handleVideoError);
     window.addEventListener("online", handleWindowOnline);
@@ -413,7 +433,7 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
         return;
       }
       if (!hasPlayed) {
-        if (now - startedAt >= STARTUP_STALL_TIMEOUT_MS) {
+        if (now - lastProgressAt >= STARTUP_STALL_TIMEOUT_MS) {
           scheduleReconnect("Stream startup timed out");
         }
         return;
@@ -528,6 +548,7 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
       video.removeEventListener("play", handleVideoPlay);
       video.removeEventListener("playing", handleVideoPlaying);
       video.removeEventListener("pause", handleVideoPause);
+      video.removeEventListener("seeked", handleVideoSeeked);
       video.removeEventListener("ended", handleVideoEnded);
       video.removeEventListener("error", handleVideoError);
       window.removeEventListener("online", handleWindowOnline);
