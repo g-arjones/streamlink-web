@@ -1,7 +1,7 @@
 import { MantineProvider } from "@mantine/core";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "../api/client";
 import type { StreamView } from "../api/types";
 
@@ -31,7 +31,11 @@ vi.mock("mpegts.js", () => ({
   default: {
     getFeatureList: () => getFeatureListMock(),
     createPlayer: (...args: unknown[]) => createPlayerMock(...args),
-    Events: { ERROR: "error", STATISTICS_INFO: "statistics_info" },
+    Events: {
+      ERROR: "error",
+      LOADING_COMPLETE: "loading_complete",
+      STATISTICS_INFO: "statistics_info",
+    },
   },
 }));
 
@@ -82,6 +86,10 @@ describe("VideoPlayer", () => {
     HTMLMediaElement.prototype.play = vi.fn().mockResolvedValue(undefined);
     HTMLMediaElement.prototype.pause = vi.fn();
     HTMLMediaElement.prototype.load = vi.fn();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   it("initializes mpegts.js with liveBufferLatencyChasing=false and autoCleanupSourceBuffer=true", () => {
@@ -376,5 +384,289 @@ describe("VideoPlayer", () => {
     fireEvent(video, new Event("error"));
     expect(screen.getByText(/native fallback playback failed/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /reconnect/i })).toBeInTheDocument();
+  });
+
+  it("auto-reconnects with escalating backoff on mpegts LOADING_COMPLETE and resets backoff after healthy playback", () => {
+    vi.useFakeTimers();
+    const { container } = renderPlayer();
+    const video = container.querySelector("video") as HTMLVideoElement;
+    Object.defineProperty(video, "paused", { configurable: true, writable: true, value: false });
+
+    const emitLoadingComplete = () => {
+      const cbs = listeners.get("loading_complete") ?? [];
+      expect(cbs.length).toBeGreaterThan(0);
+      // Only fire the latest player's listener
+      cbs[cbs.length - 1]();
+    };
+
+    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+
+    // First disconnect -> attempt 1 after 1000ms
+    act(() => {
+      emitLoadingComplete();
+    });
+    expect(screen.getByText(/reconnecting \(attempt 1\)/i)).toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(999);
+    });
+    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(createPlayerMock).toHaveBeenCalledTimes(2);
+
+    // Second disconnect before healthy playback -> attempt 2 after 2000ms (true escalation)
+    act(() => {
+      emitLoadingComplete();
+    });
+    expect(screen.getByText(/reconnecting \(attempt 2\)/i)).toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(1999);
+    });
+    expect(createPlayerMock).toHaveBeenCalledTimes(2);
+
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(createPlayerMock).toHaveBeenCalledTimes(3);
+
+    // Sustained advancing playback across 10s clears banner and resets backoff to attempt 1 (1000ms)
+    let fakeTime = 1;
+    Object.defineProperty(video, "currentTime", {
+      configurable: true,
+      get: () => fakeTime,
+      set: (v: number) => {
+        fakeTime = v;
+      },
+    });
+    act(() => {
+      fireEvent(video, new Event("playing"));
+      fireEvent(video, new Event("timeupdate"));
+    });
+    expect(screen.queryByText(/reconnecting \(attempt/i)).not.toBeInTheDocument();
+
+    for (let sec = 1; sec <= 11; sec += 1) {
+      act(() => {
+        fakeTime += 1;
+        fireEvent(video, new Event("timeupdate"));
+        vi.advanceTimersByTime(1000);
+      });
+    }
+
+    act(() => {
+      emitLoadingComplete();
+    });
+    expect(screen.getByText(/reconnecting \(attempt 1\)/i)).toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(createPlayerMock).toHaveBeenCalledTimes(4);
+  });
+
+  it("auto-reconnects on mpegts ERROR and native ended, and retries immediately on window online", () => {
+    vi.useFakeTimers();
+    renderPlayer();
+    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+
+    const errorCbs = listeners.get("error") ?? [];
+    expect(errorCbs.length).toBeGreaterThan(0);
+
+    act(() => {
+      errorCbs[errorCbs.length - 1]("NetworkError", "NetworkUnrecoverableEarlyEof", {
+        msg: "Fetch stream meet Early-EOF",
+      });
+    });
+    expect(screen.getByText(/NetworkUnrecoverableEarlyEof/i)).toBeInTheDocument();
+    expect(screen.getByText(/reconnecting \(attempt 1\)/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /reconnect now/i })).toBeInTheDocument();
+
+    // Window "online" event triggers immediate retry before the 1000ms timer fires
+    act(() => {
+      vi.advanceTimersByTime(200);
+      fireEvent(window, new Event("online"));
+    });
+    expect(createPlayerMock).toHaveBeenCalledTimes(2);
+
+    // Native mode ended event schedules reconnect and reloads video.src
+    getFeatureListMock.mockReturnValue({ mseLivePlayback: false });
+    const loadSpy = vi.mocked(HTMLMediaElement.prototype.load);
+    loadSpy.mockClear();
+
+    const { container } = renderPlayer({ ...runningStream, id: "s-native" });
+    const nativeVideo = container.querySelector("video") as HTMLVideoElement;
+    const loadsBefore = loadSpy.mock.calls.length;
+
+    act(() => {
+      fireEvent(nativeVideo, new Event("ended"));
+    });
+    expect(screen.getByText(/reconnecting \(attempt 1\)/i)).toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(loadSpy.mock.calls.length).toBeGreaterThan(loadsBefore);
+  });
+
+  it("stall watchdog jumps MSE buffer gap once, then reconnects if still stalled, and ignores paused state", () => {
+    vi.useFakeTimers();
+    const { container } = renderPlayer();
+    const video = container.querySelector("video") as HTMLVideoElement;
+
+    let paused = false;
+    let currentTime = 0;
+    const buffered: TimeRanges = {
+      length: 2,
+      start(i: number) {
+        return i === 0 ? 0 : 7;
+      },
+      end(i: number) {
+        return i === 0 ? 5 : 15;
+      },
+    };
+    Object.defineProperty(video, "paused", {
+      configurable: true,
+      get: () => paused,
+    });
+    Object.defineProperty(video, "currentTime", {
+      configurable: true,
+      get: () => currentTime,
+      set: (val: number) => {
+        currentTime = val;
+      },
+    });
+    Object.defineProperty(video, "buffered", {
+      configurable: true,
+      get: () => buffered,
+    });
+
+    // Advance playback to 5s
+    act(() => {
+      fireEvent(video, new Event("playing"));
+      currentTime = 5;
+      fireEvent(video, new Event("timeupdate"));
+    });
+
+    // Freeze at 5s for 10s -> watchdog jumps gap to 7.05 without recreating player
+    act(() => {
+      vi.advanceTimersByTime(10000);
+    });
+    expect(currentTime).toBeCloseTo(7.05, 2);
+    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+
+    // Stay stuck at 7.05 for another 10s -> does NOT re-jump same gap; schedules reconnect -> reloads after 1s
+    act(() => {
+      vi.advanceTimersByTime(10000);
+    });
+    expect(screen.getByText(/reconnecting \(attempt 1\)/i)).toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(createPlayerMock).toHaveBeenCalledTimes(2);
+
+    // Paused video must NEVER trigger stall watchdog (even after 30s)
+    paused = true;
+    act(() => {
+      vi.advanceTimersByTime(30000);
+    });
+    expect(createPlayerMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("intercepts Play / MediaPlay on dead session and supports manual Reload button", () => {
+    vi.useFakeTimers();
+    const { container } = renderPlayer();
+    const video = container.querySelector("video") as HTMLVideoElement;
+    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+
+    // Native play event on a dead session (after LOADING_COMPLETE) immediately reconnects
+    act(() => {
+      const cbs = listeners.get("loading_complete") ?? [];
+      cbs[cbs.length - 1]();
+    });
+    act(() => {
+      fireEvent(video, new Event("play"));
+    });
+    expect(createPlayerMock).toHaveBeenCalledTimes(2);
+
+    // MediaPlay (415) on a dead session immediately reconnects
+    act(() => {
+      const cbs = listeners.get("loading_complete") ?? [];
+      cbs[cbs.length - 1]();
+    });
+    act(() => {
+      fireEvent.keyDown(document, { keyCode: 415 });
+    });
+    expect(createPlayerMock).toHaveBeenCalledTimes(3);
+
+    // Manual Reload button in bottom player-controls bar reconnects immediately and resets backoff
+    const reloadBtn = screen.getByRole("button", { name: /^reload$/i });
+    act(() => {
+      fireEvent.click(reloadBtn);
+    });
+    expect(createPlayerMock).toHaveBeenCalledTimes(4);
+  });
+
+  it("cancels pending reconnect timer immediately when WebSocket reports stream stopped or error", () => {
+    vi.useFakeTimers();
+    const { rerender } = renderPlayer();
+    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      const cbs = listeners.get("loading_complete") ?? [];
+      cbs[cbs.length - 1]();
+    });
+    expect(screen.getByText(/reconnecting \(attempt 1\)/i)).toBeInTheDocument();
+
+    // Stream becomes stopped over WebSocket before reconnect timer fires
+    rerender(
+      <MantineProvider forceColorScheme="dark">
+        <VideoPlayer
+          stream={{ ...runningStream, runtime_state: "stopped", desired_state: "stopped" }}
+          onBack={vi.fn()}
+        />
+      </MantineProvider>,
+    );
+
+    act(() => {
+      vi.advanceTimersByTime(30000);
+    });
+    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/stream is stopped/i)).toBeInTheDocument();
+
+    // Also verify runtime_state === "error" cancels pending reconnect timer
+    rerender(
+      <MantineProvider forceColorScheme="dark">
+        <VideoPlayer stream={runningStream} onBack={vi.fn()} />
+      </MantineProvider>,
+    );
+    expect(createPlayerMock).toHaveBeenCalledTimes(2);
+
+    act(() => {
+      const cbs = listeners.get("loading_complete") ?? [];
+      cbs[cbs.length - 1]();
+    });
+
+    rerender(
+      <MantineProvider forceColorScheme="dark">
+        <VideoPlayer
+          stream={{
+            ...runningStream,
+            runtime_state: "error",
+            error_message: "Upstream stream ended",
+          }}
+          onBack={vi.fn()}
+        />
+      </MantineProvider>,
+    );
+
+    act(() => {
+      vi.advanceTimersByTime(30000);
+    });
+    expect(createPlayerMock).toHaveBeenCalledTimes(2);
+    expect(screen.getByText(/upstream stream ended/i)).toBeInTheDocument();
   });
 });

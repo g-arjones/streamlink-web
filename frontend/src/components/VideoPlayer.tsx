@@ -25,6 +25,14 @@ import mpegts from "mpegts.js";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { startStream } from "../api/client";
 import type { StreamView } from "../api/types";
+import {
+  ACTIVE_STALL_TIMEOUT_MS,
+  HEALTHY_PLAYBACK_RESET_MS,
+  STARTUP_STALL_TIMEOUT_MS,
+  computeReconnectDelayMs,
+  findNextBufferedRangeStart,
+  formatMpegtsError,
+} from "./playerRecovery";
 import { STATE_COLOR_MAP, getErrorMessage } from "./streamHelpers";
 
 type PlayerModeOption = "mpegts" | "native";
@@ -35,6 +43,11 @@ interface PlaybackStats {
   height: number;
   bufferedSeconds: number | null;
   speedKbps: number | null;
+}
+
+interface ReconnectState {
+  attempt: number;
+  reason: string;
 }
 
 export interface VideoPlayerProps {
@@ -113,6 +126,9 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const unmuteButtonRef = useRef<HTMLButtonElement | null>(null);
   const modeDropdownOpenRef = useRef(false);
+  const reconnectAttemptRef = useRef(0);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const sessionDeadRef = useRef(false);
 
   const [mode, setMode] = useState<PlayerModeOption>(
     stream.player_mode === "native" ? "native" : "mpegts",
@@ -121,6 +137,7 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [needsUnmute, setNeedsUnmute] = useState(false);
   const [playerError, setPlayerError] = useState<string | null>(null);
+  const [reconnectState, setReconnectState] = useState<ReconnectState | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [restarting, setRestarting] = useState(false);
   const [restartError, setRestartError] = useState<string | null>(null);
@@ -131,6 +148,22 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
     speedKbps: null,
   });
 
+  const clearReconnectTimer = useCallback(() => {
+    if (reconnectTimerRef.current !== null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+  }, []);
+
+  const triggerImmediateReconnect = useCallback(() => {
+    clearReconnectTimer();
+    reconnectAttemptRef.current = 0;
+    sessionDeadRef.current = false;
+    setPlayerError(null);
+    setReconnectState(null);
+    setReloadNonce((n) => n + 1);
+  }, [clearReconnectTimer]);
+
   useEffect(() => {
     setMode(stream.player_mode === "native" ? "native" : "mpegts");
   }, [stream.id, stream.player_mode]);
@@ -138,6 +171,22 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
   useEffect(() => {
     setRestartError(null);
   }, [stream.id, stream.runtime_state]);
+
+  useEffect(() => {
+    clearReconnectTimer();
+    reconnectAttemptRef.current = 0;
+    sessionDeadRef.current = false;
+    setPlayerError(null);
+    setReconnectState(null);
+  }, [
+    stream.id,
+    stream.quality,
+    stream.stream_url,
+    stream.runtime_state,
+    stream.pipeline,
+    mode,
+    clearReconnectTimer,
+  ]);
 
   useEffect(() => {
     if (!controlsVisible || stream.runtime_state !== "running") {
@@ -179,6 +228,15 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
 
     let disposed = false;
     let mpegtsPlayer: MpegtsPlayer | null = null;
+    clearReconnectTimer();
+    sessionDeadRef.current = false;
+
+    const startedAt = Date.now();
+    let hasPlayed = false;
+    let lastTime = video.currentTime || 0;
+    let lastProgressAt = startedAt;
+    let healthySince: number | null = null;
+    let lastGapJumpStart: number | null = null;
 
     const updateVideoStats = () => {
       if (disposed) {
@@ -193,6 +251,45 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
       }));
     };
 
+    const scheduleReconnect = (reason: string, fatalErrorMessage?: string) => {
+      if (disposed || stream.runtime_state !== "running") {
+        return;
+      }
+      sessionDeadRef.current = true;
+      healthySince = null;
+      if (fatalErrorMessage) {
+        setPlayerError(fatalErrorMessage);
+      }
+      if (reconnectTimerRef.current !== null) {
+        return;
+      }
+      const delay = computeReconnectDelayMs(reconnectAttemptRef.current);
+      reconnectAttemptRef.current += 1;
+      setReconnectState({ attempt: reconnectAttemptRef.current, reason });
+      reconnectTimerRef.current = window.setTimeout(() => {
+        reconnectTimerRef.current = null;
+        if (!disposed) {
+          setReloadNonce((n) => n + 1);
+        }
+      }, delay);
+    };
+
+    const notePlaybackProgress = (now: number, currentTime: number) => {
+      lastTime = currentTime;
+      lastProgressAt = now;
+      lastGapJumpStart = null;
+      if (!hasPlayed) {
+        hasPlayed = true;
+        setPlayerError(null);
+        setReconnectState(null);
+      }
+      if (healthySince === null) {
+        healthySince = now;
+      } else if (now - healthySince >= HEALTHY_PLAYBACK_RESET_MS) {
+        reconnectAttemptRef.current = 0;
+      }
+    };
+
     const canUseMpegts = mode === "mpegts" && Boolean(mpegts.getFeatureList?.().mseLivePlayback);
 
     const handleVolumeChange = () => {
@@ -203,19 +300,81 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
 
     const handleVideoError = () => {
       if (!disposed && !canUseMpegts) {
-        setPlayerError(
+        const errorMsg =
           mode === "native"
             ? "Native playback failed. Try MPEG-TS mode or reconnect."
-            : "Native fallback playback failed. MSE live playback is unavailable in this browser.",
-        );
+            : "Native fallback playback failed. MSE live playback is unavailable in this browser.";
+        scheduleReconnect("Playback error", errorMsg);
       }
     };
 
-    setPlayerError(null);
+    const handleVideoEnded = () => {
+      scheduleReconnect("Stream ended unexpectedly");
+    };
+
+    const handleVideoPlay = () => {
+      if (disposed) {
+        return;
+      }
+      if (sessionDeadRef.current || video.ended || reconnectTimerRef.current !== null) {
+        triggerImmediateReconnect();
+        return;
+      }
+      lastProgressAt = Date.now();
+    };
+
+    const handleVideoPlaying = () => {
+      if (disposed || sessionDeadRef.current) {
+        return;
+      }
+      const now = Date.now();
+      hasPlayed = true;
+      lastTime = video.currentTime;
+      lastProgressAt = now;
+      if (healthySince === null) {
+        healthySince = now;
+      }
+      setPlayerError(null);
+      setReconnectState(null);
+    };
+
+    const handleVideoPause = () => {
+      if (disposed) {
+        return;
+      }
+      healthySince = null;
+      lastProgressAt = Date.now();
+    };
+
+    const handleTimeUpdate = () => {
+      if (disposed) {
+        return;
+      }
+      updateVideoStats();
+      if (sessionDeadRef.current || video.paused || video.ended) {
+        return;
+      }
+      const currentTime = video.currentTime;
+      if (currentTime > lastTime + 0.01) {
+        notePlaybackProgress(Date.now(), currentTime);
+      }
+    };
+
+    const handleWindowOnline = () => {
+      if (disposed || stream.runtime_state !== "running") {
+        return;
+      }
+      if (sessionDeadRef.current || reconnectTimerRef.current !== null) {
+        triggerImmediateReconnect();
+      }
+    };
+
     setNeedsUnmute(false);
     setStats({ width: 0, height: 0, bufferedSeconds: null, speedKbps: null });
 
     if (stream.runtime_state !== "running") {
+      setPlayerError(null);
+      setReconnectState(null);
       video.pause();
       video.removeAttribute("src");
       video.load();
@@ -226,10 +385,52 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
     video.addEventListener("loadedmetadata", updateVideoStats);
     video.addEventListener("resize", updateVideoStats);
     video.addEventListener("progress", updateVideoStats);
-    video.addEventListener("timeupdate", updateVideoStats);
+    video.addEventListener("timeupdate", handleTimeUpdate);
+    video.addEventListener("play", handleVideoPlay);
+    video.addEventListener("playing", handleVideoPlaying);
+    video.addEventListener("pause", handleVideoPause);
+    video.addEventListener("ended", handleVideoEnded);
     video.addEventListener("error", handleVideoError);
+    window.addEventListener("online", handleWindowOnline);
 
-    const statsTimer = window.setInterval(updateVideoStats, 1000);
+    const statsTimer = window.setInterval(() => {
+      if (disposed) {
+        return;
+      }
+      updateVideoStats();
+      if (sessionDeadRef.current || video.ended) {
+        return;
+      }
+      const now = Date.now();
+      if (video.paused) {
+        lastProgressAt = now;
+        healthySince = null;
+        return;
+      }
+      const currentTime = video.currentTime;
+      if (currentTime > lastTime + 0.01) {
+        notePlaybackProgress(now, currentTime);
+        return;
+      }
+      if (!hasPlayed) {
+        if (now - startedAt >= STARTUP_STALL_TIMEOUT_MS) {
+          scheduleReconnect("Stream startup timed out");
+        }
+        return;
+      }
+      if (now - lastProgressAt >= ACTIVE_STALL_TIMEOUT_MS) {
+        healthySince = null;
+        const nextStart = findNextBufferedRangeStart(video.buffered, currentTime);
+        if (nextStart !== null && lastGapJumpStart !== nextStart) {
+          lastGapJumpStart = nextStart;
+          video.currentTime = nextStart + 0.05;
+          lastTime = video.currentTime;
+          lastProgressAt = now;
+          return;
+        }
+        scheduleReconnect("Playback stalled");
+      }
+    }, 1000);
 
     const startPlayback = async (invokePlay: () => Promise<void> | void) => {
       video.muted = false;
@@ -281,26 +482,13 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
       mpegtsPlayer.on(
         mpegts.Events.ERROR,
         (errorType: unknown, errorDetail: unknown, info: unknown) => {
-          if (disposed) {
-            return;
-          }
-          const detailMsg =
-            typeof info === "object" &&
-            info !== null &&
-            "msg" in info &&
-            typeof (info as { msg: unknown }).msg === "string"
-              ? (info as { msg: string }).msg
-              : null;
-          const message = [
-            errorType ? String(errorType) : "Playback error",
-            errorDetail ? String(errorDetail) : null,
-            detailMsg,
-          ]
-            .filter(Boolean)
-            .join(" — ");
-          setPlayerError(message);
+          scheduleReconnect("Playback error", formatMpegtsError(errorType, errorDetail, info));
         },
       );
+
+      mpegtsPlayer.on(mpegts.Events.LOADING_COMPLETE, () => {
+        scheduleReconnect("Stream connection closed");
+      });
 
       mpegtsPlayer.on(mpegts.Events.STATISTICS_INFO, (rawInfo: unknown) => {
         if (disposed || typeof rawInfo !== "object" || rawInfo === null) {
@@ -330,13 +518,19 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
 
     return () => {
       disposed = true;
+      clearReconnectTimer();
       window.clearInterval(statsTimer);
       video.removeEventListener("volumechange", handleVolumeChange);
       video.removeEventListener("loadedmetadata", updateVideoStats);
       video.removeEventListener("resize", updateVideoStats);
       video.removeEventListener("progress", updateVideoStats);
-      video.removeEventListener("timeupdate", updateVideoStats);
+      video.removeEventListener("timeupdate", handleTimeUpdate);
+      video.removeEventListener("play", handleVideoPlay);
+      video.removeEventListener("playing", handleVideoPlaying);
+      video.removeEventListener("pause", handleVideoPause);
+      video.removeEventListener("ended", handleVideoEnded);
       video.removeEventListener("error", handleVideoError);
+      window.removeEventListener("online", handleWindowOnline);
 
       if (mpegtsPlayer) {
         destroyMpegtsPlayer(mpegtsPlayer);
@@ -354,6 +548,8 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
     stream.pipeline,
     mode,
     reloadNonce,
+    clearReconnectTimer,
+    triggerImmediateReconnect,
   ]);
 
   const isRunning = stream.runtime_state === "running";
@@ -413,7 +609,12 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
 
       if (event.keyCode === 415 || key === "MediaPlay") {
         event.preventDefault();
-        if (video) {
+        if (
+          isRunning &&
+          (sessionDeadRef.current || video?.ended || reconnectTimerRef.current !== null)
+        ) {
+          triggerImmediateReconnect();
+        } else if (video) {
           void video.play().catch(() => {});
         }
         return;
@@ -429,7 +630,12 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
 
       if (key === "MediaPlayPause") {
         event.preventDefault();
-        if (video) {
+        if (
+          isRunning &&
+          (sessionDeadRef.current || video?.ended || reconnectTimerRef.current !== null)
+        ) {
+          triggerImmediateReconnect();
+        } else if (video) {
           if (video.paused) {
             void video.play().catch(() => {});
           } else {
@@ -445,7 +651,12 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
         }
         if (video) {
           event.preventDefault();
-          if (video.paused) {
+          if (
+            isRunning &&
+            (sessionDeadRef.current || video.ended || reconnectTimerRef.current !== null)
+          ) {
+            triggerImmediateReconnect();
+          } else if (video.paused) {
             void video.play().catch(() => {});
           } else {
             video.pause();
@@ -479,7 +690,7 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
     return () => {
       document.removeEventListener("keydown", handleKeyDown, true);
     };
-  }, [handleUnmute, isRunning, needsUnmute, onBack, toggleFullscreen]);
+  }, [handleUnmute, isRunning, needsUnmute, onBack, toggleFullscreen, triggerImmediateReconnect]);
 
   async function handleRestart() {
     setRestartError(null);
@@ -557,7 +768,7 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
         </Box>
       )}
 
-      {isRunning && playerError && (
+      {isRunning && (playerError || reconnectState) && (
         <Box
           style={{
             position: "fixed",
@@ -567,19 +778,34 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
             zIndex: 25,
           }}
         >
-          <Alert color="red" icon={<AlertCircle size={18} />} variant="filled">
+          <Alert
+            color={playerError ? "red" : "yellow"}
+            icon={
+              reconnectState && !playerError ? (
+                <Loader size={18} color="dark" />
+              ) : (
+                <AlertCircle size={18} />
+              )
+            }
+            variant="filled"
+          >
             <Group justify="space-between" align="center" wrap="wrap" gap="sm">
-              <Text size="sm" fw={500}>
-                {playerError}
+              <Text size="sm" fw={500} c={playerError ? undefined : "dark"}>
+                {[
+                  playerError ?? reconnectState?.reason ?? null,
+                  reconnectState ? `Reconnecting (attempt ${reconnectState.attempt})...` : null,
+                ]
+                  .filter(Boolean)
+                  .join(" — ")}
               </Text>
               <Button
                 size="sm"
                 variant="white"
                 color="dark"
                 leftSection={<RotateCw size={14} />}
-                onClick={() => setReloadNonce((n) => n + 1)}
+                onClick={triggerImmediateReconnect}
               >
-                Reconnect
+                Reconnect now
               </Button>
             </Group>
           </Alert>
@@ -726,6 +952,14 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
                 size="md"
                 w={136}
               />
+              <Button
+                size="md"
+                variant="light"
+                leftSection={<RotateCw size={18} />}
+                onClick={triggerImmediateReconnect}
+              >
+                Reload
+              </Button>
               <Button
                 size="md"
                 variant="light"
