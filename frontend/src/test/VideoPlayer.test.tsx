@@ -772,4 +772,23 @@ describe("VideoPlayer", () => {
     });
     expect(createPlayerMock).toHaveBeenCalledTimes(2);
   });
+
+  it("vertically centers the spinner/icon inside the reconnecting alert banner", () => {
+    vi.useFakeTimers();
+    renderPlayer();
+
+    act(() => {
+      const cbs = listeners.get("loading_complete") ?? [];
+      cbs[cbs.length - 1]();
+    });
+
+    const alert = screen.getByRole("alert");
+    const wrapper = alert.querySelector(".mantine-Alert-wrapper") as HTMLElement | null;
+    const icon = alert.querySelector(".mantine-Alert-icon") as HTMLElement | null;
+    expect(wrapper).not.toBeNull();
+    expect(icon).not.toBeNull();
+    expect(wrapper?.style.alignItems).toBe("center");
+    expect(icon?.style.marginTop).toBe("0px");
+    expect(icon?.style.justifyContent).toBe("center");
+  });
 });

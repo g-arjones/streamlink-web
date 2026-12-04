@@ -808,6 +808,10 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
                 <AlertCircle size={18} />
               )
             }
+            styles={{
+              wrapper: { alignItems: "center" },
+              icon: { marginTop: 0, justifyContent: "center" },
+            }}
             variant="filled"
           >
             <Group justify="space-between" align="center" wrap="wrap" gap="sm">
