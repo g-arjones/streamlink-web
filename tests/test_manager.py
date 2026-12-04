@@ -112,9 +112,15 @@ class FakeWebSocket:
 class BlockingInfiniteClient(FakeClient):
     """FakeClient whose OpenedStream stays open until closed, optionally failing mid-stream."""
 
-    def __init__(self, *, fail_after_packets: int | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        fail_after_packets: int | None = None,
+        fail_gate: threading.Event | None = None,
+    ) -> None:
         super().__init__()
         self.fail_after_packets = fail_after_packets
+        self.fail_gate = fail_gate
         self.closed_events: list[threading.Event] = []
         self.first_read_events: list[threading.Event] = []
 
@@ -126,6 +132,7 @@ class BlockingInfiniteClient(FakeClient):
         self.closed_events.append(closed)
         self.first_read_events.append(first_read)
         fail_after = self.fail_after_packets
+        fail_gate = self.fail_gate
 
         class InfiniteIO:
             def __init__(self) -> None:
@@ -135,6 +142,11 @@ class BlockingInfiniteClient(FakeClient):
                 if closed.is_set():
                     return b""
                 if fail_after is not None and self._reads >= fail_after:
+                    if fail_gate is not None:
+                        while not fail_gate.is_set() and not closed.is_set():
+                            fail_gate.wait(timeout=0.05)
+                        if closed.is_set():
+                            return b""
                     raise RuntimeError("upstream connection dropped")
                 self._reads += 1
                 first_read.set()
@@ -440,7 +452,8 @@ async def test_probe_stream_and_midstream_error_and_ws_serialization(tmp_path) -
         midstream_retry_delay_seconds=0.0,
     )
     store = StateStore(tmp_path / "state.json")
-    client = BlockingInfiniteClient(fail_after_packets=1)
+    first_consumed = threading.Event()
+    client = BlockingInfiniteClient(fail_after_packets=1, fail_gate=first_consumed)
     ws = RecordingWs()
     mgr = StreamManager(cfg, store, client, create_default_registry(), ws)
     await mgr.startup()
@@ -460,7 +473,10 @@ async def test_probe_stream_and_midstream_error_and_ws_serialization(tmp_path) -
 
     await mgr.start_stream(fav.id)
     bc, _ = mgr.get_broadcaster(fav.id)
-    got = [chunk async for chunk in bc.subscribe()]
+    got: list[bytes] = []
+    async for chunk in bc.subscribe():
+        got.append(chunk)
+        first_consumed.set()
     assert len(got) == 1
 
     # Broadcaster mid-stream error transitions stream to error while keeping desired_state="running"

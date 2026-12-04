@@ -368,3 +368,46 @@ async def test_direct_mpegts_pipeline_closes_opened_off_event_loop_thread() -> N
     assert closed.is_set()
     assert close_thread_id is not None
     assert close_thread_id != loop_thread_id
+
+
+@pytest.mark.asyncio
+async def test_direct_mpegts_pipeline_aclose_waits_for_in_progress_worker_close() -> None:
+    close_entered = threading.Event()
+    allow_close_finish = threading.Event()
+    closed = threading.Event()
+
+    class EofThenSlowCloseIO:
+        def __init__(self) -> None:
+            self._sent_first = False
+
+        def read(self, size: int = 65536) -> bytes:
+            if not self._sent_first:
+                self._sent_first = True
+                return make_ts_packet(5) * 2
+            return b""
+
+        def close(self) -> None:
+            close_entered.set()
+            allow_close_finish.wait(timeout=2.0)
+            closed.set()
+
+    meta = StreamMetadata(plugin="test", available_qualities=["best"])
+    opened = OpenedStream(EofThenSlowCloseIO(), meta, "best")
+    pipeline = DirectMpegTsPipeline(chunk_size=188 * 2)
+    stop_event = threading.Event()
+    gen = pipeline.stream_chunks(lambda: opened, stop_event)
+
+    first = await gen.__anext__()
+    assert first == make_ts_packet(5) * 2
+
+    # Wait until reader_worker has hit EOF and entered opened.close() before calling aclose().
+    while not close_entered.is_set():
+        await asyncio.sleep(0.005)
+
+    aclose_task = asyncio.create_task(gen.aclose())
+    await asyncio.sleep(0.02)
+    assert not aclose_task.done()
+
+    allow_close_finish.set()
+    await asyncio.wait_for(aclose_task, timeout=1.0)
+    assert closed.is_set()

@@ -142,18 +142,28 @@ class DirectMpegTsPipeline:
         opened_lock = threading.Lock()
         opened: OpenedStream | None = None
         close_called = False
+        close_done = threading.Event()
 
-        def close_opened() -> None:
+        def close_opened(*, wait: bool = False) -> None:
             nonlocal close_called
             with opened_lock:
-                if opened is None or close_called:
+                if opened is None:
                     return
-                close_called = True
-                target = opened
+                if close_called:
+                    target = None
+                else:
+                    close_called = True
+                    target = opened
+            if target is None:
+                if wait:
+                    close_done.wait()
+                return
             try:
                 target.close()
             except Exception:
                 logger.debug("Ignoring error while closing stream descriptor", exc_info=True)
+            finally:
+                close_done.set()
 
         def enqueue_item(item: bytes | _StreamError | None) -> bool:
             try:
@@ -233,7 +243,7 @@ class DirectMpegTsPipeline:
             with cond:
                 cond.notify_all()
             with opened_lock:
-                should_close = opened is not None and not close_called
-            if should_close:
-                close_task = asyncio.create_task(asyncio.to_thread(close_opened))
+                needs_wait = opened is not None and not close_done.is_set()
+            if needs_wait:
+                close_task = asyncio.create_task(asyncio.to_thread(close_opened, wait=True))
                 await asyncio.shield(close_task)
