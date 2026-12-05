@@ -18,11 +18,19 @@ function parseWatchStreamId(pathname: string): string | null {
   }
 }
 
+function parseWatchQuality(search: string): string | null {
+  const quality = new URLSearchParams(search).get("quality")?.trim();
+  return quality ? quality : null;
+}
+
 export function App() {
   const { streams, connected, initialized } = useStreamsSocket();
   const [lanUrls, setLanUrls] = useState<string[]>([]);
   const [watchStreamId, setWatchStreamId] = useState<string | null>(() =>
     parseWatchStreamId(window.location.pathname),
+  );
+  const [watchQuality, setWatchQuality] = useState<string | null>(() =>
+    parseWatchQuality(window.location.search),
   );
 
   useEffect(() => {
@@ -45,6 +53,7 @@ export function App() {
   useEffect(() => {
     const handlePopState = () => {
       setWatchStreamId(parseWatchStreamId(window.location.pathname));
+      setWatchQuality(parseWatchQuality(window.location.search));
     };
     window.addEventListener("popstate", handlePopState);
     return () => {
@@ -54,23 +63,32 @@ export function App() {
 
   const handleWatch = useCallback((streamId: string) => {
     const targetPath = `/watch/${encodeURIComponent(streamId)}`;
-    if (window.location.pathname !== targetPath) {
+    if (window.location.pathname !== targetPath || window.location.search !== "") {
       window.history.pushState(null, "", targetPath);
     }
     setWatchStreamId(streamId);
+    setWatchQuality(null);
   }, []);
 
   const handleBack = useCallback(() => {
-    if (window.location.pathname !== "/") {
+    if (window.location.pathname !== "/" || window.location.search !== "") {
       window.history.pushState(null, "", "/");
     }
     setWatchStreamId(null);
+    setWatchQuality(null);
   }, []);
 
   if (watchStreamId !== null) {
     const watchedStream = streams.find((stream) => stream.id === watchStreamId);
     if (watchedStream) {
-      return <VideoPlayer key={watchedStream.id} stream={watchedStream} onBack={handleBack} />;
+      return (
+        <VideoPlayer
+          key={watchedStream.id}
+          stream={watchedStream}
+          initialQuality={watchQuality}
+          onBack={handleBack}
+        />
+      );
     }
 
     return (
@@ -93,7 +111,7 @@ export function App() {
                   Stream not found
                 </Title>
                 <Text size="sm" c="dimmed">
-                  This stream may have been stopped or deleted.
+                  This stream may have been removed or deleted.
                 </Text>
               </>
             )}

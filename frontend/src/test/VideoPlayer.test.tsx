@@ -1,5 +1,5 @@
 import { MantineProvider } from "@mantine/core";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "../api/client";
@@ -39,7 +39,14 @@ vi.mock("mpegts.js", () => ({
   },
 }));
 
-vi.mock("../api/client");
+vi.mock("../api/client", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../api/client")>();
+  return {
+    ...actual,
+    probeStream: vi.fn(),
+    updateStream: vi.fn(),
+  };
+});
 
 import { VideoPlayer } from "../components/VideoPlayer";
 
@@ -49,11 +56,8 @@ const runningStream: StreamView = {
   url: "https://twitch.tv/one",
   quality: "1080p60",
   pipeline: "direct_ts",
-  desired_state: "running",
-  runtime_state: "running",
   is_favorite: true,
   viewer_count: 1,
-  error_message: null,
   stream_url: "/streams/s1/stream.ts",
   player_mode: "mpegts",
   last_metadata: {
@@ -67,12 +71,16 @@ const runningStream: StreamView = {
   },
 };
 
-function renderPlayer(stream: StreamView = runningStream, onBack = vi.fn()) {
+function renderPlayer(
+  stream: StreamView = runningStream,
+  onBack = vi.fn(),
+  initialQuality?: string | null,
+) {
   return {
     onBack,
     ...render(
       <MantineProvider forceColorScheme="dark">
-        <VideoPlayer stream={stream} onBack={onBack} />
+        <VideoPlayer stream={stream} initialQuality={initialQuality} onBack={onBack} />
       </MantineProvider>,
     ),
   };
@@ -83,6 +91,7 @@ describe("VideoPlayer", () => {
     vi.clearAllMocks();
     listeners.clear();
     getFeatureListMock.mockReturnValue({ mseLivePlayback: true });
+    vi.mocked(api.probeStream).mockResolvedValue(runningStream);
     HTMLMediaElement.prototype.play = vi.fn().mockResolvedValue(undefined);
     HTMLMediaElement.prototype.pause = vi.fn();
     HTMLMediaElement.prototype.load = vi.fn();
@@ -96,7 +105,11 @@ describe("VideoPlayer", () => {
     renderPlayer();
 
     expect(createPlayerMock).toHaveBeenCalledWith(
-      expect.objectContaining({ type: "mpegts", isLive: true, url: "/streams/s1/stream.ts" }),
+      expect.objectContaining({
+        type: "mpegts",
+        isLive: true,
+        url: "/streams/s1/stream.ts?quality=1080p60",
+      }),
       expect.objectContaining({
         enableWorker: false,
         enableStashBuffer: true,
@@ -109,6 +122,14 @@ describe("VideoPlayer", () => {
     );
     expect(mockPlayer.attachMediaElement).toHaveBeenCalled();
     expect(mockPlayer.load).toHaveBeenCalled();
+
+    renderPlayer(runningStream, vi.fn(), "720p60");
+    expect(createPlayerMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        url: "/streams/s1/stream.ts?quality=720p60",
+      }),
+      expect.any(Object),
+    );
   });
 
   it("keeps controls bottom-docked (never top: 0) and hides/restores controls via Hide UI / H / Escape keys", async () => {
@@ -152,55 +173,61 @@ describe("VideoPlayer", () => {
     expect(screen.getByRole("button", { name: /controls/i })).toBeVisible();
   });
 
-  it("shows stopped overlay when stream becomes stopped over WebSocket and supports Restart and Back", async () => {
+  it("allows per-viewer quality switching in player-controls without mutating favorite and guards Escape on quality dropdown", async () => {
     const user = userEvent.setup();
-    vi.mocked(api.startStream).mockResolvedValue(runningStream);
-    const onBack = vi.fn();
-    const { rerender } = render(
-      <MantineProvider forceColorScheme="dark">
-        <VideoPlayer stream={runningStream} onBack={onBack} />
-      </MantineProvider>,
-    );
+    renderPlayer();
 
-    rerender(
-      <MantineProvider forceColorScheme="dark">
-        <VideoPlayer
-          stream={{ ...runningStream, runtime_state: "stopped", desired_state: "stopped" }}
-          onBack={onBack}
-        />
-      </MantineProvider>,
-    );
+    const qualitySelect = screen.getByRole("textbox", { name: /stream quality/i });
+    expect(qualitySelect).toHaveValue("1080p60");
 
-    expect(mockPlayer.pause).toHaveBeenCalledTimes(1);
-    expect(mockPlayer.unload).toHaveBeenCalledTimes(1);
-    expect(mockPlayer.detachMediaElement).toHaveBeenCalledTimes(1);
+    await user.click(qualitySelect);
+    expect(qualitySelect).toHaveAttribute("data-expanded", "true");
+
+    await user.keyboard("{Escape}");
+    expect(screen.getByTestId("player-controls")).toBeVisible();
+    expect(qualitySelect).not.toHaveAttribute("data-expanded");
+
+    await user.click(qualitySelect);
+    await user.click(screen.getByText("720p60"));
+
     expect(mockPlayer.destroy).toHaveBeenCalledTimes(1);
-    expect(screen.getByText(/stream is stopped/i)).toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: /restart/i }));
-    await waitFor(() => expect(api.startStream).toHaveBeenCalledWith("s1", { quality: "1080p60" }));
-
-    await user.click(screen.getByRole("button", { name: /back/i }));
-    expect(onBack).toHaveBeenCalledTimes(1);
+    expect(createPlayerMock).toHaveBeenCalledTimes(2);
+    expect(createPlayerMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({ url: "/streams/s1/stream.ts?quality=720p60" }),
+      expect.any(Object),
+    );
+    expect(api.updateStream).not.toHaveBeenCalled();
   });
 
-  it("destroys and recreates player when stream quality changes over WebSocket and cleans up on unmount", () => {
+  it("does not reset playback or selectedQuality when favorite default quality or last_metadata updates over WebSocket", () => {
     const { rerender, unmount } = renderPlayer();
     expect(createPlayerMock).toHaveBeenCalledTimes(1);
 
     rerender(
       <MantineProvider forceColorScheme="dark">
-        <VideoPlayer stream={{ ...runningStream, quality: "720p60" }} onBack={vi.fn()} />
+        <VideoPlayer
+          stream={{
+            ...runningStream,
+            quality: "720p60",
+            last_metadata: {
+              ...runningStream.last_metadata!,
+              available_qualities: ["720p60", "480p", "best"],
+            },
+          }}
+          onBack={vi.fn()}
+        />
       </MantineProvider>,
     );
-    expect(mockPlayer.destroy).toHaveBeenCalledTimes(1);
-    expect(createPlayerMock).toHaveBeenCalledTimes(2);
+
+    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+    expect(mockPlayer.destroy).not.toHaveBeenCalled();
+    expect(screen.getByRole("textbox", { name: /stream quality/i })).toHaveValue("1080p60");
 
     unmount();
-    expect(mockPlayer.pause).toHaveBeenCalledTimes(2);
-    expect(mockPlayer.unload).toHaveBeenCalledTimes(2);
-    expect(mockPlayer.detachMediaElement).toHaveBeenCalledTimes(2);
-    expect(mockPlayer.destroy).toHaveBeenCalledTimes(2);
+    expect(mockPlayer.pause).toHaveBeenCalledTimes(1);
+    expect(mockPlayer.unload).toHaveBeenCalledTimes(1);
+    expect(mockPlayer.detachMediaElement).toHaveBeenCalledTimes(1);
+    expect(mockPlayer.destroy).toHaveBeenCalledTimes(1);
   });
 
   it("switches between MPEG-TS and Native playback modes cleanly", async () => {
@@ -215,7 +242,7 @@ describe("VideoPlayer", () => {
     expect(mockPlayer.destroy).toHaveBeenCalledTimes(1);
     const video = container.querySelector("video");
     expect(video).not.toBeNull();
-    expect(video?.getAttribute("src")).toBe("/streams/s1/stream.ts");
+    expect(video?.getAttribute("src")).toBe("/streams/s1/stream.ts?quality=1080p60");
   });
 
   it("retries muted on NotAllowedError autoplay block and hides unmute prompt on click or volumechange", async () => {
@@ -294,8 +321,8 @@ describe("VideoPlayer", () => {
     expect(onBack).toHaveBeenCalledTimes(1);
   });
 
-  it("displays live speed stats from mpegts STATISTICS_INFO and error message when stream errors", () => {
-    const { rerender } = renderPlayer();
+  it("displays live speed stats from mpegts STATISTICS_INFO", () => {
+    renderPlayer();
 
     const statsListeners = listeners.get("statistics_info") ?? [];
     expect(statsListeners.length).toBeGreaterThan(0);
@@ -306,20 +333,6 @@ describe("VideoPlayer", () => {
       }
     });
     expect(screen.getByText(/512 KB\/s/i)).toBeInTheDocument();
-
-    rerender(
-      <MantineProvider forceColorScheme="dark">
-        <VideoPlayer
-          stream={{
-            ...runningStream,
-            runtime_state: "error",
-            error_message: "Upstream connection lost",
-          }}
-          onBack={vi.fn()}
-        />
-      </MantineProvider>,
-    );
-    expect(screen.getByText(/upstream connection lost/i)).toBeInTheDocument();
   });
 
   it("auto-focuses unmute button and unmutes on Enter without hijacking other buttons", async () => {
@@ -373,16 +386,16 @@ describe("VideoPlayer", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("surfaces native fallback playback error when mseLivePlayback is unavailable", () => {
+  it("surfaces native fallback playback error when mseLivePlayback is unavailable", async () => {
     getFeatureListMock.mockReturnValue({ mseLivePlayback: false });
     const { container } = renderPlayer();
 
     expect(createPlayerMock).not.toHaveBeenCalled();
     const video = container.querySelector("video") as HTMLVideoElement;
-    expect(video.getAttribute("src")).toBe("/streams/s1/stream.ts");
+    expect(video.getAttribute("src")).toBe("/streams/s1/stream.ts?quality=1080p60");
 
     fireEvent(video, new Event("error"));
-    expect(screen.getByText(/native fallback playback failed/i)).toBeInTheDocument();
+    expect(await screen.findByText(/native fallback playback failed/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /reconnect/i })).toBeInTheDocument();
   });
 
@@ -405,7 +418,7 @@ describe("VideoPlayer", () => {
     act(() => {
       emitLoadingComplete();
     });
-    expect(screen.getByText(/reconnecting \(attempt 1\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/reconnecting \(attempt 1 of 5\)/i)).toBeInTheDocument();
 
     act(() => {
       vi.advanceTimersByTime(999);
@@ -421,7 +434,7 @@ describe("VideoPlayer", () => {
     act(() => {
       emitLoadingComplete();
     });
-    expect(screen.getByText(/reconnecting \(attempt 2\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/reconnecting \(attempt 2 of 5\)/i)).toBeInTheDocument();
 
     act(() => {
       vi.advanceTimersByTime(1999);
@@ -459,7 +472,7 @@ describe("VideoPlayer", () => {
     act(() => {
       emitLoadingComplete();
     });
-    expect(screen.getByText(/reconnecting \(attempt 1\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/reconnecting \(attempt 1 of 5\)/i)).toBeInTheDocument();
 
     act(() => {
       vi.advanceTimersByTime(1000);
@@ -481,7 +494,7 @@ describe("VideoPlayer", () => {
       });
     });
     expect(screen.getByText(/NetworkUnrecoverableEarlyEof/i)).toBeInTheDocument();
-    expect(screen.getByText(/reconnecting \(attempt 1\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/reconnecting \(attempt 1 of 5\)/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /reconnect now/i })).toBeInTheDocument();
 
     // Window "online" event triggers immediate retry before the 1000ms timer fires
@@ -503,7 +516,7 @@ describe("VideoPlayer", () => {
     act(() => {
       fireEvent(nativeVideo, new Event("ended"));
     });
-    expect(screen.getByText(/reconnecting \(attempt 1\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/reconnecting \(attempt 1 of 5\)/i)).toBeInTheDocument();
 
     act(() => {
       vi.advanceTimersByTime(1000);
@@ -561,7 +574,7 @@ describe("VideoPlayer", () => {
     act(() => {
       vi.advanceTimersByTime(10000);
     });
-    expect(screen.getByText(/reconnecting \(attempt 1\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/reconnecting \(attempt 1 of 5\)/i)).toBeInTheDocument();
 
     act(() => {
       vi.advanceTimersByTime(1000);
@@ -610,53 +623,79 @@ describe("VideoPlayer", () => {
     expect(createPlayerMock).toHaveBeenCalledTimes(4);
   });
 
-  it("cancels pending reconnect timer immediately when WebSocket reports stream stopped or error", () => {
+  it("stops immediately with zero retries on terminal mpegts HTTP codes (410, 422, 400, 404) and allows Retry / inline quality switch on 422", () => {
     vi.useFakeTimers();
-    const { rerender } = renderPlayer();
+    const { rerender, unmount } = renderPlayer();
     expect(createPlayerMock).toHaveBeenCalledTimes(1);
 
+    // 410 Gone -> offline
     act(() => {
-      const cbs = listeners.get("loading_complete") ?? [];
-      cbs[cbs.length - 1]();
+      const errorCbs = listeners.get("error") ?? [];
+      errorCbs[errorCbs.length - 1]("NetworkError", "HttpStatusCodeInvalid", {
+        code: 410,
+        msg: "Gone",
+      });
     });
-    expect(screen.getByText(/reconnecting \(attempt 1\)/i)).toBeInTheDocument();
-
-    // Stream becomes stopped over WebSocket before reconnect timer fires
-    rerender(
-      <MantineProvider forceColorScheme="dark">
-        <VideoPlayer
-          stream={{ ...runningStream, runtime_state: "stopped", desired_state: "stopped" }}
-          onBack={vi.fn()}
-        />
-      </MantineProvider>,
-    );
-
+    expect(mockPlayer.destroy).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/stream is offline/i)).toBeInTheDocument();
     act(() => {
-      vi.advanceTimersByTime(30000);
+      vi.advanceTimersByTime(60000);
     });
     expect(createPlayerMock).toHaveBeenCalledTimes(1);
-    expect(screen.getByText(/stream is stopped/i)).toBeInTheDocument();
 
-    // Also verify runtime_state === "error" cancels pending reconnect timer
-    rerender(
-      <MantineProvider forceColorScheme="dark">
-        <VideoPlayer stream={runningStream} onBack={vi.fn()} />
-      </MantineProvider>,
-    );
+    // Clicking Retry recreates player
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: /^retry$/i }));
+    });
     expect(createPlayerMock).toHaveBeenCalledTimes(2);
 
+    // 400 Bad Request -> unsupported
     act(() => {
-      const cbs = listeners.get("loading_complete") ?? [];
-      cbs[cbs.length - 1]();
+      const errorCbs = listeners.get("error") ?? [];
+      errorCbs[errorCbs.length - 1]("NetworkError", "HttpStatusCodeInvalid", {
+        code: 400,
+        msg: "Bad Request",
+      });
     });
+    expect(screen.getByText(/unsupported stream url/i)).toBeInTheDocument();
+    act(() => {
+      vi.advanceTimersByTime(60000);
+    });
+    expect(createPlayerMock).toHaveBeenCalledTimes(2);
+
+    // Retry -> 404 Not Found
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: /^retry$/i }));
+    });
+    expect(createPlayerMock).toHaveBeenCalledTimes(3);
+    act(() => {
+      const errorCbs = listeners.get("error") ?? [];
+      errorCbs[errorCbs.length - 1]("NetworkError", "HttpStatusCodeInvalid", {
+        code: 404,
+        msg: "Not Found",
+      });
+    });
+    expect(screen.getByText(/stream not found/i)).toBeInTheDocument();
+    act(() => {
+      vi.advanceTimersByTime(60000);
+    });
+    expect(createPlayerMock).toHaveBeenCalledTimes(3);
+
+    // Retry -> 422 Quality unavailable with refreshed last_metadata over WS
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: /^retry$/i }));
+    });
+    expect(createPlayerMock).toHaveBeenCalledTimes(4);
 
     rerender(
       <MantineProvider forceColorScheme="dark">
         <VideoPlayer
           stream={{
             ...runningStream,
-            runtime_state: "error",
-            error_message: "Upstream stream ended",
+            last_metadata: {
+              ...runningStream.last_metadata!,
+              available_qualities: ["720p60", "480p", "best"],
+            },
           }}
           onBack={vi.fn()}
         />
@@ -664,10 +703,210 @@ describe("VideoPlayer", () => {
     );
 
     act(() => {
-      vi.advanceTimersByTime(30000);
+      const errorCbs = listeners.get("error") ?? [];
+      errorCbs[errorCbs.length - 1]("NetworkError", "HttpStatusCodeInvalid", {
+        code: 422,
+        msg: "Unprocessable Content",
+      });
+    });
+    expect(screen.getByText(/quality unavailable/i)).toBeInTheDocument();
+    act(() => {
+      vi.advanceTimersByTime(60000);
+    });
+    expect(createPlayerMock).toHaveBeenCalledTimes(4);
+
+    const inlineQualitySelect = screen.getByRole("textbox", { name: /stream quality/i });
+    act(() => {
+      fireEvent.click(inlineQualitySelect);
+    });
+    act(() => {
+      fireEvent.click(screen.getByText("720p60"));
+    });
+    expect(createPlayerMock).toHaveBeenCalledTimes(5);
+    expect(createPlayerMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({ url: "/streams/s1/stream.ts?quality=720p60" }),
+      expect.any(Object),
+    );
+    expect(screen.queryByText(/quality unavailable/i)).not.toBeInTheDocument();
+    unmount();
+  });
+
+  it("stops immediately when mid-stream EOF reconnect returns 410 offline", () => {
+    vi.useFakeTimers();
+    renderPlayer();
+    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      const cbs = listeners.get("loading_complete") ?? [];
+      cbs[cbs.length - 1]();
+    });
+    expect(screen.getByText(/reconnecting \(attempt 1 of 5\)/i)).toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(1000);
     });
     expect(createPlayerMock).toHaveBeenCalledTimes(2);
-    expect(screen.getByText(/upstream stream ended/i)).toBeInTheDocument();
+
+    act(() => {
+      const errorCbs = listeners.get("error") ?? [];
+      errorCbs[errorCbs.length - 1]("NetworkError", "HttpStatusCodeInvalid", {
+        code: 410,
+        msg: "Gone",
+      });
+    });
+    expect(screen.getByText(/stream is offline/i)).toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(60000);
+    });
+    expect(createPlayerMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("caps transient reconnects at 5 attempts (1s, 2s, 4s, 8s, 15s) and auto-recovers on window online", () => {
+    vi.useFakeTimers();
+    renderPlayer();
+    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+
+    const delays = [1000, 2000, 4000, 8000, 15000];
+    for (let i = 0; i < delays.length; i += 1) {
+      act(() => {
+        const cbs = listeners.get("loading_complete") ?? [];
+        cbs[cbs.length - 1]();
+      });
+      expect(
+        screen.getByText(new RegExp(`reconnecting \\(attempt ${i + 1} of 5\\)`, "i")),
+      ).toBeInTheDocument();
+      act(() => {
+        vi.advanceTimersByTime(delays[i] - 1);
+      });
+      expect(createPlayerMock).toHaveBeenCalledTimes(i + 1);
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(createPlayerMock).toHaveBeenCalledTimes(i + 2);
+    }
+
+    // 6th failure hits the 5-attempt retry cap -> stops retrying
+    act(() => {
+      const cbs = listeners.get("loading_complete") ?? [];
+      cbs[cbs.length - 1]();
+    });
+    expect(screen.getByText(/could not connect to stream/i)).toBeInTheDocument();
+    expect(screen.getByText(/stopped retrying after 5 attempts/i)).toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(60000);
+    });
+    expect(createPlayerMock).toHaveBeenCalledTimes(6);
+
+    // Window "online" recovers from retry_exhausted
+    act(() => {
+      fireEvent(window, new Event("online"));
+    });
+    expect(createPlayerMock).toHaveBeenCalledTimes(7);
+
+    // Terminal 410 offline must NOT auto-retry on window "online"
+    act(() => {
+      const errorCbs = listeners.get("error") ?? [];
+      errorCbs[errorCbs.length - 1]("NetworkError", "HttpStatusCodeInvalid", {
+        code: 410,
+        msg: "Gone",
+      });
+    });
+    expect(screen.getByText(/stream is offline/i)).toBeInTheDocument();
+    act(() => {
+      fireEvent(window, new Event("online"));
+    });
+    expect(createPlayerMock).toHaveBeenCalledTimes(7);
+  });
+
+  it("probes once on first native video error to detect offline or bad quality immediately, and falls back to 5-attempt cap on transient errors", async () => {
+    getFeatureListMock.mockReturnValue({ mseLivePlayback: false });
+    vi.useFakeTimers();
+
+    // 1. Offline 503 from probeStream stops immediately with 0 retries
+    vi.mocked(api.probeStream).mockRejectedValueOnce(new api.ApiError(503, "Stream is offline"));
+    const first = renderPlayer({ ...runningStream, id: "s-native-offline" });
+    const offlineVideo = first.container.querySelector("video") as HTMLVideoElement;
+
+    act(() => {
+      fireEvent(offlineVideo, new Event("error"));
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(api.probeStream).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/stream is offline/i)).toBeInTheDocument();
+    act(() => {
+      vi.advanceTimersByTime(60000);
+    });
+    expect(api.probeStream).toHaveBeenCalledTimes(1);
+    first.unmount();
+
+    // 2. Probed qualities missing selectedQuality shows Quality unavailable
+    vi.mocked(api.probeStream).mockClear();
+    vi.mocked(api.probeStream).mockResolvedValueOnce({
+      ...runningStream,
+      id: "s-native-quality",
+      last_metadata: {
+        ...runningStream.last_metadata!,
+        available_qualities: ["720p60", "480p", "best"],
+      },
+    });
+    const second = renderPlayer({ ...runningStream, id: "s-native-quality" });
+    const qualityVideo = second.container.querySelector("video") as HTMLVideoElement;
+
+    act(() => {
+      fireEvent(qualityVideo, new Event("error"));
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(api.probeStream).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/quality unavailable/i)).toBeInTheDocument();
+    second.unmount();
+
+    // 3. Transient 502 probe error falls back to 5-attempt cap without probing again
+    vi.mocked(api.probeStream).mockClear();
+    vi.mocked(api.probeStream).mockRejectedValue(new api.ApiError(502, "Timeout"));
+    const third = renderPlayer({ ...runningStream, id: "s-native-transient" });
+    const transientVideo = third.container.querySelector("video") as HTMLVideoElement;
+
+    act(() => {
+      fireEvent(transientVideo, new Event("error"));
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(api.probeStream).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/reconnecting \(attempt 1 of 5\)/i)).toBeInTheDocument();
+
+    const delays = [1000, 2000, 4000, 8000, 15000];
+    for (let i = 0; i < delays.length; i += 1) {
+      act(() => {
+        vi.advanceTimersByTime(delays[i]);
+      });
+      act(() => {
+        fireEvent(transientVideo, new Event("error"));
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(api.probeStream).toHaveBeenCalledTimes(1);
+      if (i < delays.length - 1) {
+        expect(
+          screen.getByText(new RegExp(`reconnecting \\(attempt ${i + 2} of 5\\)`, "i")),
+        ).toBeInTheDocument();
+      }
+    }
+
+    expect(screen.getByText(/could not connect to stream/i)).toBeInTheDocument();
+    expect(screen.getByText(/stopped retrying after 5 attempts/i)).toBeInTheDocument();
+    expect(api.probeStream).toHaveBeenCalledTimes(1);
+    third.unmount();
   });
 
   it("does not trigger startup stall timeout while paused before first playback, and times out 20s after unpausing", () => {
@@ -701,7 +940,7 @@ describe("VideoPlayer", () => {
     act(() => {
       vi.advanceTimersByTime(19000);
     });
-    expect(screen.getByText(/reconnecting \(attempt 1\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/reconnecting \(attempt 1 of 5\)/i)).toBeInTheDocument();
 
     act(() => {
       vi.advanceTimersByTime(1000);
@@ -765,7 +1004,7 @@ describe("VideoPlayer", () => {
       fireEvent(video, new Event("error"));
     });
     expect(screen.getByText(/MEDIA_ERR_DECODE/i)).toBeInTheDocument();
-    expect(screen.getByText(/reconnecting \(attempt 1\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/reconnecting \(attempt 1 of 5\)/i)).toBeInTheDocument();
 
     act(() => {
       vi.advanceTimersByTime(1000);

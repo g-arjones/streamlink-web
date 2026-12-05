@@ -1,6 +1,5 @@
 import {
   Alert,
-  Badge,
   Box,
   Button,
   Group,
@@ -23,17 +22,22 @@ import {
 } from "lucide-react";
 import mpegts from "mpegts.js";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { startStream } from "../api/client";
+import { probeStream } from "../api/client";
 import type { StreamView } from "../api/types";
 import {
   ACTIVE_STALL_TIMEOUT_MS,
   HEALTHY_PLAYBACK_RESET_MS,
+  MAX_RECONNECT_ATTEMPTS,
   STARTUP_STALL_TIMEOUT_MS,
+  type TerminalPlayerError,
+  classifyMpegtsError,
+  classifyNativeProbeError,
+  classifyNativeProbeQuality,
   computeReconnectDelayMs,
   findNextBufferedRangeStart,
   formatMpegtsError,
 } from "./playerRecovery";
-import { STATE_COLOR_MAP, getErrorMessage } from "./streamHelpers";
+import { buildQualityOptions } from "./streamHelpers";
 
 type PlayerModeOption = "mpegts" | "native";
 type MpegtsPlayer = ReturnType<typeof mpegts.createPlayer>;
@@ -52,6 +56,7 @@ interface ReconnectState {
 
 export interface VideoPlayerProps {
   stream: StreamView;
+  initialQuality?: string | null;
   onBack: () => void;
 }
 
@@ -89,12 +94,17 @@ function isInteractiveTarget(target: EventTarget | null): boolean {
     return false;
   }
   const tag = target.tagName.toLowerCase();
-  return (
+  if (
     tag === "input" ||
     tag === "textarea" ||
     tag === "select" ||
     tag === "button" ||
     target.isContentEditable
+  ) {
+    return true;
+  }
+  return (
+    target.closest("button, input, textarea, select, [role='option'], [role='listbox']") !== null
   );
 }
 
@@ -121,15 +131,23 @@ function destroyMpegtsPlayer(player: MpegtsPlayer): void {
   }
 }
 
-export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
+export function VideoPlayer({ stream, initialQuality, onBack }: VideoPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const unmuteButtonRef = useRef<HTMLButtonElement | null>(null);
-  const modeDropdownOpenRef = useRef(false);
+  const dropdownOpenRef = useRef<Set<string>>(new Set());
   const reconnectAttemptRef = useRef(0);
   const reconnectTimerRef = useRef<number | null>(null);
   const sessionDeadRef = useRef(false);
+  const terminalErrorRef = useRef<TerminalPlayerError | null>(null);
+  const nativeProbedRef = useRef(false);
+  const streamQualityRef = useRef(stream.quality);
+  streamQualityRef.current = stream.quality;
 
+  const [selectedQuality, setSelectedQuality] = useState<string>(
+    () => initialQuality?.trim() || stream.quality.trim() || "best",
+  );
+  const [probedQualities, setProbedQualities] = useState<string[] | null>(null);
   const [mode, setMode] = useState<PlayerModeOption>(
     stream.player_mode === "native" ? "native" : "mpegts",
   );
@@ -138,9 +156,8 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
   const [needsUnmute, setNeedsUnmute] = useState(false);
   const [playerError, setPlayerError] = useState<string | null>(null);
   const [reconnectState, setReconnectState] = useState<ReconnectState | null>(null);
+  const [terminalError, setTerminalError] = useState<TerminalPlayerError | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
-  const [restarting, setRestarting] = useState(false);
-  const [restartError, setRestartError] = useState<string | null>(null);
   const [stats, setStats] = useState<PlaybackStats>({
     width: 0,
     height: 0,
@@ -155,44 +172,67 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
     }
   }, []);
 
-  const triggerImmediateReconnect = useCallback(() => {
+  const resetRecoveryState = useCallback(() => {
     clearReconnectTimer();
     reconnectAttemptRef.current = 0;
     sessionDeadRef.current = false;
+    terminalErrorRef.current = null;
+    nativeProbedRef.current = false;
+    setProbedQualities(null);
     setPlayerError(null);
     setReconnectState(null);
-    setReloadNonce((n) => n + 1);
+    setTerminalError(null);
   }, [clearReconnectTimer]);
+
+  const triggerImmediateReconnect = useCallback(() => {
+    resetRecoveryState();
+    setReloadNonce((n) => n + 1);
+  }, [resetRecoveryState]);
+
+  const setDropdownOpen = useCallback((id: string, open: boolean) => {
+    if (open) {
+      dropdownOpenRef.current.add(id);
+    } else {
+      dropdownOpenRef.current.delete(id);
+    }
+  }, []);
+
+  const prevRouteRef = useRef({
+    streamId: stream.id,
+    initialQuality: initialQuality ?? null,
+  });
+  useEffect(() => {
+    const nextInitial = initialQuality ?? null;
+    if (
+      prevRouteRef.current.streamId !== stream.id ||
+      prevRouteRef.current.initialQuality !== nextInitial
+    ) {
+      prevRouteRef.current = { streamId: stream.id, initialQuality: nextInitial };
+      setSelectedQuality(nextInitial?.trim() || streamQualityRef.current.trim() || "best");
+    }
+  }, [stream.id, initialQuality]);
 
   useEffect(() => {
     setMode(stream.player_mode === "native" ? "native" : "mpegts");
   }, [stream.id, stream.player_mode]);
 
   useEffect(() => {
-    setRestartError(null);
-  }, [stream.id, stream.runtime_state]);
+    setProbedQualities(null);
+  }, [stream.id, stream.last_metadata?.probed_at]);
 
   useEffect(() => {
-    clearReconnectTimer();
-    reconnectAttemptRef.current = 0;
-    sessionDeadRef.current = false;
-    setPlayerError(null);
-    setReconnectState(null);
-  }, [
-    stream.id,
-    stream.quality,
-    stream.stream_url,
-    stream.runtime_state,
-    stream.pipeline,
-    mode,
-    clearReconnectTimer,
-  ]);
+    resetRecoveryState();
+  }, [stream.id, stream.stream_url, stream.pipeline, selectedQuality, mode, resetRecoveryState]);
 
   useEffect(() => {
-    if (!controlsVisible || stream.runtime_state !== "running") {
-      modeDropdownOpenRef.current = false;
+    if (!controlsVisible || terminalError !== null) {
+      dropdownOpenRef.current.delete("quality");
+      dropdownOpenRef.current.delete("mode");
     }
-  }, [controlsVisible, stream.runtime_state]);
+    if (terminalError?.kind !== "quality_unavailable") {
+      dropdownOpenRef.current.delete("terminal-quality");
+    }
+  }, [controlsVisible, terminalError]);
 
   const toggleFullscreen = useCallback(async () => {
     const container = containerRef.current;
@@ -228,8 +268,12 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
 
     let disposed = false;
     let mpegtsPlayer: MpegtsPlayer | null = null;
+    let statsTimer: number | null = null;
+    let probingNativeError = false;
     clearReconnectTimer();
     sessionDeadRef.current = false;
+
+    const streamUrl = `${stream.stream_url}${stream.stream_url.includes("?") ? "&" : "?"}quality=${encodeURIComponent(selectedQuality)}`;
 
     let hasPlayed = false;
     let lastTime = video.currentTime || 0;
@@ -250,24 +294,67 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
       }));
     };
 
+    const handleTerminalError = (err: TerminalPlayerError) => {
+      if (disposed || terminalErrorRef.current !== null) {
+        return;
+      }
+      clearReconnectTimer();
+      if (statsTimer !== null) {
+        window.clearInterval(statsTimer);
+        statsTimer = null;
+      }
+      sessionDeadRef.current = true;
+      terminalErrorRef.current = err;
+      healthySince = null;
+      if (mpegtsPlayer) {
+        const active = mpegtsPlayer;
+        mpegtsPlayer = null;
+        destroyMpegtsPlayer(active);
+      } else {
+        video.pause();
+        video.removeAttribute("src");
+        video.load();
+      }
+      setNeedsUnmute(false);
+      setPlayerError(null);
+      setReconnectState(null);
+      setTerminalError(err);
+    };
+
     const scheduleReconnect = (reason: string, fatalErrorMessage?: string) => {
-      if (disposed || stream.runtime_state !== "running") {
+      if (disposed || terminalErrorRef.current !== null) {
         return;
       }
       sessionDeadRef.current = true;
       healthySince = null;
+      if (reconnectTimerRef.current !== null) {
+        if (fatalErrorMessage) {
+          setPlayerError(fatalErrorMessage);
+        }
+        return;
+      }
+      if (reconnectAttemptRef.current >= MAX_RECONNECT_ATTEMPTS) {
+        const baseMessage = fatalErrorMessage ?? reason;
+        const offlineSuffix =
+          typeof navigator !== "undefined" && navigator.onLine === false
+            ? " (Network appears offline — will retry automatically when back online.)"
+            : "";
+        handleTerminalError({
+          kind: "retry_exhausted",
+          headline: "Could not connect to stream",
+          message: `${baseMessage} — Stopped retrying after ${MAX_RECONNECT_ATTEMPTS} attempts.${offlineSuffix}`,
+        });
+        return;
+      }
       if (fatalErrorMessage) {
         setPlayerError(fatalErrorMessage);
-      }
-      if (reconnectTimerRef.current !== null) {
-        return;
       }
       const delay = computeReconnectDelayMs(reconnectAttemptRef.current);
       reconnectAttemptRef.current += 1;
       setReconnectState({ attempt: reconnectAttemptRef.current, reason });
       reconnectTimerRef.current = window.setTimeout(() => {
         reconnectTimerRef.current = null;
-        if (!disposed) {
+        if (!disposed && terminalErrorRef.current === null) {
           setReloadNonce((n) => n + 1);
         }
       }, delay);
@@ -286,6 +373,7 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
         healthySince = now;
       } else if (now - healthySince >= HEALTHY_PLAYBACK_RESET_MS) {
         reconnectAttemptRef.current = 0;
+        nativeProbedRef.current = false;
       }
     };
 
@@ -298,7 +386,7 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
     };
 
     const handleVideoError = () => {
-      if (disposed) {
+      if (disposed || terminalErrorRef.current !== null) {
         return;
       }
       if (!canUseMpegts) {
@@ -306,6 +394,47 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
           mode === "native"
             ? "Native playback failed. Try MPEG-TS mode or reconnect."
             : "Native fallback playback failed. MSE live playback is unavailable in this browser.";
+        if (probingNativeError) {
+          return;
+        }
+        if (!nativeProbedRef.current) {
+          nativeProbedRef.current = true;
+          probingNativeError = true;
+          sessionDeadRef.current = true;
+          healthySince = null;
+          Promise.resolve(probeStream(stream.id))
+            .then((updated) => {
+              probingNativeError = false;
+              if (disposed || terminalErrorRef.current !== null) {
+                return;
+              }
+              if (updated?.last_metadata) {
+                const terminal = classifyNativeProbeQuality(
+                  updated.last_metadata.available_qualities,
+                  selectedQuality,
+                );
+                if (terminal) {
+                  setProbedQualities(updated.last_metadata.available_qualities);
+                  handleTerminalError(terminal);
+                  return;
+                }
+              }
+              scheduleReconnect("Playback error", errorMsg);
+            })
+            .catch((err: unknown) => {
+              probingNativeError = false;
+              if (disposed || terminalErrorRef.current !== null) {
+                return;
+              }
+              const terminal = classifyNativeProbeError(err);
+              if (terminal) {
+                handleTerminalError(terminal);
+                return;
+              }
+              scheduleReconnect("Playback error", errorMsg);
+            });
+          return;
+        }
         scheduleReconnect("Playback error", errorMsg);
         return;
       }
@@ -316,7 +445,7 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
     };
 
     const handleVideoSeeked = () => {
-      if (disposed || sessionDeadRef.current) {
+      if (disposed || sessionDeadRef.current || terminalErrorRef.current !== null) {
         return;
       }
       const currentTime = video.currentTime;
@@ -328,11 +457,14 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
     };
 
     const handleVideoEnded = () => {
+      if (disposed || terminalErrorRef.current !== null) {
+        return;
+      }
       scheduleReconnect("Stream ended unexpectedly");
     };
 
     const handleVideoPlay = () => {
-      if (disposed) {
+      if (disposed || terminalErrorRef.current !== null) {
         return;
       }
       if (sessionDeadRef.current || video.ended || reconnectTimerRef.current !== null) {
@@ -343,7 +475,7 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
     };
 
     const handleVideoPlaying = () => {
-      if (disposed || sessionDeadRef.current) {
+      if (disposed || sessionDeadRef.current || terminalErrorRef.current !== null) {
         return;
       }
       const now = Date.now();
@@ -358,7 +490,7 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
     };
 
     const handleVideoPause = () => {
-      if (disposed) {
+      if (disposed || terminalErrorRef.current !== null) {
         return;
       }
       healthySince = null;
@@ -366,7 +498,7 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
     };
 
     const handleTimeUpdate = () => {
-      if (disposed) {
+      if (disposed || terminalErrorRef.current !== null) {
         return;
       }
       updateVideoStats();
@@ -380,25 +512,26 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
     };
 
     const handleWindowOnline = () => {
-      if (disposed || stream.runtime_state !== "running") {
+      if (disposed) {
         return;
       }
-      if (sessionDeadRef.current || reconnectTimerRef.current !== null) {
+      if (
+        terminalErrorRef.current !== null &&
+        terminalErrorRef.current.kind !== "retry_exhausted"
+      ) {
+        return;
+      }
+      if (
+        sessionDeadRef.current ||
+        reconnectTimerRef.current !== null ||
+        terminalErrorRef.current?.kind === "retry_exhausted"
+      ) {
         triggerImmediateReconnect();
       }
     };
 
     setNeedsUnmute(false);
     setStats({ width: 0, height: 0, bufferedSeconds: null, speedKbps: null });
-
-    if (stream.runtime_state !== "running") {
-      setPlayerError(null);
-      setReconnectState(null);
-      video.pause();
-      video.removeAttribute("src");
-      video.load();
-      return;
-    }
 
     video.addEventListener("volumechange", handleVolumeChange);
     video.addEventListener("loadedmetadata", updateVideoStats);
@@ -413,8 +546,8 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
     video.addEventListener("error", handleVideoError);
     window.addEventListener("online", handleWindowOnline);
 
-    const statsTimer = window.setInterval(() => {
-      if (disposed) {
+    statsTimer = window.setInterval(() => {
+      if (disposed || terminalErrorRef.current !== null) {
         return;
       }
       updateVideoStats();
@@ -466,7 +599,7 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
       try {
         await playOnce();
       } catch (err) {
-        if (disposed) {
+        if (disposed || terminalErrorRef.current !== null) {
           return;
         }
         if (isNotAllowedError(err)) {
@@ -486,7 +619,7 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
         {
           type: "mpegts",
           isLive: true,
-          url: stream.stream_url,
+          url: streamUrl,
         },
         {
           enableWorker: false,
@@ -502,16 +635,32 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
       mpegtsPlayer.on(
         mpegts.Events.ERROR,
         (errorType: unknown, errorDetail: unknown, info: unknown) => {
+          if (disposed || terminalErrorRef.current !== null) {
+            return;
+          }
+          const terminal = classifyMpegtsError(errorType, errorDetail, info, selectedQuality);
+          if (terminal) {
+            handleTerminalError(terminal);
+            return;
+          }
           scheduleReconnect("Playback error", formatMpegtsError(errorType, errorDetail, info));
         },
       );
 
       mpegtsPlayer.on(mpegts.Events.LOADING_COMPLETE, () => {
+        if (disposed || terminalErrorRef.current !== null) {
+          return;
+        }
         scheduleReconnect("Stream connection closed");
       });
 
       mpegtsPlayer.on(mpegts.Events.STATISTICS_INFO, (rawInfo: unknown) => {
-        if (disposed || typeof rawInfo !== "object" || rawInfo === null) {
+        if (
+          disposed ||
+          terminalErrorRef.current !== null ||
+          typeof rawInfo !== "object" ||
+          rawInfo === null
+        ) {
           return;
         }
         const speedVal = (rawInfo as { speed?: unknown }).speed;
@@ -531,7 +680,7 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
       const activePlayer = mpegtsPlayer;
       void startPlayback(() => activePlayer.play());
     } else {
-      video.src = stream.stream_url;
+      video.src = streamUrl;
       video.load();
       void startPlayback(() => video.play());
     }
@@ -539,7 +688,10 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
     return () => {
       disposed = true;
       clearReconnectTimer();
-      window.clearInterval(statsTimer);
+      if (statsTimer !== null) {
+        window.clearInterval(statsTimer);
+        statsTimer = null;
+      }
       video.removeEventListener("volumechange", handleVolumeChange);
       video.removeEventListener("loadedmetadata", updateVideoStats);
       video.removeEventListener("resize", updateVideoStats);
@@ -555,7 +707,8 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
 
       if (mpegtsPlayer) {
         destroyMpegtsPlayer(mpegtsPlayer);
-      } else {
+        mpegtsPlayer = null;
+      } else if (terminalErrorRef.current === null) {
         video.pause();
         video.removeAttribute("src");
         video.load();
@@ -563,17 +716,14 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
     };
   }, [
     stream.id,
-    stream.quality,
     stream.stream_url,
-    stream.runtime_state,
     stream.pipeline,
+    selectedQuality,
     mode,
     reloadNonce,
     clearReconnectTimer,
     triggerImmediateReconnect,
   ]);
-
-  const isRunning = stream.runtime_state === "running";
 
   const handleUnmute = useCallback(() => {
     const video = videoRef.current;
@@ -586,11 +736,32 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
     setNeedsUnmute(false);
   }, []);
 
+  const handleQualityChange = useCallback(
+    (value: string | null) => {
+      if (!value) {
+        return;
+      }
+      const cleaned = value.trim();
+      if (!cleaned) {
+        return;
+      }
+      if (cleaned === selectedQuality && terminalErrorRef.current === null) {
+        return;
+      }
+      resetRecoveryState();
+      setSelectedQuality(cleaned);
+      if (cleaned === selectedQuality) {
+        setReloadNonce((n) => n + 1);
+      }
+    },
+    [resetRecoveryState, selectedQuality],
+  );
+
   useEffect(() => {
-    if (isRunning && needsUnmute) {
+    if (terminalError === null && needsUnmute) {
       unmuteButtonRef.current?.focus();
     }
-  }, [isRunning, needsUnmute]);
+  }, [terminalError, needsUnmute]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -598,21 +769,18 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
       const key = event.key;
       const targetElement = event.target instanceof HTMLElement ? event.target : null;
       const dropdownExpanded =
-        modeDropdownOpenRef.current ||
+        dropdownOpenRef.current.size > 0 ||
         targetElement?.getAttribute("data-expanded") === "true" ||
         targetElement?.getAttribute("aria-expanded") === "true";
       const unmuteButton = unmuteButtonRef.current;
       const isUnmuteButtonTarget =
         targetElement !== null && unmuteButton !== null && unmuteButton.contains(targetElement);
       const isOtherInteractiveTarget =
-        targetElement !== null &&
-        !isUnmuteButtonTarget &&
-        (isInteractiveTarget(targetElement) ||
-          targetElement.closest("button, input, textarea, select") !== null);
+        targetElement !== null && !isUnmuteButtonTarget && isInteractiveTarget(targetElement);
 
       if (
         key === "Enter" &&
-        isRunning &&
+        terminalErrorRef.current === null &&
         needsUnmute &&
         !dropdownExpanded &&
         !isOtherInteractiveTarget
@@ -631,8 +799,10 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
       if (event.keyCode === 415 || key === "MediaPlay") {
         event.preventDefault();
         if (
-          isRunning &&
-          (sessionDeadRef.current || video?.ended || reconnectTimerRef.current !== null)
+          terminalErrorRef.current !== null ||
+          sessionDeadRef.current ||
+          video?.ended ||
+          reconnectTimerRef.current !== null
         ) {
           triggerImmediateReconnect();
         } else if (video) {
@@ -643,7 +813,7 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
 
       if (event.keyCode === 19 || key === "MediaPause") {
         event.preventDefault();
-        if (video) {
+        if (video && terminalErrorRef.current === null) {
           video.pause();
         }
         return;
@@ -652,8 +822,10 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
       if (key === "MediaPlayPause") {
         event.preventDefault();
         if (
-          isRunning &&
-          (sessionDeadRef.current || video?.ended || reconnectTimerRef.current !== null)
+          terminalErrorRef.current !== null ||
+          sessionDeadRef.current ||
+          video?.ended ||
+          reconnectTimerRef.current !== null
         ) {
           triggerImmediateReconnect();
         } else if (video) {
@@ -670,12 +842,9 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
         if (isInteractiveTarget(event.target)) {
           return;
         }
-        if (video) {
+        if (video && terminalErrorRef.current === null) {
           event.preventDefault();
-          if (
-            isRunning &&
-            (sessionDeadRef.current || video.ended || reconnectTimerRef.current !== null)
-          ) {
+          if (sessionDeadRef.current || video.ended || reconnectTimerRef.current !== null) {
             triggerImmediateReconnect();
           } else if (video.paused) {
             void video.play().catch(() => {});
@@ -692,7 +861,11 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
         return;
       }
 
-      if ((key === "h" || key === "H") && !isInteractiveTarget(event.target)) {
+      if (
+        (key === "h" || key === "H") &&
+        !isInteractiveTarget(event.target) &&
+        terminalErrorRef.current === null
+      ) {
         event.preventDefault();
         setControlsVisible((prev) => !prev);
         return;
@@ -702,8 +875,10 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
         if (dropdownExpanded) {
           return;
         }
-        event.preventDefault();
-        setControlsVisible((prev) => !prev);
+        if (terminalErrorRef.current === null) {
+          event.preventDefault();
+          setControlsVisible((prev) => !prev);
+        }
       }
     };
 
@@ -711,26 +886,12 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
     return () => {
       document.removeEventListener("keydown", handleKeyDown, true);
     };
-  }, [handleUnmute, isRunning, needsUnmute, onBack, toggleFullscreen, triggerImmediateReconnect]);
+  }, [handleUnmute, needsUnmute, onBack, toggleFullscreen, triggerImmediateReconnect]);
 
-  async function handleRestart() {
-    setRestartError(null);
-    setRestarting(true);
-    try {
-      await startStream(stream.id, { quality: stream.quality });
-    } catch (err) {
-      setRestartError(getErrorMessage(err, "Failed to restart stream"));
-    } finally {
-      setRestarting(false);
-    }
-  }
-
-  const statusHeadline =
-    stream.runtime_state === "starting"
-      ? "Stream is starting..."
-      : stream.runtime_state === "error"
-        ? "Stream encountered an error"
-        : "Stream is stopped";
+  const qualityOptions = buildQualityOptions(
+    probedQualities ?? stream.last_metadata?.available_qualities,
+    selectedQuality,
+  );
 
   const statsItems: string[] = [];
   if (stats.width > 0 && stats.height > 0) {
@@ -767,7 +928,7 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
         }}
       />
 
-      {isRunning && needsUnmute && (
+      {terminalError === null && needsUnmute && (
         <Box
           style={{
             position: "fixed",
@@ -789,7 +950,7 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
         </Box>
       )}
 
-      {isRunning && (playerError || reconnectState) && (
+      {terminalError === null && (playerError || reconnectState) && (
         <Box
           style={{
             position: "fixed",
@@ -818,7 +979,9 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
               <Text size="sm" fw={500} c={playerError ? undefined : "dark"}>
                 {[
                   playerError ?? reconnectState?.reason ?? null,
-                  reconnectState ? `Reconnecting (attempt ${reconnectState.attempt})...` : null,
+                  reconnectState
+                    ? `Reconnecting (attempt ${reconnectState.attempt} of ${MAX_RECONNECT_ATTEMPTS})...`
+                    : null,
                 ]
                   .filter(Boolean)
                   .join(" — ")}
@@ -837,7 +1000,7 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
         </Box>
       )}
 
-      {!isRunning && (
+      {terminalError !== null && (
         <Box
           style={{
             position: "fixed",
@@ -855,45 +1018,44 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
         >
           <Paper withBorder p="xl" radius="md" maw={520} w="100%">
             <Stack gap="md" align="center" ta="center">
-              <Group gap="sm" justify="center">
-                <Title order={2} size="h3">
-                  {stream.name}
-                </Title>
-                <Badge color={STATE_COLOR_MAP[stream.runtime_state]} variant="light" size="lg">
-                  {stream.runtime_state}
-                </Badge>
-              </Group>
-
-              {stream.runtime_state === "starting" && <Loader size="md" />}
+              <Title order={2} size="h3">
+                {stream.name}
+              </Title>
 
               <Text size="lg" fw={600}>
-                {statusHeadline}
+                {terminalError.headline}
               </Text>
 
-              {stream.error_message && (
-                <Alert color="red" icon={<AlertCircle size={18} />} w="100%" ta="left">
-                  {stream.error_message}
-                </Alert>
-              )}
+              <Alert color="red" icon={<AlertCircle size={18} />} w="100%" ta="left">
+                {terminalError.message}
+              </Alert>
 
-              {restartError && (
-                <Alert color="red" icon={<AlertCircle size={18} />} w="100%" ta="left">
-                  {restartError}
-                </Alert>
+              {terminalError.kind === "quality_unavailable" && (
+                <Select
+                  aria-label="Stream quality"
+                  label="Switch quality"
+                  data={qualityOptions}
+                  value={selectedQuality}
+                  onChange={handleQualityChange}
+                  onDropdownOpen={() => setDropdownOpen("terminal-quality", true)}
+                  onDropdownClose={() => setDropdownOpen("terminal-quality", false)}
+                  allowDeselect={false}
+                  comboboxProps={{ transitionProps: { duration: 0 } }}
+                  size="md"
+                  w="100%"
+                  ta="left"
+                />
               )}
 
               <Group gap="md" justify="center" wrap="wrap">
-                {stream.runtime_state !== "starting" && (
-                  <Button
-                    size="lg"
-                    color="green"
-                    leftSection={<RotateCw size={18} />}
-                    loading={restarting}
-                    onClick={handleRestart}
-                  >
-                    Restart
-                  </Button>
-                )}
+                <Button
+                  size="lg"
+                  color="green"
+                  leftSection={<RotateCw size={18} />}
+                  onClick={triggerImmediateReconnect}
+                >
+                  Retry
+                </Button>
                 <Button
                   size="lg"
                   variant="light"
@@ -908,7 +1070,7 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
         </Box>
       )}
 
-      {isRunning && controlsVisible && (
+      {terminalError === null && controlsVisible && (
         <Paper
           data-testid="player-controls"
           withBorder
@@ -935,14 +1097,9 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
                 Back
               </Button>
               <Stack gap={0}>
-                <Group gap="xs" wrap="wrap">
-                  <Text fw={700} size="md">
-                    {stream.name}
-                  </Text>
-                  <Badge variant="outline" color="blue" size="md">
-                    {stream.quality}
-                  </Badge>
-                </Group>
+                <Text fw={700} size="md">
+                  {stream.name}
+                </Text>
                 {stream.last_metadata?.title && (
                   <Text size="xs" c="dimmed" lineClamp={1}>
                     {stream.last_metadata.title}
@@ -958,6 +1115,18 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
                 </Text>
               )}
               <Select
+                aria-label="Stream quality"
+                data={qualityOptions}
+                value={selectedQuality}
+                onChange={handleQualityChange}
+                onDropdownOpen={() => setDropdownOpen("quality", true)}
+                onDropdownClose={() => setDropdownOpen("quality", false)}
+                allowDeselect={false}
+                comboboxProps={{ transitionProps: { duration: 0 } }}
+                size="md"
+                w={136}
+              />
+              <Select
                 aria-label="Playback mode"
                 data={MODE_OPTIONS}
                 value={mode}
@@ -966,12 +1135,8 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
                     setMode(value);
                   }
                 }}
-                onDropdownOpen={() => {
-                  modeDropdownOpenRef.current = true;
-                }}
-                onDropdownClose={() => {
-                  modeDropdownOpenRef.current = false;
-                }}
+                onDropdownOpen={() => setDropdownOpen("mode", true)}
+                onDropdownClose={() => setDropdownOpen("mode", false)}
                 allowDeselect={false}
                 comboboxProps={{ transitionProps: { duration: 0 } }}
                 size="md"
@@ -1006,7 +1171,7 @@ export function VideoPlayer({ stream, onBack }: VideoPlayerProps) {
         </Paper>
       )}
 
-      {isRunning && !controlsVisible && (
+      {terminalError === null && !controlsVisible && (
         <Button
           size="md"
           variant="light"
