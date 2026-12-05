@@ -1,10 +1,8 @@
-"""Tests for WebSocket ConnectionManager and StreamManager lifecycle."""
+"""Tests for WebSocket ConnectionManager and stateless per-viewer StreamManager."""
 
 import asyncio
-import io
 import json
 import threading
-from contextlib import aclosing
 from datetime import datetime
 
 import pytest
@@ -30,23 +28,58 @@ from streamlink_web.streamlink_client import (
 from streamlink_web.ws import ConnectionManager
 
 
+class _TrackedIO:
+    """In-memory TS stream double tracking read/close calls and optional blocking."""
+
+    def __init__(self, *, blocking: bool = False) -> None:
+        self._blocking = blocking
+        self._reads = 0
+        self.closed_event = threading.Event()
+        self.close_calls = 0
+
+    def read(self, size: int = 65536) -> bytes:
+        if self.closed_event.is_set():
+            return b""
+        self._reads += 1
+        pkt = bytes([0x47]) + bytes([self._reads % 250]) * 187
+        if self._reads == 1:
+            return pkt * 2
+        if not self._blocking:
+            return b""
+        self.closed_event.wait(timeout=2.0)
+        return b""
+
+    def close(self) -> None:
+        self.close_calls += 1
+        self.closed_event.set()
+
+
 class FakeClient:
     """Scriptable StreamlinkClient test double."""
 
     def __init__(
         self,
+        *,
         offline_urls: set[str] | None = None,
         qualities: list[str] | None = None,
         author: str | None = "demo",
+        title: str | None = "Live",
         probe_delay: float = 0.0,
+        blocking_io: bool = False,
     ) -> None:
         self.offline_urls = set(offline_urls or [])
         self.qualities = qualities if qualities is not None else ["1080p60", "720p", "best"]
         self.author = author
+        self.title = title
         self.probe_delay = probe_delay
+        self.blocking_io = blocking_io
         self.probe_calls: list[str] = []
         self.open_calls = 0
         self.open_requests: list[tuple[str, str]] = []
+        self.opened_ios: list[_TrackedIO] = []
+        self.open_error: Exception | None = None
+        self.open_entered: threading.Event | None = None
+        self.open_gate: threading.Event | None = None
 
     async def probe(self, url: str) -> StreamMetadata:
         self.probe_calls.append(url)
@@ -57,17 +90,31 @@ class FakeClient:
         return StreamMetadata(
             plugin="twitch",
             author=self.author,
-            title="Live",
+            title=self.title,
             available_qualities=list(self.qualities),
         )
 
     def open_stream(self, url: str, quality: str) -> OpenedStream:
         self.open_calls += 1
         self.open_requests.append((url, quality))
-        pkt = bytes([0x47]) + bytes(187)
+        if self.open_entered is not None:
+            self.open_entered.set()
+        if self.open_gate is not None:
+            self.open_gate.wait(timeout=5.0)
+        if self.open_error is not None:
+            raise self.open_error
+        if url in self.offline_urls:
+            raise StreamOfflineError("Channel offline")
+        io_obj = _TrackedIO(blocking=self.blocking_io)
+        self.opened_ios.append(io_obj)
         return OpenedStream(
-            io.BytesIO(pkt * 10),
-            StreamMetadata(plugin="twitch", available_qualities=list(self.qualities)),
+            io_obj,
+            StreamMetadata(
+                plugin="twitch",
+                author=self.author,
+                title=self.title,
+                available_qualities=list(self.qualities),
+            ),
             quality,
         )
 
@@ -80,7 +127,6 @@ class RecordingWs(ConnectionManager):
         self.events: list[dict] = []
 
     async def broadcast(self, payload: dict) -> None:
-        # Ensure payload is strictly JSON-serializable (e.g., datetimes serialized to ISO strings)
         json.dumps(payload)
         self.events.append(payload)
 
@@ -107,65 +153,6 @@ class FakeWebSocket:
         if self.fail_send:
             raise RuntimeError("socket closed")
         self.sent.append(payload)
-
-
-class BlockingInfiniteClient(FakeClient):
-    """FakeClient whose OpenedStream stays open until closed, optionally failing mid-stream."""
-
-    def __init__(
-        self,
-        *,
-        fail_after_packets: int | None = None,
-        fail_gate: threading.Event | None = None,
-    ) -> None:
-        super().__init__()
-        self.fail_after_packets = fail_after_packets
-        self.fail_gate = fail_gate
-        self.closed_events: list[threading.Event] = []
-        self.first_read_events: list[threading.Event] = []
-
-    def open_stream(self, url: str, quality: str) -> OpenedStream:
-        self.open_calls += 1
-        self.open_requests.append((url, quality))
-        closed = threading.Event()
-        first_read = threading.Event()
-        self.closed_events.append(closed)
-        self.first_read_events.append(first_read)
-        fail_after = self.fail_after_packets
-        fail_gate = self.fail_gate
-
-        class InfiniteIO:
-            def __init__(self) -> None:
-                self._reads = 0
-
-            def read(self, size: int = 65536) -> bytes:
-                if closed.is_set():
-                    return b""
-                if fail_after is not None and self._reads >= fail_after:
-                    if fail_gate is not None:
-                        while not fail_gate.is_set() and not closed.is_set():
-                            fail_gate.wait(timeout=0.05)
-                        if closed.is_set():
-                            return b""
-                    raise RuntimeError("upstream connection dropped")
-                self._reads += 1
-                first_read.set()
-                pkt = bytes([0x47]) + bytes([self._reads % 250]) * 187
-                if self._reads == 1:
-                    return pkt * 2
-                closed.wait(timeout=0.05)
-                if closed.is_set():
-                    return b""
-                return pkt
-
-            def close(self) -> None:
-                closed.set()
-
-        return OpenedStream(
-            InfiniteIO(),
-            StreamMetadata(plugin="twitch", available_qualities=list(self.qualities)),
-            quality,
-        )
 
 
 @pytest.mark.asyncio
@@ -199,7 +186,7 @@ async def test_connection_manager_connect_broadcast_prune_and_disconnect() -> No
 
 
 @pytest.mark.asyncio
-async def test_favorites_start_stop_and_restart_restoration(tmp_path) -> None:
+async def test_startup_loads_favorites_without_probing_and_persists_crud(tmp_path) -> None:
     cfg = AppConfig(data_dir=tmp_path)
     store = StateStore(tmp_path / "state.json")
     client = FakeClient()
@@ -207,181 +194,377 @@ async def test_favorites_start_stop_and_restart_restoration(tmp_path) -> None:
 
     mgr = StreamManager(cfg, store, client, create_default_registry(), ws)
     await mgr.startup()
-    s1 = await mgr.create_favorite(
-        CreateStreamRequest(
-            name="LiveOne",
-            url="https://twitch.tv/live1",
-            quality="1080p60",
-            start=True,
-        )
-    )
-    s2 = await mgr.create_favorite(
-        CreateStreamRequest(
-            name="OfflineSoon",
-            url="https://twitch.tv/off2",
-            quality="best",
-            start=True,
-        )
-    )
-    assert s1.runtime_state == "running"
-    assert client.open_calls == 0  # zero traffic when 0 viewers
+    assert client.probe_calls == []
+    assert client.open_calls == 0
 
-    # Graceful shutdown preserves desired_state="running"
+    created = await mgr.create_favorite(
+        CreateStreamRequest(url="https://twitch.tv/live1", quality="1080p60")
+    )
+    assert created.name == "twitch.tv"
+    assert created.is_favorite is True
+    assert created.viewer_count == 0
+    assert created.stream_url == f"/streams/{created.id}/stream.ts"
+    assert created.player_mode == "mpegts"
+    assert client.probe_calls == []
+    assert client.open_calls == 0
+    assert ws.events[-1]["type"] == "stream_updated"
+    assert ws.events[-1]["stream"]["id"] == created.id
+
+    persisted = await store.load()
+    assert len(persisted.streams) == 1
+    assert persisted.streams[0].id == created.id
+    assert persisted.streams[0].quality == "1080p60"
+
+    # Restart manager: startup() loads persisted favorite without probing or opening
     await mgr.shutdown()
-
-    # Restart: off2 went offline while app was down
-    client2 = FakeClient(offline_urls={"https://twitch.tv/off2"})
-    mgr2 = StreamManager(cfg, store, client2, create_default_registry(), RecordingWs())
+    client2 = FakeClient(offline_urls={"https://twitch.tv/live1"})
+    ws2 = RecordingWs()
+    mgr2 = StreamManager(cfg, store, client2, create_default_registry(), ws2)
     await mgr2.startup()
-    views = {v.id: v for v in mgr2.list_streams()}
-    assert views[s1.id].desired_state == "running"
-    assert views[s1.id].runtime_state == "running"
-    assert views[s2.id].desired_state == "running"
-    assert views[s2.id].runtime_state == "error"
-    assert views[s2.id].error_message is not None
+    assert client2.probe_calls == []
     assert client2.open_calls == 0
 
-    # Stopping an errored favorite clears error_message and sets stopped
-    stopped_s2 = await mgr2.stop_stream(s2.id)
-    assert stopped_s2 is not None
-    assert stopped_s2.desired_state == "stopped"
-    assert stopped_s2.runtime_state == "stopped"
-    assert stopped_s2.error_message is None
+    loaded_view = mgr2.get_stream(created.id)
+    assert loaded_view is not None
+    assert loaded_view.name == "twitch.tv"
+    assert loaded_view.is_favorite is True
+    assert loaded_view.viewer_count == 0
+
+    # Update name and quality; blank name preserves existing name
+    preserved = await mgr2.update_stream(created.id, UpdateStreamRequest(name="   "))
+    assert preserved.name == "twitch.tv"
+
+    updated = await mgr2.update_stream(
+        created.id,
+        UpdateStreamRequest(name="Live One", quality="720p"),
+    )
+    assert updated.name == "Live One"
+    assert updated.quality == "720p"
+    assert ws2.events[-1]["type"] == "stream_updated"
+    assert ws2.events[-1]["stream"]["name"] == "Live One"
+    assert (await store.load()).streams[0].name == "Live One"
+
+    # Probe stream updates metadata and persists with ISO probed_at over WS
+    client2.offline_urls.clear()
+    probed = await mgr2.probe_stream(created.id)
+    assert probed.last_metadata is not None
+    assert isinstance(probed.last_metadata.probed_at, datetime)
+    assert isinstance(ws2.events[-1]["stream"]["last_metadata"]["probed_at"], str)
+    assert (await store.load()).streams[0].last_metadata is not None
+
+    # Delete persists removal and broadcasts stream_deleted
+    await mgr2.delete_stream(created.id)
+    assert mgr2.get_stream(created.id) is None
+    assert mgr2.list_streams() == []
+    assert (await store.load()).streams == []
+    assert ws2.events[-1] == {"type": "stream_deleted", "stream_id": created.id}
+    with pytest.raises(KeyError):
+        await mgr2.delete_stream(created.id)
+
     await mgr2.shutdown()
 
 
 @pytest.mark.asyncio
-async def test_quick_play_is_ephemeral_and_promotable_to_favorite(tmp_path) -> None:
+async def test_quick_play_is_ephemeral_skips_probe_and_promotes_or_deletes(tmp_path) -> None:
     cfg = AppConfig(data_dir=tmp_path)
     store = StateStore(tmp_path / "state.json")
+    client = FakeClient()
     ws = RecordingWs()
-    mgr = StreamManager(cfg, store, FakeClient(), create_default_registry(), ws)
-    await mgr.startup()
-
-    qp = await mgr.quick_play(QuickPlayRequest(url="https://twitch.tv/temp"))
-    assert qp.is_favorite is False
-    assert qp.runtime_state == "running"
-    assert qp.name == "demo"  # defaulted to probed author
-    assert (await store.load()).streams == []  # not persisted
-
-    # Promote to favorite
-    promoted = await mgr.update_stream(qp.id, UpdateStreamRequest(is_favorite=True, name="Saved"))
-    assert promoted.is_favorite is True
-    assert promoted.name == "Saved"
-    assert len((await store.load()).streams) == 1
-
-    # Another quick-play removed on stop
-    qp2 = await mgr.quick_play(QuickPlayRequest(url="https://twitch.tv/temp2"))
-    res = await mgr.stop_stream(qp2.id)
-    assert res is None
-    assert mgr.get_stream(qp2.id) is None
-    assert any(e["type"] == "stream_deleted" and e["stream_id"] == qp2.id for e in ws.events)
-    await mgr.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_delete_running_stream_closes_active_broadcaster(tmp_path) -> None:
-    cfg = AppConfig(data_dir=tmp_path)
-    store = StateStore(tmp_path / "state.json")
-    ws = RecordingWs()
-    client = BlockingInfiniteClient()
     mgr = StreamManager(cfg, store, client, create_default_registry(), ws)
     await mgr.startup()
 
-    s = await mgr.create_favorite(
-        CreateStreamRequest(name="DelMe", url="https://twitch.tv/del", start=True)
-    )
-    bc, _ = mgr.get_broadcaster(s.id)
-
-    async def consume_one() -> list[bytes]:
-        got: list[bytes] = []
-        async for chunk in bc.subscribe():
-            got.append(chunk)
-        return got
-
-    viewer_task = asyncio.create_task(consume_one())
-    while not client.first_read_events or not client.first_read_events[0].is_set():
-        await asyncio.sleep(0.005)
-    await asyncio.sleep(0.02)
-    assert bc.is_active is True
-
-    await mgr.delete_stream(s.id)
-    chunks = await asyncio.wait_for(viewer_task, timeout=1.0)
-    assert len(chunks) >= 1
-    assert mgr.get_stream(s.id) is None
-    assert any(e["type"] == "stream_deleted" and e["stream_id"] == s.id for e in ws.events)
-    assert bc.is_active is False
-    assert client.closed_events[0].is_set()
-    await mgr.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_default_name_and_update_name_preservation(tmp_path) -> None:
-    cfg = AppConfig(data_dir=tmp_path)
-    store = StateStore(tmp_path / "state.json")
-    client = FakeClient(author=None)
-    mgr = StreamManager(cfg, store, client, create_default_registry(), RecordingWs())
-    await mgr.startup()
-
-    # Stopped favorite without name falls back to hostname without probing
-    fav = await mgr.create_favorite(CreateStreamRequest(url="https://twitch.tv/chan1", start=False))
-    assert fav.name == "twitch.tv"
+    qp = await mgr.quick_play(QuickPlayRequest(url="https://twitch.tv/temp"))
     assert client.probe_calls == []
+    assert client.open_calls == 0
+    assert qp.is_favorite is False
+    assert qp.name == "twitch.tv"
+    assert qp.quality == cfg.default_quality
+    assert (await store.load()).streams == []
+    assert ws.events[-1]["type"] == "stream_updated"
+    assert ws.events[-1]["stream"]["id"] == qp.id
 
-    # Blank name in UpdateStreamRequest (coerced to None) preserves existing name
-    updated = await mgr.update_stream(fav.id, UpdateStreamRequest(name="   "))
-    assert updated.name == "twitch.tv"
+    # Explicit name is preserved when provided on QuickPlayRequest
+    qp_named = await mgr.quick_play(
+        QuickPlayRequest(url="https://twitch.tv/temp2", quality="720p", name="Explicit QP")
+    )
+    assert client.probe_calls == []
+    assert qp_named.is_favorite is False
+    assert qp_named.name == "Explicit QP"
+    assert qp_named.quality == "720p"
 
-    # Explicit non-empty name updates
-    renamed = await mgr.update_stream(fav.id, UpdateStreamRequest(name="Channel One"))
-    assert renamed.name == "Channel One"
+    # Promote first quick-play entry to a persisted favorite
+    promoted = await mgr.update_stream(qp.id, UpdateStreamRequest(is_favorite=True, name="Saved"))
+    assert promoted.is_favorite is True
+    assert promoted.name == "Saved"
+    saved = await store.load()
+    assert [s.id for s in saved.streams] == [qp.id]
+
+    # Delete second quick-play entry and verify stream_deleted broadcast
+    await mgr.delete_stream(qp_named.id)
+    assert mgr.get_stream(qp_named.id) is None
+    assert any(
+        e == {"type": "stream_deleted", "stream_id": qp_named.id} for e in ws.events
+    )
+    assert [s.id for s in (await store.load()).streams] == [qp.id]
     await mgr.shutdown()
 
 
 @pytest.mark.asyncio
-async def test_quality_validation_and_get_broadcaster_errors(tmp_path) -> None:
+async def test_open_viewer_stream_tracks_concurrent_different_qualities_and_refreshes_metadata(
+    tmp_path,
+) -> None:
     cfg = AppConfig(data_dir=tmp_path)
     store = StateStore(tmp_path / "state.json")
-    client = FakeClient(qualities=["1080p60", "720p"])  # intentionally omits "best"/"worst"
-    mgr = StreamManager(cfg, store, client, create_default_registry(), RecordingWs())
+    client = FakeClient(author="streamer_one", title="Championship", blocking_io=True)
+    ws = RecordingWs()
+    mgr = StreamManager(cfg, store, client, create_default_registry(), ws)
     await mgr.startup()
+
+    fav = await mgr.create_favorite(
+        CreateStreamRequest(name="Main", url="https://twitch.tv/main", quality="best")
+    )
+
+    # Omitting quality (None) or passing blank falls back to stream default "best"
+    v_default = await mgr.open_viewer_stream(fav.id)
+    assert client.open_requests[-1] == ("https://twitch.tv/main", "best")
+    assert v_default.opened.resolved_quality == "best"
+    assert v_default.pipeline.name == "direct_ts"
+    await v_default.aclose()
+    assert mgr.get_stream(fav.id).viewer_count == 0
+
+    # Concurrent viewers with explicit different qualities "1080p60" and "720p"
+    v1 = await mgr.open_viewer_stream(fav.id, quality="1080p60")
+    assert client.open_requests[-1] == ("https://twitch.tv/main", "1080p60")
+    assert v1.opened.resolved_quality == "1080p60"
+    assert not v1.stop_event.is_set()
+
+    view1 = mgr.get_stream(fav.id)
+    assert view1 is not None
+    assert view1.viewer_count == 1
+    assert view1.last_metadata is not None
+    assert view1.last_metadata.author == "streamer_one"
+    assert view1.last_metadata.title == "Championship"
+    assert (await store.load()).streams[0].last_metadata is not None
+    assert ws.events[-1]["type"] == "stream_updated"
+    assert ws.events[-1]["stream"]["viewer_count"] == 1
+
+    v2 = await mgr.open_viewer_stream(fav.id, quality="720p")
+    assert client.open_requests[-1] == ("https://twitch.tv/main", "720p")
+    assert v2.opened.resolved_quality == "720p"
+
+    view2 = mgr.get_stream(fav.id)
+    assert view2 is not None
+    assert view2.viewer_count == 2
+    assert view2.quality == "best"  # default favorite quality is not overwritten
+    assert ws.events[-1]["stream"]["viewer_count"] == 2
+
+    # Closing v1 is idempotent and decrements viewer_count to 1 once
+    events_before_close = len(ws.events)
+    await v1.aclose()
+    await v1.aclose()
+    assert v1.stop_event.is_set()
+    assert client.opened_ios[1].closed_event.is_set()
+    assert client.opened_ios[1].close_calls == 1
+    assert mgr.get_stream(fav.id).viewer_count == 1
+    close1_events = ws.events[events_before_close:]
+    assert [e["stream"]["viewer_count"] for e in close1_events] == [1]
+
+    # Closing v2 decrements viewer_count to 0
+    await v2.aclose()
+    assert v2.stop_event.is_set()
+    assert client.opened_ios[2].closed_event.is_set()
+    assert mgr.get_stream(fav.id).viewer_count == 0
+    assert ws.events[-1]["stream"]["viewer_count"] == 0
+
+    # Ephemeral quick-play with auto-generated hostname updates name from opened.metadata.author
+    client.author = "ephemeral_author"
+    qp = await mgr.quick_play(QuickPlayRequest(url="https://twitch.tv/ephem"))
+    assert qp.name == "twitch.tv"
+    qp_viewer = await mgr.open_viewer_stream(qp.id)
+    qp_view = mgr.get_stream(qp.id)
+    assert qp_view is not None
+    assert qp_view.name == "ephemeral_author"
+    assert qp_view.viewer_count == 1
+    assert qp_view.last_metadata is not None
+    await qp_viewer.aclose()
+    assert mgr.get_stream(qp.id).viewer_count == 0
+
+    # Explicit quick-play name is preserved when opened.metadata.author differs
+    qp_named = await mgr.quick_play(
+        QuickPlayRequest(url="https://twitch.tv/named", name="Explicit Name")
+    )
+    qp_named_viewer = await mgr.open_viewer_stream(qp_named.id)
+    assert mgr.get_stream(qp_named.id).name == "Explicit Name"
+    await qp_named_viewer.aclose()
+    assert len((await store.load()).streams) == 1  # quick-play still not persisted
+
+    await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_open_viewer_stream_updates_metadata_on_quality_not_available(tmp_path) -> None:
+    cfg = AppConfig(data_dir=tmp_path)
+    store = StateStore(tmp_path / "state.json")
+    refreshed_meta = StreamMetadata(
+        plugin="twitch",
+        author="streamer_two",
+        title="Updated Stream",
+        available_qualities=["720p", "best"],
+    )
+    client = FakeClient()
+    client.open_error = QualityNotAvailableError("4k", ["720p", "best"], metadata=refreshed_meta)
+    ws = RecordingWs()
+    mgr = StreamManager(cfg, store, client, create_default_registry(), ws)
+    await mgr.startup()
+
+    fav = await mgr.create_favorite(
+        CreateStreamRequest(name="QFail", url="https://twitch.tv/qfail", quality="4k")
+    )
+    events_before = len(ws.events)
+
+    with pytest.raises(QualityNotAvailableError):
+        await mgr.open_viewer_stream(fav.id, quality="4k")
+
+    view = mgr.get_stream(fav.id)
+    assert view is not None
+    assert view.viewer_count == 0
+    assert view.last_metadata == refreshed_meta
+    assert (await store.load()).streams[0].last_metadata == refreshed_meta
+
+    new_events = ws.events[events_before:]
+    assert len(new_events) == 1
+    assert new_events[0]["type"] == "stream_updated"
+    assert new_events[0]["stream"]["viewer_count"] == 0
+    assert new_events[0]["stream"]["last_metadata"]["available_qualities"] == ["720p", "best"]
+    await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_open_viewer_stream_timeout_and_cancel_close_late_opened_stream(tmp_path) -> None:
+    # (a) Timeout closes late-returning OpenedStream
+    cfg_timeout = AppConfig(data_dir=tmp_path / "t", probe_timeout_seconds=0.05)
+    client_timeout = FakeClient(blocking_io=True)
+    client_timeout.open_entered = threading.Event()
+    client_timeout.open_gate = threading.Event()
+    mgr_timeout = StreamManager(
+        cfg_timeout,
+        StateStore(tmp_path / "t" / "state.json"),
+        client_timeout,
+        create_default_registry(),
+        RecordingWs(),
+    )
+    await mgr_timeout.startup()
+    s1 = await mgr_timeout.create_favorite(
+        CreateStreamRequest(name="SlowOpen", url="https://twitch.tv/slow")
+    )
+
+    with pytest.raises(TimeoutError):
+        await mgr_timeout.open_viewer_stream(s1.id)
+    assert mgr_timeout.get_stream(s1.id).viewer_count == 0
+
+    client_timeout.open_gate.set()
+    while not client_timeout.opened_ios:
+        await asyncio.sleep(0.005)
+    closed_ok = await asyncio.to_thread(client_timeout.opened_ios[0].closed_event.wait, 1.0)
+    assert closed_ok is True
+    assert mgr_timeout.get_stream(s1.id).viewer_count == 0
+    await mgr_timeout.shutdown()
+
+    # (b) Task cancellation closes late-returning OpenedStream
+    cfg_cancel = AppConfig(data_dir=tmp_path / "c", probe_timeout_seconds=5.0)
+    client_cancel = FakeClient(blocking_io=True)
+    client_cancel.open_entered = threading.Event()
+    client_cancel.open_gate = threading.Event()
+    mgr_cancel = StreamManager(
+        cfg_cancel,
+        StateStore(tmp_path / "c" / "state.json"),
+        client_cancel,
+        create_default_registry(),
+        RecordingWs(),
+    )
+    await mgr_cancel.startup()
+    s2 = await mgr_cancel.create_favorite(
+        CreateStreamRequest(name="CancelOpen", url="https://twitch.tv/cancel")
+    )
+
+    open_task = asyncio.create_task(mgr_cancel.open_viewer_stream(s2.id))
+    assert await asyncio.to_thread(client_cancel.open_entered.wait, 1.0) is True
+    open_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await open_task
+
+    client_cancel.open_gate.set()
+    while not client_cancel.opened_ios:
+        await asyncio.sleep(0.005)
+    closed_cancel_ok = await asyncio.to_thread(client_cancel.opened_ios[0].closed_event.wait, 1.0)
+    assert closed_cancel_ok is True
+    assert mgr_cancel.get_stream(s2.id).viewer_count == 0
+    await mgr_cancel.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_open_viewer_stream_closes_opened_if_deleted_or_shutdown_mid_open(tmp_path) -> None:
+    # (a) Stream deleted while open_stream() is in flight
+    cfg = AppConfig(data_dir=tmp_path, probe_timeout_seconds=5.0)
+    client_del = FakeClient(blocking_io=True)
+    client_del.open_entered = threading.Event()
+    client_del.open_gate = threading.Event()
+    mgr_del = StreamManager(
+        cfg,
+        StateStore(tmp_path / "state_del.json"),
+        client_del,
+        create_default_registry(),
+        RecordingWs(),
+    )
+    await mgr_del.startup()
+    s_del = await mgr_del.create_favorite(
+        CreateStreamRequest(name="MidDelete", url="https://twitch.tv/mid_del")
+    )
+
+    del_open_task = asyncio.create_task(mgr_del.open_viewer_stream(s_del.id))
+    assert await asyncio.to_thread(client_del.open_entered.wait, 1.0) is True
+    await mgr_del.delete_stream(s_del.id)
+    client_del.open_gate.set()
 
     with pytest.raises(KeyError):
-        mgr.get_broadcaster("missing-id")
+        await del_open_task
+    assert len(client_del.opened_ios) == 1
+    assert await asyncio.to_thread(client_del.opened_ios[0].closed_event.wait, 1.0) is True
+    assert mgr_del.get_stream(s_del.id) is None
+    await mgr_del.shutdown()
 
-    stopped = await mgr.create_favorite(
-        CreateStreamRequest(name="QTest", url="https://twitch.tv/qtest", start=False)
+    # (b) Manager shut down while open_stream() is in flight
+    client_sd = FakeClient(blocking_io=True)
+    client_sd.open_entered = threading.Event()
+    client_sd.open_gate = threading.Event()
+    mgr_sd = StreamManager(
+        cfg,
+        StateStore(tmp_path / "state_sd.json"),
+        client_sd,
+        create_default_registry(),
+        RecordingWs(),
     )
-    with pytest.raises(RuntimeError):
-        mgr.get_broadcaster(stopped.id)
+    await mgr_sd.startup()
+    s_sd = await mgr_sd.create_favorite(
+        CreateStreamRequest(name="MidShutdown", url="https://twitch.tv/mid_sd")
+    )
 
-    # Invalid quality rejected on start without changing stream to running
-    with pytest.raises(QualityNotAvailableError):
-        await mgr.start_stream(stopped.id, quality="4k")
-    assert mgr.get_stream(stopped.id).runtime_state == "stopped"
+    sd_open_task = asyncio.create_task(mgr_sd.open_viewer_stream(s_sd.id))
+    assert await asyncio.to_thread(client_sd.open_entered.wait, 1.0) is True
+    await mgr_sd.shutdown()
+    client_sd.open_gate.set()
 
-    # "best" and "worst" are always allowed even if absent from probed list
-    started_best = await mgr.start_stream(stopped.id, quality="best")
-    assert started_best.runtime_state == "running"
-    assert started_best.quality == "best"
-
-    started_worst = await mgr.start_stream(stopped.id, quality="worst")
-    assert started_worst.runtime_state == "running"
-    assert started_worst.quality == "worst"
-
-    # Invalid quality also rejected on quick_play and create_favorite(start=True)
-    with pytest.raises(QualityNotAvailableError):
-        await mgr.quick_play(QuickPlayRequest(url="https://twitch.tv/qp", quality="480p"))
-    with pytest.raises(QualityNotAvailableError):
-        await mgr.create_favorite(
-            CreateStreamRequest(url="https://twitch.tv/f2", quality="480p", start=True)
-        )
-    assert len(mgr.list_streams()) == 1
-    await mgr.shutdown()
+    with pytest.raises(RuntimeError, match="shutting down"):
+        await sd_open_task
+    assert len(client_sd.opened_ios) == 1
+    assert await asyncio.to_thread(client_sd.opened_ios[0].closed_event.wait, 1.0) is True
+    assert mgr_sd.get_stream(s_sd.id).viewer_count == 0
 
 
 @pytest.mark.asyncio
-async def test_update_running_stream_recreates_broadcaster_and_closes_old(tmp_path) -> None:
+async def test_update_stream_does_not_disconnect_active_viewers_while_delete_and_shutdown_do(
+    tmp_path,
+) -> None:
     class AltPipeline(DirectMpegTsPipeline):
         name = "alt_ts"
         player_mode: PlayerMode = "native"
@@ -389,277 +572,57 @@ async def test_update_running_stream_recreates_broadcaster_and_closes_old(tmp_pa
     registry: PipelineRegistry = create_default_registry()
     registry.register(AltPipeline())
 
-    cfg = AppConfig(data_dir=tmp_path, idle_disconnect_grace_seconds=0.05)
+    cfg = AppConfig(data_dir=tmp_path)
     store = StateStore(tmp_path / "state.json")
-    client = BlockingInfiniteClient()
+    client = FakeClient(blocking_io=True)
     ws = RecordingWs()
     mgr = StreamManager(cfg, store, client, registry, ws)
     await mgr.startup()
 
-    s = await mgr.create_favorite(
-        CreateStreamRequest(
-            name="Chan",
-            url="https://twitch.tv/chan",
-            quality="1080p60",
-            start=True,
-        )
+    s1 = await mgr.create_favorite(
+        CreateStreamRequest(name="One", url="https://twitch.tv/one", quality="1080p60")
     )
-    old_bc, old_pipe = mgr.get_broadcaster(s.id)
-    assert old_pipe.name == "direct_ts"
+    s2 = await mgr.create_favorite(
+        CreateStreamRequest(name="Two", url="https://twitch.tv/two", quality="best")
+    )
 
-    async def consume() -> list[bytes]:
-        return [c async for c in old_bc.subscribe()]
+    v1 = await mgr.open_viewer_stream(s1.id)
+    v2 = await mgr.open_viewer_stream(s2.id)
+    assert mgr.get_stream(s1.id).last_metadata is not None
 
-    viewer_task = asyncio.create_task(consume())
-    while not client.first_read_events or not client.first_read_events[0].is_set():
-        await asyncio.sleep(0.005)
-    await asyncio.sleep(0.02)
-
-    # Change quality + pipeline while running
+    # Updating name, quality, pipeline, and url leaves active viewer v1 open
     updated = await mgr.update_stream(
-        s.id,
-        UpdateStreamRequest(quality="720p", pipeline="alt_ts"),
+        s1.id,
+        UpdateStreamRequest(
+            name="Renamed",
+            quality="720p",
+            pipeline="alt_ts",
+            url="https://twitch.tv/one_new",
+        ),
     )
+    assert updated.name == "Renamed"
     assert updated.quality == "720p"
     assert updated.pipeline == "alt_ts"
     assert updated.player_mode == "native"
-    assert updated.runtime_state == "running"
+    assert updated.viewer_count == 1
+    assert updated.last_metadata is None  # cleared because url changed
+    assert not v1.stop_event.is_set()
+    assert not client.opened_ios[0].closed_event.is_set()
 
-    await asyncio.wait_for(viewer_task, timeout=1.0)
-    assert old_bc.is_active is False
-    assert client.closed_events[0].is_set()
+    # Deleting s1 immediately closes active viewer v1 and emits stream_deleted without extra update
+    events_before_del = len(ws.events)
+    await mgr.delete_stream(s1.id)
+    assert v1.stop_event.is_set()
+    assert client.opened_ios[0].closed_event.is_set()
+    assert mgr.get_stream(s1.id) is None
+    assert ws.events[events_before_del:] == [{"type": "stream_deleted", "stream_id": s1.id}]
 
-    new_bc, new_pipe = mgr.get_broadcaster(s.id)
-    assert new_bc is not old_bc
-    assert new_pipe.name == "alt_ts"
-
-    # New viewer opens stream with updated quality
-    async with aclosing(new_bc.subscribe()) as chunks:
-        async for _chunk in chunks:
-            break
-    assert client.open_requests[-1] == ("https://twitch.tv/chan", "720p")
-
+    # Shutdown immediately closes remaining active viewer v2 without deleting persisted favorite s2
     await mgr.shutdown()
-    assert client.closed_events[1].is_set()
-
-
-@pytest.mark.asyncio
-async def test_probe_stream_and_midstream_error_and_ws_serialization(tmp_path) -> None:
-    cfg = AppConfig(
-        data_dir=tmp_path,
-        idle_disconnect_grace_seconds=0.05,
-        midstream_retry_attempts=0,
-        midstream_retry_delay_seconds=0.0,
-    )
-    store = StateStore(tmp_path / "state.json")
-    first_consumed = threading.Event()
-    client = BlockingInfiniteClient(fail_after_packets=1, fail_gate=first_consumed)
-    ws = RecordingWs()
-    mgr = StreamManager(cfg, store, client, create_default_registry(), ws)
-    await mgr.startup()
-
-    fav = await mgr.create_favorite(
-        CreateStreamRequest(name="ErrChan", url="https://twitch.tv/err", start=False)
-    )
-    probed = await mgr.probe_stream(fav.id)
-    assert probed.last_metadata is not None
-    assert probed.last_metadata.author == "demo"
-    assert isinstance(probed.last_metadata.probed_at, datetime)
-
-    # Broadcast event serialized probed_at as JSON string
-    probe_event = ws.events[-1]
-    assert probe_event["type"] == "stream_updated"
-    assert isinstance(probe_event["stream"]["last_metadata"]["probed_at"], str)
-
-    await mgr.start_stream(fav.id)
-    bc, _ = mgr.get_broadcaster(fav.id)
-    got: list[bytes] = []
-    async for chunk in bc.subscribe():
-        got.append(chunk)
-        first_consumed.set()
-    assert len(got) == 1
-
-    # Broadcaster mid-stream error transitions stream to error while keeping desired_state="running"
-    view = mgr.get_stream(fav.id)
-    assert view is not None
-    assert view.runtime_state == "error"
-    assert view.desired_state == "running"
-    assert view.viewer_count == 0
-    assert view.error_message is not None and "upstream connection dropped" in view.error_message
-
-    # Persisted state still keeps desired_state="running"
-    persisted = await store.load()
-    assert persisted.streams[0].desired_state == "running"
-    await mgr.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_shutdown_closes_active_viewers_without_clearing_desired_state(tmp_path) -> None:
-    cfg = AppConfig(data_dir=tmp_path)
-    store = StateStore(tmp_path / "state.json")
-    client = BlockingInfiniteClient()
-    mgr = StreamManager(cfg, store, client, create_default_registry(), RecordingWs())
-    await mgr.startup()
-
-    s = await mgr.create_favorite(
-        CreateStreamRequest(name="KeepAlive", url="https://twitch.tv/keep", start=True)
-    )
-    bc, _ = mgr.get_broadcaster(s.id)
-
-    async def consume() -> list[bytes]:
-        return [c async for c in bc.subscribe()]
-
-    viewer_task = asyncio.create_task(consume())
-    while not client.first_read_events or not client.first_read_events[0].is_set():
-        await asyncio.sleep(0.005)
-    await asyncio.sleep(0.02)
-
-    await mgr.shutdown()
-    await asyncio.wait_for(viewer_task, timeout=1.0)
-    assert client.closed_events[0].is_set()
-    assert bc.is_active is False
-
-    # State file must still have desired_state="running"
-    saved = await store.load()
-    assert len(saved.streams) == 1
-    assert saved.streams[0].desired_state == "running"
-
-
-@pytest.mark.asyncio
-async def test_concurrent_favorite_persistence_does_not_lose_updates(tmp_path) -> None:
-    cfg = AppConfig(data_dir=tmp_path)
-    store = StateStore(tmp_path / "state.json")
-    client = FakeClient(probe_delay=0.02)
-    mgr = StreamManager(cfg, store, client, create_default_registry(), RecordingWs())
-    await mgr.startup()
-
-    created = await asyncio.gather(
-        *(
-            mgr.create_favorite(
-                CreateStreamRequest(
-                    name=f"Stream-{i}",
-                    url=f"https://twitch.tv/s{i}",
-                    start=(i % 2 == 0),
-                )
-            )
-            for i in range(6)
-        )
-    )
-    assert len(created) == 6
-    saved = await store.load()
-    assert {s.id for s in saved.streams} == {c.id for c in created}
-    await mgr.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_update_name_preserves_viewer_and_invalid_quality_keeps_running(tmp_path) -> None:
-    cfg = AppConfig(data_dir=tmp_path, idle_disconnect_grace_seconds=0.05)
-    store = StateStore(tmp_path / "state.json")
-    client = BlockingInfiniteClient()
-    ws = RecordingWs()
-    mgr = StreamManager(cfg, store, client, create_default_registry(), ws)
-    await mgr.startup()
-
-    probed = await mgr.probe_url("https://twitch.tv/probeonly")
-    assert probed.plugin == "twitch"
-
-    s = await mgr.create_favorite(
-        CreateStreamRequest(
-            name="Original",
-            url="https://twitch.tv/live",
-            quality="1080p60",
-            start=True,
-        )
-    )
-    bc, _ = mgr.get_broadcaster(s.id)
-
-    got: list[bytes] = []
-
-    async def watch_two_chunks() -> None:
-        async with aclosing(bc.subscribe()) as chunks:
-            async for chunk in chunks:
-                got.append(chunk)
-                if len(got) >= 2:
-                    break
-
-    watch_task = asyncio.create_task(watch_two_chunks())
-    while not client.first_read_events or not client.first_read_events[0].is_set():
-        await asyncio.sleep(0.005)
-    await asyncio.sleep(0.02)
-
-    # Renaming does NOT reset active broadcaster or disconnect viewer
-    renamed = await mgr.update_stream(s.id, UpdateStreamRequest(name="Renamed"))
-    assert renamed.name == "Renamed"
-    same_bc, _ = mgr.get_broadcaster(s.id)
-    assert same_bc is bc
-
-    # Invalid quality update fails atomically without breaking running broadcaster
-    with pytest.raises(QualityNotAvailableError):
-        await mgr.update_stream(s.id, UpdateStreamRequest(quality="4k"))
-    still_bc, _ = mgr.get_broadcaster(s.id)
-    assert still_bc is bc
-
-    await asyncio.wait_for(watch_task, timeout=1.0)
-    assert len(got) >= 2
-
-    # Viewer count WS updates recorded 1 and 0
-    viewer_counts = [
-        e["stream"]["viewer_count"]
-        for e in ws.events
-        if e["type"] == "stream_updated" and e["stream"]["id"] == s.id
-    ]
-    assert 1 in viewer_counts
-    assert viewer_counts[-1] == 0
-
-    await mgr.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_stale_broadcaster_error_does_not_clobber_replacement_and_restore_bad_quality(
-    tmp_path,
-) -> None:
-    cfg = AppConfig(data_dir=tmp_path, idle_disconnect_grace_seconds=0.05)
-    store = StateStore(tmp_path / "state.json")
-    client = FakeClient(qualities=["1080p60", "720p"])
-    ws = RecordingWs()
-    mgr = StreamManager(cfg, store, client, create_default_registry(), ws)
-    await mgr.startup()
-
-    s = await mgr.create_favorite(
-        CreateStreamRequest(
-            name="Swap",
-            url="https://twitch.tv/swap",
-            quality="1080p60",
-            start=True,
-        )
-    )
-    old_bc, _ = mgr.get_broadcaster(s.id)
-
-    # Replace broadcaster via quality update
-    await mgr.update_stream(s.id, UpdateStreamRequest(quality="720p"))
-    new_bc, _ = mgr.get_broadcaster(s.id)
-    assert new_bc is not old_bc
-
-    # Firing old broadcaster's error callback must be ignored
-    assert old_bc._on_stream_error is not None
-    await old_bc._on_stream_error("stale failure")
-    current = mgr.get_stream(s.id)
-    assert current is not None
-    assert current.runtime_state == "running"
-    assert current.error_message is None
-    assert mgr.get_broadcaster(s.id)[0] is new_bc
-    await mgr.shutdown()
-
-    # Restart when previously selected quality ("720p") is no longer offered
-    client_missing_q = FakeClient(qualities=["480p"])
-    mgr2 = StreamManager(cfg, store, client_missing_q, create_default_registry(), RecordingWs())
-    await mgr2.startup()
-    restored = mgr2.get_stream(s.id)
-    assert restored is not None
-    assert restored.desired_state == "running"
-    assert restored.runtime_state == "error"
-    assert restored.error_message is not None and "720p" in restored.error_message
-    await mgr2.shutdown()
+    assert v2.stop_event.is_set()
+    assert client.opened_ios[1].closed_event.is_set()
+    assert mgr.get_stream(s2.id).viewer_count == 0
+    assert [s.id for s in (await store.load()).streams] == [s2.id]
 
 
 @pytest.mark.asyncio
@@ -682,24 +645,20 @@ async def test_create_favorite_rolls_back_on_persist_failure_and_serializes_dele
 
     cfg = AppConfig(data_dir=tmp_path)
     store = FailingStore(tmp_path / "state.json")
+    client = FakeClient(blocking_io=True)
     ws = RecordingWs()
-    mgr = StreamManager(cfg, store, FakeClient(), create_default_registry(), ws)
+    mgr = StreamManager(cfg, store, client, create_default_registry(), ws)
     await mgr.startup()
 
-    # Rollback on persist error removes entry, closes its broadcaster, and emits no WS events
+    # Rollback on persist error removes entry and emits no WS events
     fail_task = asyncio.create_task(
-        mgr.create_favorite(
-            CreateStreamRequest(name="FailSave", url="https://twitch.tv/fail", start=True)
-        )
+        mgr.create_favorite(CreateStreamRequest(name="FailSave", url="https://twitch.tv/fail"))
     )
     await store.save_started.wait()
-    failing_views = mgr.list_streams()
-    assert len(failing_views) == 1
-    rolled_back_bc, _ = mgr.get_broadcaster(failing_views[0].id)
+    assert len(mgr.list_streams()) == 1
     store.allow_save.set()
     with pytest.raises(OSError, match="disk full"):
         await fail_task
-    assert rolled_back_bc._closed is True
     assert mgr.list_streams() == []
     assert ws.events == []
 
@@ -709,9 +668,7 @@ async def test_create_favorite_rolls_back_on_persist_failure_and_serializes_dele
     store.allow_save.clear()
 
     create_task = asyncio.create_task(
-        mgr.create_favorite(
-            CreateStreamRequest(name="RaceSave", url="https://twitch.tv/race", start=True)
-        )
+        mgr.create_favorite(CreateStreamRequest(name="RaceSave", url="https://twitch.tv/race"))
     )
     await store.save_started.wait()
 
@@ -726,180 +683,114 @@ async def test_create_favorite_rolls_back_on_persist_failure_and_serializes_dele
     assert created.id == sid
     assert mgr.get_stream(sid) is None
     assert (await store.load()).streams == []
-    event_types = [e["type"] for e in ws.events]
-    assert event_types == ["stream_updated", "stream_deleted"]
+    assert [e["type"] for e in ws.events] == ["stream_updated", "stream_deleted"]
+
+    # Persist failure inside open_viewer_stream() closes ViewerSession and resets viewer_count
+    created2 = await mgr.create_favorite(
+        CreateStreamRequest(name="OpenPersistFail", url="https://twitch.tv/openfail")
+    )
+    store.fail_save = True
+    with pytest.raises(OSError, match="disk full"):
+        await mgr.open_viewer_stream(created2.id)
+    assert len(client.opened_ios) == 1
+    assert client.opened_ios[0].closed_event.is_set()
+    assert mgr.get_stream(created2.id).viewer_count == 0
+
     await mgr.shutdown()
 
 
 @pytest.mark.asyncio
-async def test_concurrent_shutdown_during_probe_in_update_and_restore(tmp_path) -> None:
-    class GatedProbeClient(BlockingInfiniteClient):
-        def __init__(self) -> None:
-            super().__init__()
-            self.gate_probe = False
-            self.probe_entered = asyncio.Event()
-            self.allow_probe_exit = asyncio.Event()
-
-        async def probe(self, url: str) -> StreamMetadata:
-            self.probe_calls.append(url)
-            if self.gate_probe:
-                self.probe_entered.set()
-                await self.allow_probe_exit.wait()
-            return await super().probe(url)
-
+async def test_concurrent_favorite_persistence_does_not_lose_updates(tmp_path) -> None:
     cfg = AppConfig(data_dir=tmp_path)
     store = StateStore(tmp_path / "state.json")
-    client = GatedProbeClient()
+    client = FakeClient()
     mgr = StreamManager(cfg, store, client, create_default_registry(), RecordingWs())
     await mgr.startup()
 
-    s = await mgr.create_favorite(
-        CreateStreamRequest(
-            name="GateChan",
-            url="https://twitch.tv/gate",
-            quality="1080p60",
-            start=True,
+    created = await asyncio.gather(
+        *(
+            mgr.create_favorite(
+                CreateStreamRequest(
+                    name=f"Stream-{i}",
+                    url=f"https://twitch.tv/s{i}",
+                )
+            )
+            for i in range(6)
         )
     )
-    old_bc, _ = mgr.get_broadcaster(s.id)
-
-    # 1. Concurrent shutdown while update_stream is awaiting probe()
-    client.gate_probe = True
-    update_task = asyncio.create_task(
-        mgr.update_stream(s.id, UpdateStreamRequest(quality="720p"))
-    )
-    await client.probe_entered.wait()
+    assert len(created) == 6
+    saved = await store.load()
+    assert {s.id for s in saved.streams} == {c.id for c in created}
     await mgr.shutdown()
-    assert old_bc._closed is True
-
-    client.allow_probe_exit.set()
-    with pytest.raises(RuntimeError, match="shutting down"):
-        await update_task
-    assert mgr._entries[s.id].broadcaster is None
-    with pytest.raises(RuntimeError):
-        mgr.get_broadcaster(s.id)
-
-    # 2. Concurrent shutdown while startup() is restoring a desired_state=="running" favorite
-    client2 = GatedProbeClient()
-    client2.gate_probe = True
-    mgr2 = StreamManager(cfg, store, client2, create_default_registry(), RecordingWs())
-    startup_task = asyncio.create_task(mgr2.startup())
-    await client2.probe_entered.wait()
-    await mgr2.shutdown()
-    client2.allow_probe_exit.set()
-    await startup_task
-
-    restored = mgr2.get_stream(s.id)
-    assert restored is not None
-    assert restored.runtime_state == "stopped"
-    assert restored.desired_state == "running"
-    assert mgr2._entries[s.id].broadcaster is None
-    assert (await store.load()).streams[0].desired_state == "running"
 
 
 @pytest.mark.asyncio
-async def test_manager_wires_resilience_config_and_recovers_from_transient_drop(tmp_path) -> None:
-    attempt2_ready = threading.Event()
-    attempt2_closed = threading.Event()
+async def test_open_viewer_stream_validation_url_race_and_lock_cancel_cleanup(tmp_path) -> None:
+    class GatedProbeAndOpenClient(FakeClient):
+        def __init__(self) -> None:
+            super().__init__(blocking_io=True)
+            self.probe_entered = asyncio.Event()
+            self.probe_gate = asyncio.Event()
+            self.gate_probe = False
 
-    class TransientThenOfflineClient(FakeClient):
-        def __init__(self, *, mode: str) -> None:
-            super().__init__()
-            self._mode = mode
+        async def probe(self, url: str) -> StreamMetadata:
+            if self.gate_probe:
+                self.probe_entered.set()
+                await self.probe_gate.wait()
+            return await super().probe(url)
 
-        def open_stream(self, url: str, quality: str) -> OpenedStream:
-            self.open_calls += 1
-            self.open_requests.append((url, quality))
-            pkt = bytes([0x47]) + bytes([self.open_calls]) * 187
-
-            if self._mode == "transient":
-                if self.open_calls == 1:
-                    return OpenedStream(
-                        io.BytesIO(pkt * 2),
-                        StreamMetadata(plugin="twitch", available_qualities=list(self.qualities)),
-                        quality,
-                    )
-
-                class LiveAfterRecoveryIO:
-                    def __init__(self) -> None:
-                        self._sent = False
-
-                    def read(self, size: int = 65536) -> bytes:
-                        if not self._sent:
-                            self._sent = True
-                            attempt2_ready.set()
-                            return pkt * 2
-                        attempt2_closed.wait(timeout=2.0)
-                        return b""
-
-                    def close(self) -> None:
-                        attempt2_closed.set()
-
-                return OpenedStream(
-                    LiveAfterRecoveryIO(),
-                    StreamMetadata(plugin="twitch", available_qualities=list(self.qualities)),
-                    quality,
-                )
-
-            if self.open_calls == 1:
-                return OpenedStream(
-                    io.BytesIO(pkt * 2),
-                    StreamMetadata(plugin="twitch", available_qualities=list(self.qualities)),
-                    quality,
-                )
-            raise StreamOfflineError("Channel ended")
-
-    cfg = AppConfig(
-        data_dir=tmp_path,
-        idle_disconnect_grace_seconds=0.2,
-        subscriber_queue_size=128,
-        midstream_retry_attempts=2,
-        midstream_retry_delay_seconds=0.0,
-    )
+    cfg = AppConfig(data_dir=tmp_path, probe_timeout_seconds=5.0)
     store = StateStore(tmp_path / "state.json")
-    client = TransientThenOfflineClient(mode="transient")
-    ws = RecordingWs()
-    mgr = StreamManager(cfg, store, client, create_default_registry(), ws)
+    client = GatedProbeAndOpenClient()
+    mgr = StreamManager(cfg, store, client, create_default_registry(), RecordingWs())
     await mgr.startup()
 
-    s = await mgr.create_favorite(
-        CreateStreamRequest(name="Resilient", url="https://twitch.tv/resilient", start=True)
-    )
-    bc, _ = mgr.get_broadcaster(s.id)
-    assert bc._subscriber_queue_size == 128
-    assert bc._midstream_retry_attempts == 2
-    assert bc._midstream_retry_delay_seconds == 0.0
-    assert bc._idle_grace_seconds == 0.2
+    # Unknown stream / unknown pipeline validation
+    with pytest.raises(KeyError):
+        await mgr.open_viewer_stream("missing-id")
+    with pytest.raises(ValueError, match="Unknown pipeline"):
+        await mgr.create_favorite(
+            CreateStreamRequest(url="https://twitch.tv/badpipe", pipeline="missing_pipe")
+        )
 
-    # First viewer gets attempt 1's chunks; attempt 2 recovers cleanly without runtime_state="error"
-    got1 = [chunk async for chunk in bc.subscribe()]
-    assert len(got1) >= 1
-    assert attempt2_ready.wait(timeout=1.0)
-    view_after_recovery = mgr.get_stream(s.id)
-    assert view_after_recovery is not None
-    assert view_after_recovery.runtime_state == "running"
-    assert client.open_calls == 2
+    fav = await mgr.create_favorite(
+        CreateStreamRequest(name="Race", url="https://twitch.tv/old")
+    )
+    with pytest.raises(ValueError, match="Unknown pipeline"):
+        await mgr.update_stream(fav.id, UpdateStreamRequest(pipeline="missing_pipe"))
+
+    # Changing URL while open_stream() is in flight must not overwrite cleared last_metadata
+    client.open_entered = threading.Event()
+    client.open_gate = threading.Event()
+    open_task = asyncio.create_task(mgr.open_viewer_stream(fav.id))
+    assert await asyncio.to_thread(client.open_entered.wait, 1.0) is True
+    await mgr.update_stream(fav.id, UpdateStreamRequest(url="https://twitch.tv/new"))
+    client.open_gate.set()
+    viewer = await open_task
+    assert mgr.get_stream(fav.id).last_metadata is None
+    await asyncio.gather(viewer.aclose(), viewer.aclose())
+    assert client.opened_ios[0].close_calls == 1
+
+    # Cancelling open_viewer_stream while blocked on entry.lock still closes OpenedStream
+    client.open_entered = None
+    client.open_gate = None
+    client.gate_probe = True
+    probe_task = asyncio.create_task(mgr.probe_stream(fav.id))
+    await client.probe_entered.wait()
+
+    locked_open_task = asyncio.create_task(mgr.open_viewer_stream(fav.id))
+    while len(client.opened_ios) < 2:
+        await asyncio.sleep(0.005)
+    locked_open_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await locked_open_task
+
+    assert await asyncio.to_thread(client.opened_ios[1].closed_event.wait, 1.0) is True
+    client.probe_gate.set()
+    await probe_task
+    assert mgr.get_stream(fav.id).viewer_count == 0
+
     await mgr.shutdown()
+    with pytest.raises(RuntimeError, match="shutting down"):
+        await mgr.open_viewer_stream(fav.id)
 
-    # Permanent StreamOfflineError on mid-stream retry fails fast to runtime_state="error"
-    offline_client = TransientThenOfflineClient(mode="offline")
-    mgr2 = StreamManager(
-        cfg,
-        StateStore(tmp_path / "state2.json"),
-        offline_client,
-        create_default_registry(),
-        RecordingWs(),
-    )
-    await mgr2.startup()
-    s2 = await mgr2.create_favorite(
-        CreateStreamRequest(name="Ending", url="https://twitch.tv/ending", start=True)
-    )
-    bc2, _ = mgr2.get_broadcaster(s2.id)
-    got2 = [chunk async for chunk in bc2.subscribe()]
-    assert len(got2) >= 1
-    assert offline_client.open_calls == 2
-    ended_view = mgr2.get_stream(s2.id)
-    assert ended_view is not None
-    assert ended_view.runtime_state == "error"
-    assert ended_view.error_message is not None and "Channel ended" in ended_view.error_message
-    await mgr2.shutdown()
