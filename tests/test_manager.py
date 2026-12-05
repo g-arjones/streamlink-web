@@ -685,16 +685,58 @@ async def test_create_favorite_rolls_back_on_persist_failure_and_serializes_dele
     assert (await store.load()).streams == []
     assert [e["type"] for e in ws.events] == ["stream_updated", "stream_deleted"]
 
-    # Persist failure inside open_viewer_stream() closes ViewerSession and resets viewer_count
-    created2 = await mgr.create_favorite(
-        CreateStreamRequest(name="OpenPersistFail", url="https://twitch.tv/openfail")
-    )
+    # Persist failure inside open_viewer_stream(), probe_stream(), and QualityNotAvailableError
+    # rolls back last_metadata/name/name_is_auto, closes OpenedStream, and emits no WS events
+    qp_promo = await mgr.quick_play(QuickPlayRequest(url="https://twitch.tv/openfail"))
+    promoted = await mgr.update_stream(qp_promo.id, UpdateStreamRequest(is_favorite=True))
+    assert promoted.name == "twitch.tv"
+    assert promoted.last_metadata is None
+
     store.fail_save = True
+    events_before_fail = len(ws.events)
+
     with pytest.raises(OSError, match="disk full"):
-        await mgr.open_viewer_stream(created2.id)
+        await mgr.open_viewer_stream(qp_promo.id)
     assert len(client.opened_ios) == 1
-    assert client.opened_ios[0].closed_event.is_set()
-    assert mgr.get_stream(created2.id).viewer_count == 0
+    assert await asyncio.to_thread(client.opened_ios[0].closed_event.wait, 1.0) is True
+    after_open_fail = mgr.get_stream(qp_promo.id)
+    assert after_open_fail is not None
+    assert after_open_fail.viewer_count == 0
+    assert after_open_fail.last_metadata is None
+    assert after_open_fail.name == "twitch.tv"
+    assert ws.events[events_before_fail:] == []
+
+    with pytest.raises(OSError, match="disk full"):
+        await mgr.probe_stream(qp_promo.id)
+    after_probe_fail = mgr.get_stream(qp_promo.id)
+    assert after_probe_fail is not None
+    assert after_probe_fail.last_metadata is None
+    assert after_probe_fail.name == "twitch.tv"
+    assert ws.events[events_before_fail:] == []
+
+    client.open_error = QualityNotAvailableError(
+        "4k",
+        ["720p"],
+        metadata=StreamMetadata(plugin="twitch", author="demo", available_qualities=["720p"]),
+    )
+    with pytest.raises(QualityNotAvailableError):
+        await mgr.open_viewer_stream(qp_promo.id, quality="4k")
+    after_q_fail = mgr.get_stream(qp_promo.id)
+    assert after_q_fail is not None
+    assert after_q_fail.last_metadata is None
+    assert after_q_fail.name == "twitch.tv"
+    assert ws.events[events_before_fail:] == []
+
+    # name_is_auto was also restored, so a subsequent successful persist updates name to author
+    client.open_error = None
+    store.fail_save = False
+    v_ok = await mgr.open_viewer_stream(qp_promo.id)
+    after_ok = mgr.get_stream(qp_promo.id)
+    assert after_ok is not None
+    assert after_ok.name == "demo"
+    assert after_ok.last_metadata is not None
+    assert after_ok.viewer_count == 1
+    await v_ok.aclose()
 
     await mgr.shutdown()
 

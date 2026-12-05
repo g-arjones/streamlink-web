@@ -199,9 +199,7 @@ class StreamManager:
                 if self._shutting_down:
                     raise RuntimeError("StreamManager is shutting down")
                 raise KeyError(stream_id)
-            self._apply_metadata(entry, metadata)
-            if entry.is_favorite:
-                await self._persist()
+            await self._apply_and_persist_metadata(entry, metadata)
             return await self._broadcast_entry(entry)
 
     async def create_favorite(self, req: CreateStreamRequest) -> StreamView:
@@ -371,7 +369,11 @@ class StreamManager:
                     raise KeyError(stream_id)
 
                 if entry.url == url:
-                    self._apply_metadata(entry, opened.metadata)
+                    await self._apply_and_persist_metadata(entry, opened.metadata)
+                if self._shutting_down:
+                    raise RuntimeError("StreamManager is shutting down")
+                if self._entries.get(stream_id) is not entry:
+                    raise KeyError(stream_id)
 
                 viewer = ViewerSession(
                     opened=opened,
@@ -383,12 +385,6 @@ class StreamManager:
                 viewer_created = True
                 entry.active_viewers.add(viewer)
                 try:
-                    if entry.is_favorite:
-                        await self._persist()
-                    if self._shutting_down:
-                        raise RuntimeError("StreamManager is shutting down")
-                    if self._entries.get(stream_id) is not entry:
-                        raise KeyError(stream_id)
                     await self._broadcast_entry(entry)
                 except BaseException:
                     await viewer.aclose()
@@ -452,16 +448,15 @@ class StreamManager:
                 or entry.url != opened_url
             ):
                 return
-            self._apply_metadata(entry, metadata)
-            if entry.is_favorite:
-                try:
-                    await self._persist()
-                except Exception:
-                    logger.warning(
-                        "Failed to persist metadata refresh for stream %s",
-                        stream_id,
-                        exc_info=True,
-                    )
+            try:
+                await self._apply_and_persist_metadata(entry, metadata)
+            except Exception:
+                logger.warning(
+                    "Failed to persist metadata refresh for stream %s",
+                    stream_id,
+                    exc_info=True,
+                )
+                return
             if self._shutting_down or self._entries.get(stream_id) is not entry:
                 return
             await self._broadcast_entry(entry)
@@ -477,6 +472,25 @@ class StreamManager:
 
     async def _close_opened_off_loop(self, opened: OpenedStream) -> None:
         await asyncio.shield(self._schedule_close_opened(opened))
+
+    async def _apply_and_persist_metadata(
+        self,
+        entry: _StreamEntry,
+        metadata: StreamMetadata,
+    ) -> None:
+        prev_name = entry.name
+        prev_name_is_auto = entry.name_is_auto
+        prev_last_metadata = entry.last_metadata
+
+        self._apply_metadata(entry, metadata)
+        if entry.is_favorite:
+            try:
+                await self._persist()
+            except BaseException:
+                entry.name = prev_name
+                entry.name_is_auto = prev_name_is_auto
+                entry.last_metadata = prev_last_metadata
+                raise
 
     def _apply_metadata(self, entry: _StreamEntry, metadata: StreamMetadata) -> None:
         entry.last_metadata = metadata
