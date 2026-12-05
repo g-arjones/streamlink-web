@@ -155,6 +155,9 @@ def test_open_stream_validates_quality_and_closes_idempotently() -> None:
         client.open_stream("https://twitch.tv/s", "4k")
     assert exc.value.requested == "4k"
     assert exc.value.available == ["720p", "best"]
+    assert exc.value.metadata is not None
+    assert exc.value.metadata.plugin == "twitch"
+    assert exc.value.metadata.available_qualities == ["720p", "best"]
 
     opened = client.open_stream("https://twitch.tv/s", "720p")
     assert opened.resolved_quality == "720p"

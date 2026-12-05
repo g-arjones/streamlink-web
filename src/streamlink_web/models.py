@@ -12,8 +12,6 @@ from pydantic import (
     model_validator,
 )
 
-DesiredState = Literal["running", "stopped"]
-RuntimeState = Literal["stopped", "starting", "running", "error"]
 PlayerMode = Literal["mpegts", "native", "hls"]
 
 
@@ -58,7 +56,6 @@ class PersistedStream(BaseModel):
     url: HttpUrlStr
     quality: str = "best"
     pipeline: str = "direct_ts"
-    desired_state: DesiredState = "stopped"
     last_metadata: StreamMetadata | None = None
 
 
@@ -77,11 +74,8 @@ class StreamView(BaseModel):
     url: str
     quality: str
     pipeline: str
-    desired_state: DesiredState
-    runtime_state: RuntimeState
     is_favorite: bool
     viewer_count: int
-    error_message: str | None = None
     stream_url: str = ""
     player_mode: PlayerMode
     last_metadata: StreamMetadata | None = None
@@ -100,7 +94,6 @@ class CreateStreamRequest(BaseModel):
     url: HttpUrlStr
     quality: str = "best"
     pipeline: str = "direct_ts"
-    start: bool = False
 
 
 class UpdateStreamRequest(BaseModel):
@@ -111,12 +104,6 @@ class UpdateStreamRequest(BaseModel):
     quality: str | None = None
     pipeline: str | None = None
     is_favorite: bool | None = None
-
-
-class StartStreamRequest(BaseModel):
-    """Optional quality override when starting a stream."""
-
-    quality: str | None = None
 
 
 class ProbeRequest(BaseModel):
@@ -130,6 +117,7 @@ class QuickPlayRequest(BaseModel):
 
     url: HttpUrlStr
     quality: str | None = None
+    name: OptionalNameStr = None
 
 
 class HealthResponse(BaseModel):

@@ -33,9 +33,15 @@ class StreamOfflineError(StreamlinkClientError):
 class QualityNotAvailableError(StreamlinkClientError):
     """Raised when the requested quality key is absent from available streams."""
 
-    def __init__(self, requested: str, available: list[str]) -> None:
+    def __init__(
+        self,
+        requested: str,
+        available: list[str],
+        metadata: StreamMetadata | None = None,
+    ) -> None:
         self.requested = requested
         self.available = available
+        self.metadata = metadata
         available_display = ", ".join(available) if available else "none"
         super().__init__(f"Quality '{requested}' not available (available: {available_display})")
 
@@ -182,7 +188,7 @@ class RealStreamlinkClient:
         """Resolve and open ``quality`` for ``url`` synchronously."""
         metadata, streams = self._resolve_streams(url)
         if quality not in streams:
-            raise QualityNotAvailableError(quality, list(streams.keys()))
+            raise QualityNotAvailableError(quality, list(streams.keys()), metadata=metadata)
 
         stream = streams[quality]
         try:

@@ -18,10 +18,6 @@ class AppConfig(BaseSettings):
     data_dir: Path = Path("./data")
     default_pipeline: str = "direct_ts"
     default_quality: str = "best"
-    idle_disconnect_grace_seconds: float = Field(default=10.0, ge=0.0)
-    subscriber_queue_size: int = Field(default=256, gt=0)
-    midstream_retry_attempts: int = Field(default=2, ge=0)
-    midstream_retry_delay_seconds: float = Field(default=1.0, ge=0.0)
     probe_timeout_seconds: float = 15.0
     streamlink_options: dict[str, str | int | float | bool] = Field(default_factory=dict)
     plugin_dirs: list[Path] = Field(default_factory=list)

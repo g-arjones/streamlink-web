@@ -11,7 +11,6 @@ from streamlink_web.models import (
     PersistedStream,
     ProbeRequest,
     QuickPlayRequest,
-    StartStreamRequest,
     StreamMetadata,
     StreamView,
     UpdateStreamRequest,
@@ -28,10 +27,6 @@ def test_load_config_creates_default_file_and_applies_env_override(tmp_path, mon
     assert (tmp_path / "config.json").exists()
     assert cfg.port == 8000
     assert cfg.default_pipeline == "direct_ts"
-    assert cfg.idle_disconnect_grace_seconds == 10.0
-    assert cfg.subscriber_queue_size == 256
-    assert cfg.midstream_retry_attempts == 2
-    assert cfg.midstream_retry_delay_seconds == 1.0
 
     (tmp_path / "config.json").write_text(json.dumps({"port": 9000, "default_quality": "720p"}))
     monkeypatch.setenv("STREAMLINK_WEB_PORT", "9123")
@@ -76,41 +71,6 @@ def test_load_config_plugin_dirs_from_file_and_env(tmp_path, monkeypatch):
     assert cfg_env.plugin_dirs == [dir_b]
 
 
-def test_load_config_resilience_overrides_and_validation(tmp_path, monkeypatch):
-    (tmp_path / "config.json").write_text(
-        json.dumps(
-            {
-                "idle_disconnect_grace_seconds": 12.5,
-                "subscriber_queue_size": 512,
-                "midstream_retry_attempts": 4,
-                "midstream_retry_delay_seconds": 0.5,
-            }
-        )
-    )
-    cfg_file = load_config(data_dir=tmp_path)
-    assert cfg_file.idle_disconnect_grace_seconds == 12.5
-    assert cfg_file.subscriber_queue_size == 512
-    assert cfg_file.midstream_retry_attempts == 4
-    assert cfg_file.midstream_retry_delay_seconds == 0.5
-
-    monkeypatch.setenv("STREAMLINK_WEB_SUBSCRIBER_QUEUE_SIZE", "128")
-    monkeypatch.setenv("STREAMLINK_WEB_MIDSTREAM_RETRY_ATTEMPTS", "1")
-    monkeypatch.setenv("STREAMLINK_WEB_MIDSTREAM_RETRY_DELAY_SECONDS", "2.5")
-    cfg_env = load_config(data_dir=tmp_path)
-    assert cfg_env.subscriber_queue_size == 128
-    assert cfg_env.midstream_retry_attempts == 1
-    assert cfg_env.midstream_retry_delay_seconds == 2.5
-
-    with pytest.raises(ValidationError):
-        AppConfig(subscriber_queue_size=0)
-    with pytest.raises(ValidationError):
-        AppConfig(midstream_retry_attempts=-1)
-    with pytest.raises(ValidationError):
-        AppConfig(midstream_retry_delay_seconds=-0.5)
-    with pytest.raises(ValidationError):
-        AppConfig(idle_disconnect_grace_seconds=-1.0)
-
-
 @pytest.mark.parametrize(
     "bad_url",
     ["file:///etc/passwd", "javascript:alert(1)", "   ", "ftp://host/s", "https://"],
@@ -132,13 +92,15 @@ def test_models_trim_urls_and_compute_stream_view_defaults():
     assert req.name is None
     assert req.quality == "best"
     assert req.pipeline == "direct_ts"
-    assert req.start is False
 
     upd = UpdateStreamRequest(quality="720p")
     assert upd.url is None
 
-    start_req = StartStreamRequest()
-    assert start_req.quality is None
+    qp = QuickPlayRequest(url=" https://twitch.tv/a ", name="  Chan  ")
+    assert qp.url == "https://twitch.tv/a"
+    assert qp.name == "Chan"
+    qp_blank = QuickPlayRequest(url="https://twitch.tv/a", name="   ")
+    assert qp_blank.name is None
 
     meta = StreamMetadata(plugin="twitch", author="chan", available_qualities=["best"])
     view = StreamView(
@@ -147,8 +109,6 @@ def test_models_trim_urls_and_compute_stream_view_defaults():
         url="https://twitch.tv/chan",
         quality="best",
         pipeline="direct_ts",
-        desired_state="running",
-        runtime_state="running",
         is_favorite=True,
         viewer_count=1,
         player_mode="mpegts",
@@ -179,15 +139,67 @@ async def test_state_store_round_trip_and_atomic_write(tmp_path):
                 name="Chan",
                 url="https://twitch.tv/chan",
                 quality="1080p60",
-                desired_state="running",
             )
         ]
     )
     await store.save(state)
     loaded = await store.load()
     assert len(loaded.streams) == 1
-    assert loaded.streams[0].desired_state == "running"
+    assert loaded.streams[0].quality == "1080p60"
     assert list(tmp_path.glob("*.tmp")) == []
+
+
+@pytest.mark.asyncio
+async def test_legacy_config_and_state_files_load_cleanly_ignoring_removed_fields(tmp_path):
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "port": 8081,
+                "idle_disconnect_grace_seconds": 10.0,
+                "subscriber_queue_size": 256,
+                "midstream_retry_attempts": 2,
+                "midstream_retry_delay_seconds": 1.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_config(data_dir=tmp_path)
+    assert cfg.port == 8081
+    assert not hasattr(cfg, "idle_disconnect_grace_seconds")
+    assert not hasattr(cfg, "subscriber_queue_size")
+    assert not hasattr(cfg, "midstream_retry_attempts")
+    assert not hasattr(cfg, "midstream_retry_delay_seconds")
+
+    state_path = tmp_path / "state.json"
+    state_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "streams": [
+                    {
+                        "id": "s1",
+                        "name": "Legacy",
+                        "url": "https://twitch.tv/legacy",
+                        "quality": "1080p60",
+                        "pipeline": "direct_ts",
+                        "desired_state": "running",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    store = StateStore(state_path)
+    loaded = await store.load()
+    assert len(loaded.streams) == 1
+    assert loaded.streams[0].id == "s1"
+    assert not hasattr(loaded.streams[0], "desired_state")
+    assert list(tmp_path.glob("state.json.corrupt.*")) == []
+
+    # Re-saving drops legacy desired_state cleanly
+    await store.save(loaded)
+    resaved = json.loads(state_path.read_text(encoding="utf-8"))
+    assert "desired_state" not in resaved["streams"][0]
 
 
 @pytest.mark.asyncio
