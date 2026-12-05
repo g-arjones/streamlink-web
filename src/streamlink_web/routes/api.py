@@ -16,7 +16,6 @@ from streamlink_web.models import (
     HealthResponse,
     ProbeRequest,
     QuickPlayRequest,
-    StartStreamRequest,
     StreamMetadata,
     StreamView,
     UpdateStreamRequest,
@@ -143,7 +142,7 @@ async def list_streams(request: Request) -> list[StreamView]:
 
 @router.post("/streams", response_model=StreamView, status_code=status.HTTP_201_CREATED)
 async def create_stream(req: CreateStreamRequest, request: Request) -> StreamView:
-    """Create a persisted favorite stream and optionally start it immediately."""
+    """Create a persisted favorite stream."""
     return await _get_manager(request).create_favorite(req)
 
 
@@ -159,29 +158,9 @@ async def update_stream(
 
 @router.delete("/streams/{stream_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_stream(stream_id: str, request: Request) -> Response:
-    """Stop and permanently delete a managed stream."""
+    """Close active viewers and permanently delete a managed stream."""
     await _get_manager(request).delete_stream(stream_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
-
-
-@router.post("/streams/{stream_id}/start", response_model=StreamView)
-async def start_stream(
-    stream_id: str,
-    request: Request,
-    req: StartStreamRequest | None = None,
-) -> StreamView:
-    """Start a managed stream, optionally overriding quality."""
-    quality = req.quality if req is not None else None
-    return await _get_manager(request).start_stream(stream_id, quality=quality)
-
-
-@router.post("/streams/{stream_id}/stop", response_model=StreamView)
-async def stop_stream(stream_id: str, request: Request) -> StreamView | Response:
-    """Stop a managed stream; returns 204 when an ephemeral quick-play stream is removed."""
-    view = await _get_manager(request).stop_stream(stream_id)
-    if view is None:
-        return Response(status_code=status.HTTP_204_NO_CONTENT)
-    return view
 
 
 @router.post("/streams/{stream_id}/probe", response_model=StreamView)
@@ -192,5 +171,5 @@ async def probe_stream(stream_id: str, request: Request) -> StreamView:
 
 @router.post("/quick-play", response_model=StreamView)
 async def quick_play(req: QuickPlayRequest, request: Request) -> StreamView:
-    """Start an ephemeral non-persisted stream for immediate playback."""
+    """Create an ephemeral non-persisted stream for immediate playback."""
     return await _get_manager(request).quick_play(req)
