@@ -8,8 +8,6 @@ import {
   probeStream,
   probeUrl,
   quickPlay,
-  startStream,
-  stopStream,
   updateStream,
 } from "../api/client";
 import type { HealthResponse, StreamMetadata, StreamView } from "../api/types";
@@ -20,11 +18,8 @@ const sampleStream: StreamView = {
   url: "https://twitch.tv/alice",
   quality: "1080p60",
   pipeline: "direct_ts",
-  desired_state: "running",
-  runtime_state: "running",
   is_favorite: true,
   viewer_count: 1,
-  error_message: null,
   stream_url: "/streams/s1/stream.ts",
   player_mode: "mpegts",
   last_metadata: null,
@@ -69,14 +64,10 @@ describe("API client", () => {
     expect(fetchMock).toHaveBeenNthCalledWith(2, "/api/streams", expect.any(Object));
   });
 
-  it("handles create, update, delete, start, stop (200 & 204), probe, and quickPlay", async () => {
+  it("handles create, update, delete, probe, and quickPlay", async () => {
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(new Response(JSON.stringify(sampleStream), { status: 201 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify(sampleStream), { status: 200 }))
-      .mockResolvedValueOnce(new Response(null, { status: 204 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify(sampleStream), { status: 200 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify(sampleStream), { status: 200 }))
       .mockResolvedValueOnce(new Response(JSON.stringify(sampleStream), { status: 200 }))
       .mockResolvedValueOnce(new Response(null, { status: 204 }))
       .mockResolvedValueOnce(new Response(JSON.stringify(sampleStream), { status: 200 }))
@@ -84,19 +75,24 @@ describe("API client", () => {
       .mockResolvedValueOnce(new Response(JSON.stringify(sampleStream), { status: 201 }));
     vi.stubGlobal("fetch", fetchMock);
 
-    await expect(
-      createStream({ url: "https://twitch.tv/alice", name: "Alice", start: true }),
-    ).resolves.toEqual(sampleStream);
+    await expect(createStream({ url: "https://twitch.tv/alice", name: "Alice" })).resolves.toEqual(
+      sampleStream,
+    );
     await expect(updateStream("s1", { quality: "720p" })).resolves.toEqual(sampleStream);
     await expect(deleteStream("s1")).resolves.toBeUndefined();
-    await expect(startStream("s1")).resolves.toEqual(sampleStream);
-    await expect(startStream("s1", { quality: "720p" })).resolves.toEqual(sampleStream);
-    await expect(stopStream("s1")).resolves.toEqual(sampleStream);
-    await expect(stopStream("qp-1")).resolves.toBeNull();
     await expect(probeStream("s1")).resolves.toEqual(sampleStream);
     await expect(probeUrl({ url: "https://twitch.tv/alice" })).resolves.toEqual(sampleMetadata);
-    await expect(quickPlay({ url: "https://twitch.tv/alice", quality: "best" })).resolves.toEqual(
-      sampleStream,
+    await expect(
+      quickPlay({ url: "https://twitch.tv/alice", quality: "best", name: "Alice" }),
+    ).resolves.toEqual(sampleStream);
+
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      6,
+      "/api/quick-play",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ url: "https://twitch.tv/alice", quality: "best", name: "Alice" }),
+      }),
     );
   });
 

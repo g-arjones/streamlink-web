@@ -1,11 +1,11 @@
 import { ActionIcon, Alert, Badge, Button, Card, Group, Select, Stack, Text } from "@mantine/core";
-import { AlertCircle, Pencil, Play, RefreshCw, Square, Trash2, Tv, Users } from "lucide-react";
+import { AlertCircle, Pencil, RefreshCw, Trash2, Tv, Users } from "lucide-react";
 import { useState } from "react";
-import { deleteStream, probeStream, startStream, stopStream, updateStream } from "../api/client";
+import { deleteStream, probeStream, updateStream } from "../api/client";
 import type { StreamView } from "../api/types";
-import { STATE_COLOR_MAP, buildQualityOptions, getErrorMessage } from "./streamHelpers";
+import { buildQualityOptions, getErrorMessage } from "./streamHelpers";
 
-type BusyAction = "start" | "stop" | "probe" | "quality" | "delete" | null;
+type BusyAction = "probe" | "quality" | "delete" | null;
 
 export interface StreamCardProps {
   stream: StreamView;
@@ -17,7 +17,6 @@ export function StreamCard({ stream, onWatch, onEdit }: StreamCardProps) {
   const [busyAction, setBusyAction] = useState<BusyAction>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const isActive = stream.runtime_state === "running" || stream.runtime_state === "starting";
   const qualityOptions = buildQualityOptions(
     stream.last_metadata?.available_qualities,
     stream.quality,
@@ -47,20 +46,13 @@ export function StreamCard({ stream, onWatch, onEdit }: StreamCardProps) {
     void runAction("quality", () => updateStream(stream.id, { quality: nextQuality }));
   }
 
-  const displayedError = error ?? stream.error_message;
-
   return (
     <Card withBorder padding="lg" radius="md">
       <Stack gap="sm" justify="space-between" h="100%">
         <Stack gap="xs">
-          <Group justify="space-between" align="flex-start" wrap="nowrap">
-            <Text fw={700} size="lg" lineClamp={1}>
-              {stream.name}
-            </Text>
-            <Badge color={STATE_COLOR_MAP[stream.runtime_state]} variant="light" size="lg">
-              {stream.runtime_state}
-            </Badge>
-          </Group>
+          <Text fw={700} size="lg" lineClamp={1}>
+            {stream.name}
+          </Text>
 
           {stream.last_metadata?.title ? (
             <Text fw={500} size="sm" lineClamp={2}>
@@ -79,7 +71,12 @@ export function StreamCard({ stream, onWatch, onEdit }: StreamCardProps) {
           )}
 
           <Group gap="xs" wrap="wrap">
-            <Badge variant="outline" color="gray" leftSection={<Users size={12} />} size="md">
+            <Badge
+              variant={stream.viewer_count > 0 ? "light" : "outline"}
+              color={stream.viewer_count > 0 ? "green" : "gray"}
+              leftSection={<Users size={12} />}
+              size="md"
+            >
               {stream.viewer_count} watching
             </Badge>
             <Badge variant="outline" color="blue" size="md">
@@ -87,9 +84,9 @@ export function StreamCard({ stream, onWatch, onEdit }: StreamCardProps) {
             </Badge>
           </Group>
 
-          {displayedError && (
+          {error && (
             <Alert color="red" icon={<AlertCircle size={16} />} p="xs">
-              {displayedError}
+              {error}
             </Alert>
           )}
         </Stack>
@@ -121,43 +118,14 @@ export function StreamCard({ stream, onWatch, onEdit }: StreamCardProps) {
           </Group>
 
           <Group gap="xs" wrap="nowrap">
-            {isActive ? (
-              <>
-                <Button
-                  size="md"
-                  leftSection={<Tv size={18} />}
-                  style={{ flex: 1 }}
-                  onClick={() => onWatch(stream.id)}
-                >
-                  Watch
-                </Button>
-                <Button
-                  color="red"
-                  variant="light"
-                  size="md"
-                  leftSection={<Square size={16} />}
-                  loading={busyAction === "stop"}
-                  disabled={busyAction !== null && busyAction !== "stop"}
-                  onClick={() => void runAction("stop", () => stopStream(stream.id))}
-                >
-                  Stop
-                </Button>
-              </>
-            ) : (
-              <Button
-                color="green"
-                size="md"
-                leftSection={<Play size={16} />}
-                style={{ flex: 1 }}
-                loading={busyAction === "start"}
-                disabled={busyAction !== null && busyAction !== "start"}
-                onClick={() =>
-                  void runAction("start", () => startStream(stream.id, { quality: stream.quality }))
-                }
-              >
-                Start
-              </Button>
-            )}
+            <Button
+              size="md"
+              leftSection={<Tv size={18} />}
+              style={{ flex: 1 }}
+              onClick={() => onWatch(stream.id)}
+            >
+              Watch
+            </Button>
 
             <ActionIcon
               aria-label={`Edit ${stream.name}`}

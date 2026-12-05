@@ -8,17 +8,14 @@ import { Dashboard } from "../components/Dashboard";
 
 vi.mock("../api/client");
 
-const favRunning: StreamView = {
+const favWatching: StreamView = {
   id: "f1",
   name: "Channel One",
   url: "https://twitch.tv/one",
   quality: "1080p60",
   pipeline: "direct_ts",
-  desired_state: "running",
-  runtime_state: "running",
   is_favorite: true,
   viewer_count: 2,
-  error_message: null,
   stream_url: "/streams/f1/stream.ts",
   player_mode: "mpegts",
   last_metadata: {
@@ -32,17 +29,14 @@ const favRunning: StreamView = {
   },
 };
 
-const favStopped: StreamView = {
+const favIdle: StreamView = {
   id: "f2",
   name: "Channel Two",
   url: "https://twitch.tv/two",
   quality: "720p",
   pipeline: "direct_ts",
-  desired_state: "stopped",
-  runtime_state: "stopped",
   is_favorite: true,
   viewer_count: 0,
-  error_message: null,
   stream_url: "/streams/f2/stream.ts",
   player_mode: "mpegts",
   last_metadata: {
@@ -56,8 +50,8 @@ const favStopped: StreamView = {
   },
 };
 
-const quickPlayActive: StreamView = {
-  ...favRunning,
+const quickPlayEntry: StreamView = {
+  ...favWatching,
   id: "q1",
   name: "Temp Stream",
   is_favorite: false,
@@ -66,7 +60,7 @@ const quickPlayActive: StreamView = {
 
 function renderDashboard(
   onWatch = vi.fn(),
-  streams: StreamView[] = [favRunning, quickPlayActive],
+  streams: StreamView[] = [favWatching, quickPlayEntry],
   connected = true,
 ) {
   return render(
@@ -84,29 +78,40 @@ function renderDashboard(
 describe("Dashboard", () => {
   beforeEach(() => vi.resetAllMocks());
 
-  it("displays LAN URL, favorite metadata, viewer count, and invokes Watch/Stop", async () => {
+  it("displays LAN URL, favorite metadata, viewer count, and invokes Watch without Start/Stop", async () => {
     const user = userEvent.setup();
     const onWatch = vi.fn();
-    vi.mocked(api.stopStream).mockResolvedValue(null);
-    renderDashboard(onWatch);
+    renderDashboard(onWatch, [favWatching, favIdle, quickPlayEntry]);
 
     expect(screen.getByText(/192\.168\.0\.24:8000/)).toBeInTheDocument();
     expect(screen.getByText("Finals Match")).toBeInTheDocument();
     expect(screen.getByText(/2 watching/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/0 watching/i)).toHaveLength(2);
+    expect(screen.queryByRole("button", { name: /^start$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^stop$/i })).not.toBeInTheDocument();
+    expect(screen.queryByText(/^(running|stopped|starting|error)$/i)).not.toBeInTheDocument();
 
-    await user.click(screen.getAllByRole("button", { name: /watch/i })[0]);
+    const watchButtons = screen.getAllByRole("button", { name: /^watch$/i });
+    expect(watchButtons).toHaveLength(3);
+
+    await user.click(watchButtons[0]);
     expect(onWatch).toHaveBeenCalledWith("f1");
 
-    await user.click(screen.getAllByRole("button", { name: /stop/i })[0]);
-    await waitFor(() => expect(api.stopStream).toHaveBeenCalledWith("f1"));
+    await user.click(watchButtons[1]);
+    expect(onWatch).toHaveBeenCalledWith("f2");
   });
 
-  it("supports quick-play launch and promoting active quick-play to favorite", async () => {
+  it("supports quick-play launch without Inspect, saving as favorite, and removing quick-play entry", async () => {
     const user = userEvent.setup();
     const onWatch = vi.fn();
-    vi.mocked(api.quickPlay).mockResolvedValue({ ...quickPlayActive, id: "q2" });
-    vi.mocked(api.updateStream).mockResolvedValue({ ...quickPlayActive, is_favorite: true });
+    vi.mocked(api.quickPlay).mockResolvedValue({ ...quickPlayEntry, id: "q2" });
+    vi.mocked(api.updateStream).mockResolvedValue({ ...quickPlayEntry, is_favorite: true });
+    vi.mocked(api.deleteStream).mockResolvedValue(undefined);
     renderDashboard(onWatch);
+
+    expect(screen.getByRole("heading", { name: /^quick play$/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /save as favorite/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /remove/i })).toBeInTheDocument();
 
     await user.type(screen.getByPlaceholderText(/paste any stream url/i), "https://twitch.tv/new");
     await user.click(screen.getByRole("button", { name: /quick play/i }));
@@ -120,9 +125,12 @@ describe("Dashboard", () => {
 
     await user.click(screen.getByRole("button", { name: /save as favorite/i }));
     await waitFor(() => expect(api.updateStream).toHaveBeenCalledWith("q1", { is_favorite: true }));
+
+    await user.click(screen.getByRole("button", { name: /remove/i }));
+    await waitFor(() => expect(api.deleteStream).toHaveBeenCalledWith("q1"));
   });
 
-  it("opens Add Favorite modal, probes qualities, and creates favorite", async () => {
+  it("opens Add Favorite modal, probes qualities, and creates favorite without start option", async () => {
     const user = userEvent.setup();
     vi.mocked(api.probeUrl).mockResolvedValue({
       plugin: "twitch",
@@ -133,10 +141,12 @@ describe("Dashboard", () => {
       available_qualities: ["720p", "best"],
       probed_at: "2026-12-03T12:00:00Z",
     });
-    vi.mocked(api.createStream).mockResolvedValue(favRunning);
+    vi.mocked(api.createStream).mockResolvedValue(favWatching);
     renderDashboard();
 
     await user.click(screen.getByRole("button", { name: /add favorite/i }));
+    expect(screen.queryByLabelText(/start stream immediately/i)).not.toBeInTheDocument();
+
     await user.type(screen.getByLabelText(/stream url/i), "https://twitch.tv/bob");
     await user.click(screen.getByRole("button", { name: /probe/i }));
     await waitFor(() =>
@@ -144,19 +154,31 @@ describe("Dashboard", () => {
     );
 
     await user.click(screen.getByRole("button", { name: /save favorite/i }));
-    await waitFor(() => expect(api.createStream).toHaveBeenCalled());
+    await waitFor(() =>
+      expect(api.createStream).toHaveBeenCalledWith({
+        name: "Bob",
+        url: "https://twitch.tv/bob",
+        quality: "best",
+        pipeline: "direct_ts",
+      }),
+    );
+    expect(vi.mocked(api.createStream).mock.calls[0]?.[0]).not.toHaveProperty("start");
   });
 
-  it("starts stopped favorite, refreshes metadata, edits, and deletes favorite", async () => {
+  it("renders Watch directly on idle favorite, refreshes metadata, edits, and deletes favorite", async () => {
     const user = userEvent.setup();
-    vi.mocked(api.startStream).mockResolvedValue({ ...favStopped, runtime_state: "running" });
-    vi.mocked(api.probeStream).mockResolvedValue(favStopped);
-    vi.mocked(api.updateStream).mockResolvedValue({ ...favStopped, name: "Renamed Channel" });
+    const onWatch = vi.fn();
+    vi.mocked(api.probeStream).mockResolvedValue(favIdle);
+    vi.mocked(api.updateStream).mockResolvedValue({ ...favIdle, name: "Renamed Channel" });
     vi.mocked(api.deleteStream).mockResolvedValue(undefined);
-    renderDashboard(vi.fn(), [favStopped]);
+    renderDashboard(onWatch, [favIdle]);
 
-    await user.click(screen.getByRole("button", { name: /^start$/i }));
-    await waitFor(() => expect(api.startStream).toHaveBeenCalledWith("f2", { quality: "720p" }));
+    expect(screen.getByText(/0 watching/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^start$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^stop$/i })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /^watch$/i }));
+    expect(onWatch).toHaveBeenCalledWith("f2");
 
     await user.click(screen.getByRole("button", { name: /refresh metadata/i }));
     await waitFor(() => expect(api.probeStream).toHaveBeenCalledWith("f2"));
@@ -192,8 +214,8 @@ describe("Dashboard", () => {
 
   it("changes quality on a favorite StreamCard", async () => {
     const user = userEvent.setup();
-    vi.mocked(api.updateStream).mockResolvedValue({ ...favRunning, quality: "720p60" });
-    renderDashboard(vi.fn(), [favRunning]);
+    vi.mocked(api.updateStream).mockResolvedValue({ ...favWatching, quality: "720p60" });
+    renderDashboard(vi.fn(), [favWatching]);
 
     const qualityInput = screen.getByRole("textbox", { name: /quality for channel one/i });
     await user.click(qualityInput);
@@ -202,18 +224,20 @@ describe("Dashboard", () => {
     await waitFor(() => expect(api.updateStream).toHaveBeenCalledWith("f1", { quality: "720p60" }));
   });
 
-  it("inspects URL in QuickPlayBar and renders empty/disconnected states", async () => {
+  it("inspects URL in QuickPlayBar and passes probed title fallback when author is absent", async () => {
     const user = userEvent.setup();
+    const onWatch = vi.fn();
     vi.mocked(api.probeUrl).mockResolvedValue({
       plugin: "youtube",
       id: "abc",
-      author: "LiveNews",
+      author: null,
       title: "Breaking Stream",
       category: "News",
       available_qualities: ["1080p", "720p", "best"],
       probed_at: "2026-12-03T12:00:00Z",
     });
-    renderDashboard(vi.fn(), [], false);
+    vi.mocked(api.quickPlay).mockResolvedValue({ ...quickPlayEntry, id: "qp-title" });
+    renderDashboard(onWatch, [], false);
 
     expect(screen.getByText(/reconnecting/i)).toBeInTheDocument();
     expect(screen.getByText(/no favorites yet/i)).toBeInTheDocument();
@@ -228,9 +252,19 @@ describe("Dashboard", () => {
       expect(api.probeUrl).toHaveBeenCalledWith({ url: "https://youtube.com/@live" }),
     );
     expect(await screen.findByText("Breaking Stream")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /quick play/i }));
+    await waitFor(() =>
+      expect(api.quickPlay).toHaveBeenCalledWith({
+        url: "https://youtube.com/@live",
+        quality: "best",
+        name: "Breaking Stream",
+      }),
+    );
+    expect(onWatch).toHaveBeenCalledWith("qp-title");
   });
 
-  it("resets unsupported probed quality, clears stale metadata on URL edit, and submits Quick Play on Enter", async () => {
+  it("resets unsupported probed quality, clears stale metadata on URL edit, and passes probed author on Enter", async () => {
     const user = userEvent.setup();
     const onWatch = vi.fn();
     vi.mocked(api.probeUrl)
@@ -270,7 +304,7 @@ describe("Dashboard", () => {
         available_qualities: ["480p", "best"],
         probed_at: "2026-12-03T12:03:00Z",
       });
-    vi.mocked(api.quickPlay).mockResolvedValue({ ...quickPlayActive, id: "qp-enter" });
+    vi.mocked(api.quickPlay).mockResolvedValue({ ...quickPlayEntry, id: "qp-enter" });
 
     renderDashboard(onWatch, []);
 
@@ -295,12 +329,13 @@ describe("Dashboard", () => {
     expect(await screen.findByText("Second Stream Title")).toBeInTheDocument();
     expect(quickQualitySelect).toHaveValue("best");
 
-    // Pressing Enter inside the URL input submits Quick Play.
+    // Pressing Enter inside the URL input submits Quick Play with probed author.
     await user.type(quickUrlInput, "{Enter}");
     await waitFor(() =>
       expect(api.quickPlay).toHaveBeenCalledWith({
         url: "https://youtube.com/@second",
         quality: "best",
+        name: "SecondChan",
       }),
     );
     expect(onWatch).toHaveBeenCalledWith("qp-enter");
@@ -325,28 +360,5 @@ describe("Dashboard", () => {
     await user.click(screen.getByRole("button", { name: /probe/i }));
     expect(await screen.findByText("Fav Second Title")).toBeInTheDocument();
     expect(modalQualitySelect).toHaveValue("best");
-  });
-
-  it("displays error message and Restart button for errored Active Quick Play cards", async () => {
-    const user = userEvent.setup();
-    const quickPlayErrored: StreamView = {
-      ...quickPlayActive,
-      id: "qp-err",
-      runtime_state: "error",
-      error_message: "Upstream stream ended",
-    };
-    vi.mocked(api.startStream).mockResolvedValue({
-      ...quickPlayErrored,
-      runtime_state: "running",
-      error_message: null,
-    });
-
-    renderDashboard(vi.fn(), [quickPlayErrored]);
-
-    expect(screen.getByText("Upstream stream ended")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /^watch$/i })).not.toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: /restart/i }));
-    await waitFor(() => expect(api.startStream).toHaveBeenCalledWith("qp-err"));
   });
 });

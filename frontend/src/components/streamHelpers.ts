@@ -1,12 +1,3 @@
-import type { RuntimeState } from "../api/types";
-
-export const STATE_COLOR_MAP: Record<RuntimeState, string> = {
-  running: "green",
-  starting: "yellow",
-  error: "red",
-  stopped: "gray",
-};
-
 export const PIPELINE_OPTIONS = [{ value: "direct_ts", label: "Direct MPEG-TS" }];
 
 export function buildQualityOptions(

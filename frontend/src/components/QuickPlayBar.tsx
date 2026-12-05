@@ -52,7 +52,12 @@ export function QuickPlayBar({ onWatch }: QuickPlayBarProps) {
     setError(null);
     setLaunching(true);
     try {
-      const stream = await quickPlay({ url: trimmed, quality });
+      const probedName = probedMetadata?.author?.trim() || probedMetadata?.title?.trim();
+      const stream = await quickPlay({
+        url: trimmed,
+        quality,
+        ...(probedName ? { name: probedName } : {}),
+      });
       setUrl("");
       setProbedMetadata(null);
       onWatch(stream.id);

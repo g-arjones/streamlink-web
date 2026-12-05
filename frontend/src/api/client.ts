@@ -3,7 +3,6 @@ import type {
   HealthResponse,
   ProbeRequest,
   QuickPlayRequest,
-  StartStreamRequest,
   StreamMetadata,
   StreamView,
   UpdateStreamRequest,
@@ -95,19 +94,6 @@ export function updateStream(id: string, payload: UpdateStreamRequest): Promise<
 export async function deleteStream(id: string): Promise<void> {
   await apiFetch<null>(`/api/streams/${encodeURIComponent(id)}`, {
     method: "DELETE",
-  });
-}
-
-export function startStream(id: string, payload?: StartStreamRequest): Promise<StreamView> {
-  return apiFetch<StreamView>(`/api/streams/${encodeURIComponent(id)}/start`, {
-    method: "POST",
-    ...(payload !== undefined ? { body: JSON.stringify(payload) } : {}),
-  });
-}
-
-export function stopStream(id: string): Promise<StreamView | null> {
-  return apiFetch<StreamView | null>(`/api/streams/${encodeURIComponent(id)}/stop`, {
-    method: "POST",
   });
 }
 

@@ -1,15 +1,4 @@
-import {
-  Alert,
-  Badge,
-  Button,
-  Checkbox,
-  Group,
-  Modal,
-  Select,
-  Stack,
-  Text,
-  TextInput,
-} from "@mantine/core";
+import { Alert, Badge, Button, Group, Modal, Select, Stack, Text, TextInput } from "@mantine/core";
 import { AlertCircle, Search } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
 import { createStream, probeUrl, updateStream } from "../api/client";
@@ -35,7 +24,6 @@ export function FavoriteModal({ opened, onClose, stream = null, onSaved }: Favor
   const [name, setName] = useState("");
   const [quality, setQuality] = useState("best");
   const [pipeline, setPipeline] = useState("direct_ts");
-  const [startImmediately, setStartImmediately] = useState(false);
   const [probedMetadata, setProbedMetadata] = useState<StreamMetadata | null>(null);
   const [probing, setProbing] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -49,7 +37,6 @@ export function FavoriteModal({ opened, onClose, stream = null, onSaved }: Favor
     setName(stream?.name ?? "");
     setQuality(stream?.quality ?? "best");
     setPipeline(stream?.pipeline ?? "direct_ts");
-    setStartImmediately(false);
     setProbedMetadata(stream?.last_metadata ?? null);
     setError(null);
   }, [opened, stream]);
@@ -106,7 +93,6 @@ export function FavoriteModal({ opened, onClose, stream = null, onSaved }: Favor
             url: trimmedUrl,
             quality,
             pipeline,
-            start: startImmediately,
           });
       onSaved?.(saved);
       onClose();
@@ -207,16 +193,6 @@ export function FavoriteModal({ opened, onClose, stream = null, onSaved }: Favor
               disabled={saving}
             />
           </Group>
-
-          {!isEdit && (
-            <Checkbox
-              label="Start stream immediately"
-              checked={startImmediately}
-              onChange={(event) => setStartImmediately(event.currentTarget.checked)}
-              size="md"
-              disabled={saving}
-            />
-          )}
 
           {error && (
             <Alert color="red" icon={<AlertCircle size={18} />}>

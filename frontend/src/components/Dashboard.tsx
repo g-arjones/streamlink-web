@@ -10,14 +10,14 @@ import {
   Text,
   Title,
 } from "@mantine/core";
-import { AlertCircle, BookmarkPlus, Plus, RotateCw, Square, Tv, Users, Wifi } from "lucide-react";
+import { AlertCircle, BookmarkPlus, Plus, Trash2, Tv, Users, Wifi } from "lucide-react";
 import { useState } from "react";
-import { startStream, stopStream, updateStream } from "../api/client";
+import { deleteStream, updateStream } from "../api/client";
 import type { StreamView } from "../api/types";
 import { FavoriteModal } from "./FavoriteModal";
 import { QuickPlayBar } from "./QuickPlayBar";
 import { StreamCard } from "./StreamCard";
-import { STATE_COLOR_MAP, getErrorMessage } from "./streamHelpers";
+import { getErrorMessage } from "./streamHelpers";
 
 export interface DashboardProps {
   streams: StreamView[];
@@ -133,7 +133,7 @@ export function Dashboard({ streams, connected, lanUrls, onWatch }: DashboardPro
           <Stack gap="md">
             <Group gap="sm">
               <Title order={2} size="h3">
-                Active Quick Play
+                Quick Play
               </Title>
               <Badge variant="light" color="blue" size="lg">
                 {quickPlayStreams.length}
@@ -162,19 +162,12 @@ export function Dashboard({ streams, connected, lanUrls, onWatch }: DashboardPro
                           <Text fw={700} size="md">
                             {stream.name}
                           </Text>
-                          <Badge
-                            color={STATE_COLOR_MAP[stream.runtime_state]}
-                            variant="light"
-                            size="md"
-                          >
-                            {stream.runtime_state}
-                          </Badge>
                           <Badge variant="outline" color="gray" size="md">
                             {stream.quality}
                           </Badge>
                           <Badge
-                            variant="outline"
-                            color="gray"
+                            variant={stream.viewer_count > 0 ? "light" : "outline"}
+                            color={stream.viewer_count > 0 ? "green" : "gray"}
                             leftSection={<Users size={12} />}
                             size="md"
                           >
@@ -184,54 +177,15 @@ export function Dashboard({ streams, connected, lanUrls, onWatch }: DashboardPro
                         <Text size="sm" c="dimmed" lineClamp={1}>
                           {stream.url}
                         </Text>
-                        {stream.error_message && (
-                          <Alert color="red" icon={<AlertCircle size={16} />} p="xs">
-                            {stream.error_message}
-                          </Alert>
-                        )}
                       </Stack>
 
                       <Group gap="sm" wrap="wrap">
-                        {stream.runtime_state === "error" ? (
-                          <Button
-                            size="md"
-                            color="green"
-                            leftSection={<RotateCw size={18} />}
-                            loading={isBusy}
-                            onClick={() =>
-                              void runQuickPlayAction(
-                                stream.id,
-                                "Failed to restart quick-play stream",
-                                () => startStream(stream.id),
-                              )
-                            }
-                          >
-                            Restart
-                          </Button>
-                        ) : (
-                          <Button
-                            size="md"
-                            leftSection={<Tv size={18} />}
-                            onClick={() => onWatch(stream.id)}
-                          >
-                            Watch
-                          </Button>
-                        )}
                         <Button
                           size="md"
-                          color="red"
-                          variant="light"
-                          leftSection={<Square size={16} />}
-                          loading={isBusy}
-                          onClick={() =>
-                            void runQuickPlayAction(
-                              stream.id,
-                              "Failed to stop quick-play stream",
-                              () => stopStream(stream.id),
-                            )
-                          }
+                          leftSection={<Tv size={18} />}
+                          onClick={() => onWatch(stream.id)}
                         >
-                          Stop
+                          Watch
                         </Button>
                         <Button
                           size="md"
@@ -247,6 +201,22 @@ export function Dashboard({ streams, connected, lanUrls, onWatch }: DashboardPro
                           }
                         >
                           Save as Favorite
+                        </Button>
+                        <Button
+                          size="md"
+                          color="red"
+                          variant="light"
+                          leftSection={<Trash2 size={16} />}
+                          loading={isBusy}
+                          onClick={() =>
+                            void runQuickPlayAction(
+                              stream.id,
+                              "Failed to remove quick-play stream",
+                              () => deleteStream(stream.id),
+                            )
+                          }
+                        >
+                          Remove
                         </Button>
                       </Group>
                     </Group>
