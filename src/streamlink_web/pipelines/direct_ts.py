@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import threading
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 
 from streamlink_web.models import PlayerMode
 from streamlink_web.streamlink_client import OpenedStream
@@ -122,33 +122,23 @@ class DirectMpegTsPipeline:
 
     async def stream_chunks(
         self,
-        open_fn: Callable[[], OpenedStream],
+        opened: OpenedStream,
         stop_event: threading.Event,
     ) -> AsyncIterator[bytes]:
-        """Open ``open_fn`` in a daemon thread and yield aligned MPEG-TS chunks.
+        """Read from ``opened`` in a daemon thread and yield aligned MPEG-TS chunks.
 
-        Sets ``stop_event`` and closes the ``OpenedStream`` in ``finally`` so any blocked
-        ``read()`` unblocks immediately on cancellation or exit. Callers that perform retries
-        should pass a fresh ``threading.Event`` per attempt.
+        Sets ``stop_event`` and closes ``opened`` in ``finally`` so any blocked
+        ``read()`` unblocks immediately on cancellation or exit. Also closes ``opened``
+        off the event loop if ``stop_event`` is already set on entry. Callers that perform
+        retries should pass a fresh ``threading.Event`` per attempt.
         """
-        if stop_event.is_set():
-            return
-
-        loop = asyncio.get_running_loop()
-        queue: asyncio.Queue[bytes | _StreamError | None] = asyncio.Queue()
-        cond = threading.Condition()
-        in_flight = 0
-
         opened_lock = threading.Lock()
-        opened: OpenedStream | None = None
         close_called = False
         close_done = threading.Event()
 
         def close_opened(*, wait: bool = False) -> None:
             nonlocal close_called
             with opened_lock:
-                if opened is None:
-                    return
                 if close_called:
                     target = None
                 else:
@@ -165,6 +155,15 @@ class DirectMpegTsPipeline:
             finally:
                 close_done.set()
 
+        if stop_event.is_set():
+            await asyncio.shield(asyncio.create_task(asyncio.to_thread(close_opened)))
+            return
+
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[bytes | _StreamError | None] = asyncio.Queue()
+        cond = threading.Condition()
+        in_flight = 0
+
         def enqueue_item(item: bytes | _StreamError | None) -> bool:
             try:
                 loop.call_soon_threadsafe(queue.put_nowait, item)
@@ -173,22 +172,12 @@ class DirectMpegTsPipeline:
                 return False
 
         def reader_worker() -> None:
-            nonlocal opened, in_flight
+            nonlocal in_flight
             aligner = MpegTsAligner()
             sent_terminal = False
             try:
-                if stop_event.is_set():
-                    return
-
-                stream = open_fn()
-                with opened_lock:
-                    opened = stream
-                    should_abort = stop_event.is_set()
-                if should_abort:
-                    return
-
                 while not stop_event.is_set():
-                    raw = stream.read(self._chunk_size)
+                    raw = opened.read(self._chunk_size)
                     if not raw:
                         break
                     aligned = aligner.feed(raw)
@@ -221,9 +210,9 @@ class DirectMpegTsPipeline:
             name=f"stream-reader-{self.name}",
             daemon=True,
         )
-        thread.start()
 
         try:
+            thread.start()
             while not stop_event.is_set():
                 item = await queue.get()
                 if item is None:
@@ -242,8 +231,6 @@ class DirectMpegTsPipeline:
             stop_event.set()
             with cond:
                 cond.notify_all()
-            with opened_lock:
-                needs_wait = opened is not None and not close_done.is_set()
-            if needs_wait:
+            if not close_done.is_set():
                 close_task = asyncio.create_task(asyncio.to_thread(close_opened, wait=True))
                 await asyncio.shield(close_task)

@@ -107,7 +107,7 @@ async def test_direct_mpegts_pipeline_streams_and_closes_on_cancel() -> None:
     stop_event = threading.Event()
 
     received = bytearray()
-    gen = pipeline.stream_chunks(lambda: opened, stop_event)
+    gen = pipeline.stream_chunks(opened, stop_event)
     async for chunk in gen:
         assert chunk[0] == 0x47
         assert len(chunk) % 188 == 0
@@ -143,7 +143,7 @@ async def test_direct_mpegts_pipeline_streams_to_eof_and_drops_trailing_fragment
     pipeline = DirectMpegTsPipeline(chunk_size=123)
     stop_event = threading.Event()
 
-    chunks = [chunk async for chunk in pipeline.stream_chunks(lambda: opened, stop_event)]
+    chunks = [chunk async for chunk in pipeline.stream_chunks(opened, stop_event)]
     combined = b"".join(chunks)
     assert combined == packets
     assert len(combined) % 188 == 0
@@ -151,16 +151,8 @@ async def test_direct_mpegts_pipeline_streams_to_eof_and_drops_trailing_fragment
 
 
 @pytest.mark.asyncio
-async def test_direct_mpegts_pipeline_propagates_open_and_read_errors() -> None:
+async def test_direct_mpegts_pipeline_propagates_read_errors() -> None:
     pipeline = DirectMpegTsPipeline(chunk_size=188)
-
-    def failing_open() -> OpenedStream:
-        raise RuntimeError("connect failed")
-
-    with pytest.raises(RuntimeError, match="connect failed"):
-        async for _ in pipeline.stream_chunks(failing_open, threading.Event()):
-            pass
-
     closed = threading.Event()
 
     class ErrorMidStreamIO:
@@ -181,54 +173,10 @@ async def test_direct_mpegts_pipeline_propagates_open_and_read_errors() -> None:
 
     received: list[bytes] = []
     with pytest.raises(OSError, match="upstream reset"):
-        async for chunk in pipeline.stream_chunks(lambda: opened, threading.Event()):
+        async for chunk in pipeline.stream_chunks(opened, threading.Event()):
             received.append(chunk)
 
     assert b"".join(received) == make_ts_packet(1) + make_ts_packet(2)
-    assert closed.is_set()
-
-
-@pytest.mark.asyncio
-async def test_direct_mpegts_pipeline_closes_late_open_after_cancel() -> None:
-    open_started = threading.Event()
-    allow_open_finish = threading.Event()
-    closed = threading.Event()
-
-    class SimpleIO:
-        def read(self, size: int = 65536) -> bytes:
-            return b""
-
-        def close(self) -> None:
-            closed.set()
-
-    meta = StreamMetadata(plugin="test", available_qualities=["best"])
-    opened = OpenedStream(SimpleIO(), meta, "best")
-
-    def slow_open() -> OpenedStream:
-        open_started.set()
-        allow_open_finish.wait(timeout=2.0)
-        return opened
-
-    pipeline = DirectMpegTsPipeline()
-    stop_event = threading.Event()
-    gen = pipeline.stream_chunks(slow_open, stop_event)
-
-    task = asyncio.create_task(gen.__anext__())
-    while not open_started.is_set():
-        await asyncio.sleep(0.005)
-
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    await gen.aclose()
-
-    assert stop_event.is_set()
-    allow_open_finish.set()
-
-    for _ in range(100):
-        if closed.is_set():
-            break
-        await asyncio.sleep(0.01)
     assert closed.is_set()
 
 
@@ -255,7 +203,7 @@ async def test_direct_mpegts_pipeline_bounds_queue_and_unblocks_on_cancel() -> N
     pipeline = DirectMpegTsPipeline(chunk_size=188 * 2, max_queued_chunks=2)
     stop_event = threading.Event()
 
-    gen = pipeline.stream_chunks(lambda: opened, stop_event)
+    gen = pipeline.stream_chunks(opened, stop_event)
     first = await gen.__anext__()
     assert len(first) == 188 * 2
 
@@ -283,7 +231,7 @@ def test_pipeline_registry_supports_custom_pipelines() -> None:
         content_type = "video/mp4"
         player_mode: PlayerMode = "native"
 
-        async def stream_chunks(self, open_fn, stop_event):
+        async def stream_chunks(self, opened, stop_event):
             yield b""
 
     custom = CustomFfmpegPipeline()
@@ -332,7 +280,7 @@ async def test_direct_mpegts_pipeline_closes_opened_off_event_loop_thread() -> N
     opened = OpenedStream(BlockingCloseIO(), meta, "best")
     pipeline = DirectMpegTsPipeline(chunk_size=188 * 2)
     stop_event = threading.Event()
-    gen = pipeline.stream_chunks(lambda: opened, stop_event)
+    gen = pipeline.stream_chunks(opened, stop_event)
 
     first = await gen.__anext__()
     assert first == make_ts_packet(4) * 2
@@ -395,7 +343,7 @@ async def test_direct_mpegts_pipeline_aclose_waits_for_in_progress_worker_close(
     opened = OpenedStream(EofThenSlowCloseIO(), meta, "best")
     pipeline = DirectMpegTsPipeline(chunk_size=188 * 2)
     stop_event = threading.Event()
-    gen = pipeline.stream_chunks(lambda: opened, stop_event)
+    gen = pipeline.stream_chunks(opened, stop_event)
 
     first = await gen.__anext__()
     assert first == make_ts_packet(5) * 2
@@ -410,4 +358,26 @@ async def test_direct_mpegts_pipeline_aclose_waits_for_in_progress_worker_close(
 
     allow_close_finish.set()
     await asyncio.wait_for(aclose_task, timeout=1.0)
+    assert closed.is_set()
+
+
+@pytest.mark.asyncio
+async def test_direct_mpegts_pipeline_closes_opened_when_stop_event_already_set() -> None:
+    closed = threading.Event()
+
+    class SimpleIO:
+        def read(self, size: int = 65536) -> bytes:
+            return make_ts_packet(1)
+
+        def close(self) -> None:
+            closed.set()
+
+    meta = StreamMetadata(plugin="test", available_qualities=["best"])
+    opened = OpenedStream(SimpleIO(), meta, "best")
+    pipeline = DirectMpegTsPipeline()
+    stop_event = threading.Event()
+    stop_event.set()
+
+    chunks = [chunk async for chunk in pipeline.stream_chunks(opened, stop_event)]
+    assert chunks == []
     assert closed.is_set()

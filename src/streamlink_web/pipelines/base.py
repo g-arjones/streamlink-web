@@ -1,7 +1,7 @@
 """Pluggable stream pipeline protocol and registry."""
 
 import threading
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from typing import Protocol, runtime_checkable
 
 from streamlink_web.models import PlayerMode
@@ -18,7 +18,7 @@ class StreamPipeline(Protocol):
 
     def stream_chunks(
         self,
-        open_fn: Callable[[], OpenedStream],
+        opened: OpenedStream,
         stop_event: threading.Event,
     ) -> AsyncIterator[bytes]:
         """Yield framed media chunks until EOF, cancellation, or error."""
