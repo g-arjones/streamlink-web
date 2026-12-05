@@ -22,6 +22,7 @@ from streamlink_web.models import StreamMetadata
 from streamlink_web.streamlink_client import (
     OpenedStream,
     QualityNotAvailableError,
+    StreamOfflineError,
     StreamProbeError,
 )
 
@@ -121,6 +122,12 @@ class FfmpegMockStreamlinkClient:
         with self._lock:
             return len(self._active_streams)
 
+    @property
+    def open_qualities(self) -> list[str]:
+        """Sorted qualities of currently open ffmpeg stream instances."""
+        with self._lock:
+            return sorted(stream.resolved_quality for stream in self._active_streams)
+
     def _build_metadata(self, url: str) -> StreamMetadata:
         channel = _extract_channel_name(url)
         return StreamMetadata(
@@ -134,12 +141,20 @@ class FfmpegMockStreamlinkClient:
 
     async def probe(self, url: str) -> StreamMetadata:
         """Return deterministic StreamMetadata with E2E test qualities."""
+        if "/offline" in url:
+            raise StreamOfflineError("Stream is offline")
         return self._build_metadata(url)
 
     def open_stream(self, url: str, quality: str) -> OpenedStream:
         """Spawn a real-time ffmpeg MPEG-TS generator with a 1-second IDR keyframe interval."""
+        if "/offline" in url:
+            raise StreamOfflineError("Stream is offline")
         if quality not in {*E2E_QUALITIES, "worst"}:
-            raise QualityNotAvailableError(quality, list(E2E_QUALITIES))
+            raise QualityNotAvailableError(
+                quality,
+                list(E2E_QUALITIES),
+                metadata=self._build_metadata(url),
+            )
 
         ffmpeg_bin = self._ffmpeg_path or shutil.which("ffmpeg")
         if not ffmpeg_bin:
@@ -227,10 +242,11 @@ def create_e2e_app(
         streamlink_client=mock_client,
     )
 
-    def e2e_stats() -> dict[str, int]:
+    def e2e_stats() -> dict[str, int | list[str]]:
         return {
             "open_count": mock_client.open_count,
             "active_processes": mock_client.active_processes,
+            "open_qualities": mock_client.open_qualities,
         }
 
     # Register before the catch-all SPA fallback route so /api/e2e/stats is reachable.

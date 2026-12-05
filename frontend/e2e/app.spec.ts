@@ -4,13 +4,47 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page, type Request } from "@playwright/test";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
 interface RunningServer {
   baseUrl: string;
   stop: () => Promise<void>;
+}
+
+interface E2eStats {
+  open_count: number;
+  active_processes: number;
+  open_qualities: string[];
+}
+
+async function fetchE2eStats(baseUrl: string): Promise<E2eStats> {
+  const res = await fetch(`${baseUrl}/api/e2e/stats`);
+  expect(res.ok).toBe(true);
+  return (await res.json()) as E2eStats;
+}
+
+async function fetchStreamViewerCount(baseUrl: string, name: string): Promise<number> {
+  const res = await fetch(`${baseUrl}/api/streams`);
+  expect(res.ok).toBe(true);
+  const streams = (await res.json()) as Array<{ name: string; viewer_count: number }>;
+  return streams.find((stream) => stream.name === name)?.viewer_count ?? -1;
+}
+
+async function waitForVideoPlayback(page: Page, label: string, minTime = 0.2): Promise<void> {
+  await expect(page.locator("video")).toBeVisible();
+  await expect
+    .poll(
+      async () => {
+        return await page.evaluate(() => {
+          const video = document.querySelector("video");
+          return video ? video.currentTime : 0;
+        });
+      },
+      { timeout: 15_000, message: `${label} video currentTime did not advance past ${minTime}s` },
+    )
+    .toBeGreaterThan(minTime);
 }
 
 async function getFreePort(): Promise<number> {
@@ -118,7 +152,7 @@ async function startE2eServer(port: number, dataDir: string): Promise<RunningSer
   return { baseUrl, stop };
 }
 
-test("full lifecycle: favorite, probe, live WS sync, 2-viewer MSE fan-out, restart restore, and stop", async ({
+test("stateless per-viewer streaming: favorite, live WS sync, per-viewer quality, quick play handoff, offline detection, and restart persistence", async ({
   browser,
 }) => {
   const port = await getFreePort();
@@ -137,13 +171,16 @@ test("full lifecycle: favorite, probe, live WS sync, 2-viewer MSE fan-out, resta
     const { baseUrl } = server;
 
     const page1 = await desktopContext.newPage();
-    await page1.goto(baseUrl);
+    const page2 = await webosContext.newPage();
+    await Promise.all([page1.goto(baseUrl), page2.goto(baseUrl)]);
     await expect(page1.getByText("Connected", { exact: true })).toBeVisible();
+    await expect(page2.getByText("Connected", { exact: true })).toBeVisible();
 
-    // Add favorite, probe available qualities, save, and start.
+    // 1. Add favorite via modal (no Start checkbox) -> pushed to Page 2 via WS with Watch directly.
     await page1.getByRole("button", { name: "Add Favorite" }).click();
     const dialog = page1.getByRole("dialog");
     await expect(dialog).toBeVisible();
+    await expect(dialog.getByRole("checkbox")).toHaveCount(0);
 
     await dialog.getByLabel(/^Stream URL/).fill("https://twitch.tv/e2echan");
     await dialog.getByRole("button", { name: "Probe" }).click();
@@ -160,105 +197,137 @@ test("full lifecycle: favorite, probe, live WS sync, 2-viewer MSE fan-out, resta
     await dialog.getByRole("button", { name: "Save Favorite" }).click();
     await expect(dialog).toBeHidden();
 
-    // Open Page 2 on LG webOS TV viewport BEFORE starting so it proves live WS push without reload.
-    const page2 = await webosContext.newPage();
-    await page2.goto(baseUrl);
-    await expect(page2.getByText("Connected", { exact: true })).toBeVisible();
-    await expect(page2.getByText("e2echan", { exact: true })).toBeVisible();
-    await expect(page2.getByText("stopped", { exact: true })).toBeVisible();
+    for (const page of [page1, page2]) {
+      await expect(page.getByText("e2echan", { exact: true })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Watch" })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Start" })).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "Stop" })).toHaveCount(0);
+    }
 
-    // Start on Page 1 -> Page 2 receives running card over WebSocket without reloading.
-    await page1.getByRole("button", { name: "Start" }).click();
-    await expect(page1.getByText("running", { exact: true })).toBeVisible();
-    await expect(page2.getByText("running", { exact: true })).toBeVisible();
-    await expect(page2.getByRole("button", { name: "Watch" })).toBeVisible();
-
-    // Click Watch on both Page 1 and Page 2 simultaneously.
+    // 2. Click Watch on both Page 1 (desktop) and Page 2 (LG webOS) -> independent per-viewer quality.
     await Promise.all([
       page1.getByRole("button", { name: "Watch" }).click(),
       page2.getByRole("button", { name: "Watch" }).click(),
     ]);
 
-    const video1 = page1.locator("video");
-    const video2 = page2.locator("video");
-    await expect(video1).toBeVisible();
-    await expect(video2).toBeVisible();
-
-    await expect
-      .poll(
-        async () => {
-          return await page1.evaluate(() => {
-            const v = document.querySelector("video");
-            return v ? v.currentTime : 0;
-          });
-        },
-        { timeout: 15_000, message: "Page 1 video currentTime did not advance past 0.2s" },
-      )
-      .toBeGreaterThan(0.2);
-
-    await expect
-      .poll(
-        async () => {
-          return await page2.evaluate(() => {
-            const v = document.querySelector("video");
-            return v ? v.currentTime : 0;
-          });
-        },
-        { timeout: 15_000, message: "Page 2 video currentTime did not advance past 0.2s" },
-      )
-      .toBeGreaterThan(0.2);
-
-    // Verify 1-to-N fan-out: 2 active viewers served by 1 upstream ffmpeg process.
-    await expect
-      .poll(async () => {
-        const res = await fetch(`${baseUrl}/api/streams`);
-        const streams = (await res.json()) as Array<{ viewer_count: number }>;
-        return streams[0]?.viewer_count ?? 0;
-      })
-      .toBe(2);
-
-    const statsRes = await fetch(`${baseUrl}/api/e2e/stats`);
-    expect(statsRes.ok).toBe(true);
-    const stats = (await statsRes.json()) as { open_count: number; active_processes: number };
-    expect(stats.open_count).toBe(1);
-    expect(stats.active_processes).toBe(1);
+    await Promise.all([
+      waitForVideoPlayback(page1, "Page 1 (720p60)"),
+      waitForVideoPlayback(page2, "Page 2 (720p60)"),
+    ]);
 
     // Verify webOS top-bar safe clearance on player-controls (top > 200).
     const controlsBox = await page2.getByTestId("player-controls").boundingBox();
     expect(controlsBox).not.toBeNull();
     expect(controlsBox!.y).toBeGreaterThan(200);
 
-    // Return both pages to Dashboard before restarting the backend.
+    // Switch Page 2's in-player Stream quality to 1080p60 while Page 1 remains on 720p60.
+    const qualitySwitchResponsePromise = page2.waitForResponse(
+      (res) => res.url().includes("/stream.ts") && res.url().includes("quality=1080p60"),
+    );
+    await page2.getByRole("textbox", { name: "Stream quality" }).click();
+    await expect(page2.getByRole("option", { name: "1080p60" })).toBeVisible();
+    await page2.getByRole("option", { name: "1080p60" }).click();
+    const switchResponse = await qualitySwitchResponsePromise;
+    expect(switchResponse.status()).toBe(200);
+
+    await expect(page2.getByRole("textbox", { name: "Stream quality" })).toHaveValue("1080p60");
+    await expect(page1.getByRole("textbox", { name: "Stream quality" })).toHaveValue("720p60");
+    await waitForVideoPlayback(page2, "Page 2 (1080p60)");
+
+    await expect.poll(async () => await fetchStreamViewerCount(baseUrl, "e2echan")).toBe(2);
+
+    await expect
+      .poll(async () => await fetchE2eStats(baseUrl))
+      .toMatchObject({
+        active_processes: 2,
+        open_qualities: ["1080p60", "720p60"],
+      });
+
+    // 3. Return both pages to Dashboard -> verify viewer_count == 0 and active_processes == 0.
     await page1.getByRole("button", { name: "Back" }).click();
     await page2.getByRole("button", { name: "Back" }).click();
-    await expect(page1.getByRole("button", { name: "Stop" })).toBeVisible();
-    await expect(page2.getByRole("button", { name: "Stop" })).toBeVisible();
 
-    // Stop and restart e2e_server.py pointing at the same data_dir, then reload Page 2.
+    await expect(page1.getByRole("button", { name: "Watch" })).toBeVisible();
+    await expect(page2.getByRole("button", { name: "Watch" })).toBeVisible();
+
+    await expect.poll(async () => await fetchStreamViewerCount(baseUrl, "e2echan")).toBe(0);
+    await expect
+      .poll(async () => await fetchE2eStats(baseUrl))
+      .toMatchObject({
+        active_processes: 0,
+        open_qualities: [],
+      });
+
+    // 4. Quick Play phone-to-TV handoff: submit on Page 1 -> appears on Page 2 -> Remove on Page 2.
+    await page1.getByLabel("Quick play URL").fill("https://twitch.tv/quicke2e");
+    await page1.getByRole("button", { name: "Quick Play" }).click();
+
+    await expect(page2.getByRole("heading", { name: "Quick Play" })).toBeVisible();
+    await expect(page2.getByText("https://twitch.tv/quicke2e")).toBeVisible();
+    await waitForVideoPlayback(page1, "Page 1 Quick Play");
+
+    await page2.getByRole("button", { name: "Remove" }).click();
+    await expect(page2.getByText("https://twitch.tv/quicke2e")).toHaveCount(0);
+
+    await expect.poll(async () => (await fetchE2eStats(baseUrl)).active_processes).toBe(0);
+
+    await expect(page1.getByRole("heading", { name: "Stream not found" })).toBeVisible();
+    await page1.getByRole("button", { name: "Back to Dashboard" }).click();
+    await expect(page1.getByText("https://twitch.tv/quicke2e")).toHaveCount(0);
+
+    // 5. Offline stream detection: Quick Play https://twitch.tv/offline -> terminal overlay without looping.
+    let offlineStreamRequests = 0;
+    const countOfflineStreamRequests = (req: Request) => {
+      if (req.url().includes("/stream.ts")) {
+        offlineStreamRequests += 1;
+      }
+    };
+    page1.on("request", countOfflineStreamRequests);
+
+    const statsBeforeOffline = await fetchE2eStats(baseUrl);
+    await page1.getByLabel("Quick play URL").fill("https://twitch.tv/offline");
+    await page1.getByRole("button", { name: "Quick Play" }).click();
+
+    await expect(page1.getByText("Stream is offline", { exact: true })).toBeVisible();
+    await expect(page1.getByText("This stream appears to be offline right now.")).toBeVisible();
+
+    const statsAtOffline = await fetchE2eStats(baseUrl);
+    await page1.waitForTimeout(3000);
+    const statsAfterWait = await fetchE2eStats(baseUrl);
+
+    page1.off("request", countOfflineStreamRequests);
+
+    expect(statsAtOffline.open_count).toBe(statsBeforeOffline.open_count);
+    expect(statsAfterWait.open_count).toBe(statsAtOffline.open_count);
+    expect(statsAfterWait.active_processes).toBe(0);
+    expect(offlineStreamRequests).toBe(1);
+
+    await page1.getByRole("button", { name: "Back to Dashboard" }).click();
+
+    // 6. Restart e2e_server.py against same data_dir -> persisted favorite loads cleanly, ephemeral Quick Play does not.
     await server.stop();
     server = null;
     server = await startE2eServer(port, dataDir);
 
     await page2.reload();
     await expect(page2.getByText("Connected", { exact: true })).toBeVisible();
-    await expect(page2.getByText("e2echan", { exact: true })).toBeVisible();
-    await expect(page2.getByText("running", { exact: true })).toBeVisible();
-
-    // Wait for Page 1's WebSocket to auto-reconnect, then click Stop on Page 1.
     await expect(page1.getByText("Connected", { exact: true })).toBeVisible();
-    await page1.getByRole("button", { name: "Stop" }).click();
 
-    await expect(page1.getByText("stopped", { exact: true })).toBeVisible();
-    await expect(page2.getByText("stopped", { exact: true })).toBeVisible();
-    await expect(page2.getByRole("button", { name: "Start" })).toBeVisible();
+    for (const page of [page1, page2]) {
+      await expect(page.getByText("e2echan", { exact: true })).toBeVisible();
+      await expect(page.getByRole("textbox", { name: "Quality for e2echan" })).toHaveValue(
+        "720p60",
+      );
+      await expect(page.getByRole("button", { name: "Watch" })).toBeVisible();
+      await expect(page.getByText("0 watching")).toBeVisible();
+      await expect(page.getByText("https://twitch.tv/offline")).toHaveCount(0);
+    }
 
-    await expect
-      .poll(async () => {
-        const res = await fetch(`${baseUrl}/api/e2e/stats`);
-        const afterStop = (await res.json()) as { active_processes: number };
-        return afterStop.active_processes;
-      })
-      .toBe(0);
+    expect(await fetchE2eStats(baseUrl)).toEqual({
+      open_count: 0,
+      active_processes: 0,
+      open_qualities: [],
+    });
   } finally {
     await Promise.allSettled([desktopContext.close(), webosContext.close()]);
     if (server !== null) {

@@ -4,11 +4,12 @@ Self-hosted web interface for managing and watching live streams via [Streamlink
 
 ## Features
 
-- **Favorites & Persistence:** Save channels, probe available qualities, choose preferred quality/pipeline, and persist state in `state.json` so streams marked as running automatically restore on server restart.
-- **Quick Play:** Start ephemeral, non-persisted streams immediately and optionally promote them to favorites.
-- **Lazy 1-to-N Fan-Out:** Opens a single upstream Streamlink connection when the first viewer connects, broadcasts 188-byte aligned MPEG-TS packets to all concurrent viewers, and disconnects after an idle grace period when the last viewer leaves.
-- **Real-Time Sync:** Dashboard and player state stay synchronized across all connected clients over WebSocket (`/ws`).
-- **Browser & TV Player:** Plays live MPEG-TS streams in-browser via `mpegts.js` (MSE) with automatic muted-autoplay fallback and a switch to native `<video>` playback, plus TV-safe control positioning and media remote shortcuts.
+- **Favorites & Persistence:** Save channels, probe available qualities, choose default quality/pipeline, and persist favorites in `state.json` for one-click **Watch** with live viewer counts.
+- **Stateless Per-Viewer Streaming:** Each viewer connection (`GET /streams/{id}/stream.ts?quality=...`) opens a dedicated upstream Streamlink session aligned to 188-byte MPEG-TS packets and tears it down immediately on viewer disconnect or server shutdown—with no Start/Stop session lifecycle.
+- **Per-Viewer Quality Switching:** Viewers start at the stream's default quality (or an explicit `?quality=` query parameter) and can switch quality directly inside the player's controls bar without interrupting other viewers or mutating saved favorites.
+- **Quick Play Handoff:** Launch ephemeral, non-persisted streams immediately from any device—synced over WebSocket to the Dashboard's Quick Play strip with one-click **Watch**, **Save as Favorite**, and **Remove**.
+- **Real-Time Sync:** Favorites, Quick Play entries, refreshed metadata, and live `viewer_count` updates stay synchronized across all connected clients over WebSocket (`/ws`).
+- **Browser & TV Player:** Plays live MPEG-TS streams in-browser via `mpegts.js` (MSE) with automatic muted-autoplay fallback, native `<video>` fallback, TV-safe control positioning, media remote shortcuts, immediate offline/unavailable-quality detection (`410`/`422`), and bounded reconnect backoff.
 
 ## Prerequisites
 
@@ -53,7 +54,7 @@ A multi-stage Alpine image (Vite frontend build + Python venv → slim non-root 
 docker compose up -d          # builds the image and serves on :8000
 ```
 
-Configuration (`config.json`) and stream state (`state.json`) persist in the `streamlink-data` named volume mounted at `/data` (via `STREAMLINK_WEB_DATA_DIR=/data`), so restarts preserve your favorites and running streams. For accurate **TV / LAN URL** auto-detection instead of the Docker bridge IP, switch the service to host networking — see the commented `network_mode: host` note in `docker-compose.yml`.
+Configuration (`config.json`) and stream state (`state.json`) persist in the `streamlink-data` named volume mounted at `/data` (via `STREAMLINK_WEB_DATA_DIR=/data`), so restarts preserve your configuration and saved favorites. For accurate **TV / LAN URL** auto-detection instead of the Docker bridge IP, switch the service to host networking — see the commented `network_mode: host` note in `docker-compose.yml`.
 
 ## Configuration
 
@@ -70,11 +71,7 @@ Settings are resolved in precedence order:
 | `port` | `STREAMLINK_WEB_PORT` | `8000` | HTTP/WebSocket listening port. |
 | `default_pipeline` | `STREAMLINK_WEB_DEFAULT_PIPELINE` | `"direct_ts"` | Default media pipeline for new streams and Quick Play. |
 | `default_quality` | `STREAMLINK_WEB_DEFAULT_QUALITY` | `"best"` | Default quality key when none is specified. |
-| `idle_disconnect_grace_seconds` | `STREAMLINK_WEB_IDLE_DISCONNECT_GRACE_SECONDS` | `10.0` | Delay before closing an upstream stream after the last viewer disconnects. |
-| `subscriber_queue_size` | `STREAMLINK_WEB_SUBSCRIBER_QUEUE_SIZE` | `256` | Per-viewer MPEG-TS chunk queue capacity (~16 MB at 64 KB chunks) before evicting a slow consumer. |
-| `midstream_retry_attempts` | `STREAMLINK_WEB_MIDSTREAM_RETRY_ATTEMPTS` | `2` | Maximum bounded upstream reopen attempts after a transient mid-stream failure. |
-| `midstream_retry_delay_seconds` | `STREAMLINK_WEB_MIDSTREAM_RETRY_DELAY_SECONDS` | `1.0` | Base exponential backoff delay in seconds between mid-stream upstream retry attempts. |
-| `probe_timeout_seconds` | `STREAMLINK_WEB_PROBE_TIMEOUT_SECONDS` | `15.0` | Timeout in seconds for probing stream metadata. |
+| `probe_timeout_seconds` | `STREAMLINK_WEB_PROBE_TIMEOUT_SECONDS` | `15.0` | Timeout in seconds for probing metadata and opening upstream streams. |
 | `streamlink_options` | `STREAMLINK_WEB_STREAMLINK_OPTIONS` | `{}` | Mapping of Streamlink session options (e.g. `{"twitch-disable-ads": true}`). |
 | `plugin_dirs` | `STREAMLINK_WEB_PLUGIN_DIRS` | `[]` | Extra directories of custom Streamlink plugins loaded after bundled plugins (user plugins override bundled ones). |
 
