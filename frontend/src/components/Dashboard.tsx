@@ -24,9 +24,10 @@ export interface DashboardProps {
   connected: boolean;
   lanUrls: string[];
   onWatch: (streamId: string) => void;
+  onStreamReady?: (stream: StreamView) => void;
 }
 
-export function Dashboard({ streams, connected, lanUrls, onWatch }: DashboardProps) {
+export function Dashboard({ streams, connected, lanUrls, onWatch, onStreamReady }: DashboardProps) {
   const [modalOpen, setModalOpen] = useState(false);
   const [editingStream, setEditingStream] = useState<StreamView | null>(null);
   const [quickPlayBusyId, setQuickPlayBusyId] = useState<string | null>(null);
@@ -95,7 +96,7 @@ export function Dashboard({ streams, connected, lanUrls, onWatch }: DashboardPro
           </Button>
         </Group>
 
-        <QuickPlayBar onWatch={onWatch} />
+        <QuickPlayBar onWatch={onWatch} onStreamReady={onStreamReady} />
 
         <Stack gap="md">
           <Group justify="space-between" align="center">

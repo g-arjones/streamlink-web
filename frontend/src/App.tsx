@@ -24,7 +24,7 @@ function parseWatchQuality(search: string): string | null {
 }
 
 export function App() {
-  const { streams, connected, initialized } = useStreamsSocket();
+  const { streams, connected, initialized, upsertStream } = useStreamsSocket();
   const [lanUrls, setLanUrls] = useState<string[]>([]);
   const [watchStreamId, setWatchStreamId] = useState<string | null>(() =>
     parseWatchStreamId(window.location.pathname),
@@ -130,6 +130,12 @@ export function App() {
   }
 
   return (
-    <Dashboard streams={streams} connected={connected} lanUrls={lanUrls} onWatch={handleWatch} />
+    <Dashboard
+      streams={streams}
+      connected={connected}
+      lanUrls={lanUrls}
+      onWatch={handleWatch}
+      onStreamReady={upsertStream}
+    />
   );
 }

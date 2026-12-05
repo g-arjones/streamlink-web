@@ -76,6 +76,7 @@ describe("App routing and state wiring", () => {
       connected: true,
       initialized: true,
       error: null,
+      upsertStream: vi.fn(),
     });
   });
 
@@ -107,6 +108,7 @@ describe("App routing and state wiring", () => {
       connected: false,
       initialized: false,
       error: null,
+      upsertStream: vi.fn(),
     });
 
     const { rerender } = renderApp();
@@ -118,6 +120,7 @@ describe("App routing and state wiring", () => {
       connected: true,
       initialized: false,
       error: null,
+      upsertStream: vi.fn(),
     });
     rerender(
       <MantineProvider forceColorScheme="dark">
@@ -132,6 +135,7 @@ describe("App routing and state wiring", () => {
       connected: true,
       initialized: true,
       error: null,
+      upsertStream: vi.fn(),
     });
     rerender(
       <MantineProvider forceColorScheme="dark">
@@ -165,5 +169,70 @@ describe("App routing and state wiring", () => {
     await user.click(screen.getByRole("button", { name: /^watch$/i }));
     expect(window.location.pathname).toBe("/watch/s1");
     expect(screen.getByRole("textbox", { name: /stream quality/i })).toHaveValue("1080p60");
+  });
+
+  it("navigates directly to /watch/:id and renders VideoPlayer after Quick Play without waiting for WS stream_updated", async () => {
+    const user = userEvent.setup();
+    const actualSocketModule =
+      await vi.importActual<typeof import("../api/useStreamsSocket")>("../api/useStreamsSocket");
+
+    class FakeWebSocket {
+      static instances: FakeWebSocket[] = [];
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      closed = false;
+
+      constructor(public url: string) {
+        FakeWebSocket.instances.push(this);
+      }
+      close() {
+        this.closed = true;
+      }
+    }
+
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    vi.mocked(socketHook.useStreamsSocket).mockImplementation(actualSocketModule.useStreamsSocket);
+
+    const quickPlayStream: StreamView = {
+      id: "qp-race",
+      name: "Quick Play Race",
+      url: "https://twitch.tv/qprace",
+      quality: "best",
+      pipeline: "direct_ts",
+      is_favorite: false,
+      viewer_count: 0,
+      stream_url: "/streams/qp-race/stream.ts",
+      player_mode: "mpegts",
+      last_metadata: null,
+    };
+    vi.mocked(api.quickPlay).mockResolvedValue(quickPlayStream);
+
+    try {
+      renderApp();
+      const ws = FakeWebSocket.instances[0];
+      expect(ws).toBeDefined();
+
+      // Initialize the WebSocket with an empty snapshot so initialized === true
+      // and no stream_updated event is ever emitted for qp-race.
+      ws.onopen?.();
+      ws.onmessage?.({ data: JSON.stringify({ type: "snapshot", streams: [] }) });
+
+      await waitFor(() => expect(screen.getByText(/connected/i)).toBeInTheDocument());
+
+      await user.type(
+        screen.getByPlaceholderText(/paste any stream url/i),
+        "https://twitch.tv/qprace",
+      );
+      await user.click(screen.getByRole("button", { name: /quick play/i }));
+
+      await waitFor(() => expect(window.location.pathname).toBe("/watch/qp-race"));
+      expect(screen.getByTestId("player-controls")).toBeInTheDocument();
+      expect(screen.queryByText(/stream not found/i)).not.toBeInTheDocument();
+      expect(screen.queryByText(/this stream may have been removed/i)).not.toBeInTheDocument();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

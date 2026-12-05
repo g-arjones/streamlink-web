@@ -123,4 +123,52 @@ describe("useStreamsSocket", () => {
     unmount();
     expect(ws2.closed).toBe(true);
   });
+
+  it("upsertStream adds a new stream and updates an existing stream in place without duplicating on subsequent WS stream_updated", () => {
+    const { result } = renderHook(() => useStreamsSocket());
+    const ws = FakeWebSocket.instances[0];
+
+    act(() => {
+      ws.onopen?.();
+      ws.onmessage?.({ data: JSON.stringify({ type: "snapshot", streams: [sampleStream] }) });
+    });
+    expect(result.current.streams).toHaveLength(1);
+
+    const quickPlayStream: StreamView = {
+      ...sampleStream,
+      id: "qp1",
+      name: "Quick Play Channel",
+      url: "https://twitch.tv/qp1",
+      is_favorite: false,
+      viewer_count: 0,
+      stream_url: "/streams/qp1/stream.ts",
+    };
+
+    // Add a new stream via upsertStream
+    act(() => {
+      result.current.upsertStream(quickPlayStream);
+    });
+    expect(result.current.streams).toHaveLength(2);
+    expect(result.current.streams[1]).toEqual(quickPlayStream);
+
+    // Update an existing stream in place via upsertStream
+    act(() => {
+      result.current.upsertStream({ ...quickPlayStream, name: "Renamed Quick Play" });
+    });
+    expect(result.current.streams).toHaveLength(2);
+    expect(result.current.streams[1].name).toBe("Renamed Quick Play");
+
+    // Subsequent matching WS stream_updated updates in place without duplicating
+    act(() => {
+      ws.onmessage?.({
+        data: JSON.stringify({
+          type: "stream_updated",
+          stream: { ...quickPlayStream, name: "Renamed Quick Play", viewer_count: 1 },
+        }),
+      });
+    });
+    expect(result.current.streams).toHaveLength(2);
+    expect(result.current.streams.filter((s) => s.id === "qp1")).toHaveLength(1);
+    expect(result.current.streams[1].viewer_count).toBe(1);
+  });
 });

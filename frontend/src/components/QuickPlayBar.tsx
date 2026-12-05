@@ -2,14 +2,15 @@ import { Alert, Badge, Button, Card, Group, Select, Stack, Text, TextInput } fro
 import { AlertCircle, Play, Search } from "lucide-react";
 import { useState, type FormEvent } from "react";
 import { probeUrl, quickPlay } from "../api/client";
-import type { StreamMetadata } from "../api/types";
+import type { StreamMetadata, StreamView } from "../api/types";
 import { buildQualityOptions, getErrorMessage, resolveSupportedQuality } from "./streamHelpers";
 
 export interface QuickPlayBarProps {
   onWatch: (streamId: string) => void;
+  onStreamReady?: (stream: StreamView) => void;
 }
 
-export function QuickPlayBar({ onWatch }: QuickPlayBarProps) {
+export function QuickPlayBar({ onWatch, onStreamReady }: QuickPlayBarProps) {
   const [url, setUrl] = useState("");
   const [quality, setQuality] = useState("best");
   const [probedMetadata, setProbedMetadata] = useState<StreamMetadata | null>(null);
@@ -60,6 +61,7 @@ export function QuickPlayBar({ onWatch }: QuickPlayBarProps) {
       });
       setUrl("");
       setProbedMetadata(null);
+      onStreamReady?.(stream);
       onWatch(stream.id);
     } catch (err) {
       setError(getErrorMessage(err, "Failed to start quick play"));

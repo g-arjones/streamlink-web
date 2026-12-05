@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { StreamView, WsEvent } from "./types";
 
 export interface StreamsSocketState {
@@ -6,6 +6,7 @@ export interface StreamsSocketState {
   connected: boolean;
   initialized: boolean;
   error: string | null;
+  upsertStream: (stream: StreamView) => void;
 }
 
 const INITIAL_RECONNECT_DELAY_MS = 1000;
@@ -114,5 +115,9 @@ export function useStreamsSocket(): StreamsSocketState {
     };
   }, []);
 
-  return { streams, connected, initialized, error };
+  const upsertStream = useCallback((stream: StreamView) => {
+    setStreams((prev) => applyWsEvent(prev, { type: "stream_updated", stream }));
+  }, []);
+
+  return { streams, connected, initialized, error, upsertStream };
 }
