@@ -46,7 +46,7 @@
 @media (max-width: 1600px) {
   [data-ui-mode="tv"] {
     --safe-x: 36px;
-    --safe-y: 28px;
+    --safe-y: 32px;
 
     --text-hero-title: 42px;
     --text-action: 18px;

@@ -50,9 +50,7 @@ button {
 .cinema-focusable {
   transition:
     transform 140ms ease-out,
-    opacity 140ms ease-out,
-    border-color 140ms ease-out,
-    background-color 140ms ease-out;
+    opacity 140ms ease-out;
 }
 
 .cinema-focusable:focus,
