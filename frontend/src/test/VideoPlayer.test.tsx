@@ -1397,7 +1397,7 @@ describe("VideoPlayer", () => {
     const css = readFileSync("src/styles/video-player.css", "utf8");
     expect(css).toMatch(/\.cinema-reconnect-banner\s*\{[^}]*align-items:\s*center/s);
     expect(css).toMatch(/\.cinema-player__scrim-top\s*\{[^}]*pointer-events:\s*none/s);
-    expect(css).toMatch(/\.cinema-osd-dock\s*\{[^}]*bottom:\s*36px/s);
+    expect(css).toMatch(/\.cinema-bottom-stack\s*\{[^}]*bottom:\s*36px/s);
   });
 
   it("synchronizes DOM Tab/focus changes with keyboard Enter across PlayerOsd, Volume slider, ChannelStrip, and Terminal Error Overlay", async () => {
@@ -1511,5 +1511,69 @@ describe("VideoPlayer", () => {
     const pauseBtn = screen.getByRole("button", { name: /^pause$/i });
     expect(pauseBtn).toHaveFocus();
     expect(pauseBtn).toHaveClass("is-focused");
+  });
+
+  it("shows non-blocking Offline badge on offline channels in ChannelStrip and allows switching to them", () => {
+    const onSwitchStream = vi.fn();
+    const offlineTwo: StreamView = { ...favoriteTwo, is_offline: true };
+    const { rerender } = renderPlayer(runningStream, vi.fn(), null, {
+      streams: [runningStream, offlineTwo],
+      onSwitchStream,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /^channels$/i }));
+    const strip = screen.getByRole("region", { name: /quick-switch channels/i });
+    const channelTwoBtn = within(strip).getByRole("button", { name: /channel two/i });
+
+    expect(channelTwoBtn).toHaveTextContent("● Offline");
+    expect(channelTwoBtn).not.toBeDisabled();
+
+    fireEvent.click(channelTwoBtn);
+    expect(onSwitchStream).toHaveBeenCalledWith("s2");
+
+    // Clearing is_offline via WS update removes the Offline badge when strip is reopened
+    rerender(
+      <VideoPlayer
+        stream={runningStream}
+        streams={[runningStream, { ...favoriteTwo, is_offline: false }]}
+        onBack={vi.fn()}
+        onSwitchStream={onSwitchStream}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^channels$/i }));
+    const reopenedStrip = screen.getByRole("region", { name: /quick-switch channels/i });
+    expect(
+      within(reopenedStrip).getByRole("button", { name: /channel two/i }),
+    ).not.toHaveTextContent(/offline/i);
+  });
+
+  it("renders reconnect banner inside .cinema-bottom-stack above player-controls with OSD-sized Reconnect now button", () => {
+    vi.useFakeTimers();
+    renderPlayer(runningStream, vi.fn(), null, {
+      streams: [runningStream, favoriteTwo],
+      onSwitchStream: vi.fn(),
+    });
+
+    act(() => {
+      const cbs = listeners.get("loading_complete") ?? [];
+      cbs[cbs.length - 1]();
+    });
+
+    // Open Channel Strip while reconnect banner is active
+    fireEvent.click(screen.getByRole("button", { name: /^channels$/i }));
+    const banner = screen.getByRole("alert");
+    const controls = screen.getByTestId("player-controls");
+    const stack = banner.parentElement;
+
+    expect(stack).not.toBeNull();
+    expect(stack).toHaveClass("cinema-bottom-stack");
+    expect(controls.parentElement).toBe(stack);
+    expect(
+      banner.compareDocumentPosition(controls) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    const reconnectBtn = within(banner).getByRole("button", { name: /reconnect now/i });
+    expect(reconnectBtn).toHaveClass("cinema-osd-btn");
+    expect(reconnectBtn).not.toHaveClass("cinema-btn--sm");
   });
 });

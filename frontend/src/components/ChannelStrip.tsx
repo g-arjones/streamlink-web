@@ -243,6 +243,10 @@ export function ChannelStrip({
                 <span className="cinema-channel-card__platform">{theme.label}</span>
                 {isCurrent ? (
                   <span className="cinema-channel-card__badge">● Playing</span>
+                ) : channel.is_offline ? (
+                  <span className="cinema-channel-card__badge cinema-channel-card__badge--offline">
+                    ● Offline
+                  </span>
                 ) : !channel.is_favorite ? (
                   <span className="cinema-channel-card__badge cinema-channel-card__badge--qp">
                     Quick Play

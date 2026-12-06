@@ -79,7 +79,9 @@
 }
 
 .cinema-player__stream-name {
-  margin: 0;
+  margin-top: 0;
+  margin-right: 0;
+  margin-bottom: 0;
   font-size: 22px;
   font-weight: 800;
   line-height: 1.2;
@@ -130,13 +132,19 @@
   background-color: var(--warning, #facc15);
 }
 
-/* Bottom Cinema Control Dock */
-.cinema-osd-dock {
+/* Bottom Cinema Stack (Reconnect Banner + Control Dock) */
+.cinema-bottom-stack {
   position: fixed;
   bottom: 36px;
   left: 48px;
   right: 48px;
-  z-index: 20;
+  z-index: 25;
+  display: flex;
+  flex-direction: column;
+  pointer-events: none;
+}
+
+.cinema-osd-dock {
   transition:
     opacity 180ms ease-out,
     transform 180ms ease-out;
@@ -376,6 +384,10 @@
   color: #bae6fd;
 }
 
+.cinema-channel-card__badge--offline {
+  color: #fca5a5;
+}
+
 .cinema-channel-card__name {
   display: block;
   width: 100%;
@@ -409,21 +421,25 @@
 
 .cinema-reconnect-banner {
   --focus-ring-gap-color: #221a08;
-  position: fixed;
-  bottom: 148px;
-  left: 48px;
-  right: 48px;
-  z-index: 25;
+  pointer-events: auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
+  margin-bottom: 12px;
   padding: 12px 16px;
   border-radius: var(--radius-md, 12px);
   border: 1px solid rgba(250, 204, 21, 0.55);
   background-color: rgba(34, 26, 8, 0.94);
   color: #fef08a;
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.6);
+}
+
+.cinema-reconnect-banner__action {
+  margin-top: 0;
+  margin-bottom: 0;
+  margin-right: 0;
+  flex-shrink: 0;
 }
 
 .cinema-reconnect-banner.is-error {
@@ -540,15 +556,23 @@
   margin-top: 8px;
 }
 
+.cinema-terminal-card__head > :first-child {
+  margin-top: 0;
+}
+
 .cinema-terminal-card__title {
-  margin: 0;
+  margin-right: 0;
+  margin-bottom: 0;
+  margin-left: 0;
   font-size: 24px;
   font-weight: 800;
   color: var(--text-primary, #f4f7fb);
 }
 
 .cinema-terminal-card__headline {
-  margin: 0;
+  margin-right: 0;
+  margin-bottom: 0;
+  margin-left: 0;
   font-size: 18px;
   font-weight: 700;
   color: var(--text-primary, #f4f7fb);
@@ -591,7 +615,7 @@
     font-size: 17px;
   }
 
-  .cinema-osd-dock {
+  .cinema-bottom-stack {
     bottom: 16px;
     left: 16px;
     right: 16px;
@@ -608,10 +632,8 @@
     font-size: 13px;
   }
 
-  .cinema-reconnect-banner {
-    bottom: 120px;
-    left: 16px;
-    right: 16px;
+  .cinema-reconnect-banner__action {
+    margin-right: 0;
   }
 
   .cinema-terminal-overlay {

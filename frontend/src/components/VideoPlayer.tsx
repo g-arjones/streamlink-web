@@ -1464,6 +1464,56 @@ export function VideoPlayer({
     }
   };
 
+  const reconnectBanner =
+    terminalError === null && hasReconnectBanner ? (
+      <div
+        role="alert"
+        className={`cinema-reconnect-banner${playerError ? " is-error" : ""}`}
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="cinema-reconnect-banner__body">
+          <span className="cinema-reconnect-banner__icon" aria-hidden="true">
+            {reconnectState && !playerError ? (
+              <Loader2 size={18} className="cinema-reconnect-banner__spinner" />
+            ) : (
+              <AlertCircle size={18} />
+            )}
+          </span>
+          <span className="cinema-reconnect-banner__text">
+            {[
+              playerError ?? reconnectState?.reason ?? null,
+              reconnectState
+                ? `Reconnecting (attempt ${reconnectState.attempt} of ${MAX_RECONNECT_ATTEMPTS})...`
+                : null,
+            ]
+              .filter(Boolean)
+              .join(" — ")}
+          </span>
+        </div>
+
+        <button
+          ref={reconnectNowButtonRef}
+          type="button"
+          className={`cinema-osd-btn cinema-reconnect-banner__action cinema-focusable${bannerFocused ? " is-focused" : ""}`}
+          onFocus={() => {
+            setBannerFocused(true);
+            bumpOsdActivity();
+          }}
+          onMouseEnter={() => {
+            setBannerFocused(true);
+            bumpOsdActivity();
+          }}
+          onClick={() => {
+            setBannerFocused(false);
+            triggerImmediateReconnect();
+          }}
+        >
+          <RotateCw size={18} aria-hidden="true" />
+          <span>Reconnect now</span>
+        </button>
+      </div>
+    ) : null;
+
   return (
     <div
       ref={containerRef}
@@ -1485,55 +1535,6 @@ export function VideoPlayer({
           >
             <Volume2 size={22} aria-hidden="true" />
             <span>Muted for autoplay — Click / Press OK to Unmute</span>
-          </button>
-        </div>
-      )}
-
-      {terminalError === null && hasReconnectBanner && (
-        <div
-          role="alert"
-          className={`cinema-reconnect-banner${playerError ? " is-error" : ""}`}
-          onClick={(event) => event.stopPropagation()}
-        >
-          <div className="cinema-reconnect-banner__body">
-            <span className="cinema-reconnect-banner__icon" aria-hidden="true">
-              {reconnectState && !playerError ? (
-                <Loader2 size={18} className="cinema-reconnect-banner__spinner" />
-              ) : (
-                <AlertCircle size={18} />
-              )}
-            </span>
-            <span className="cinema-reconnect-banner__text">
-              {[
-                playerError ?? reconnectState?.reason ?? null,
-                reconnectState
-                  ? `Reconnecting (attempt ${reconnectState.attempt} of ${MAX_RECONNECT_ATTEMPTS})...`
-                  : null,
-              ]
-                .filter(Boolean)
-                .join(" — ")}
-            </span>
-          </div>
-
-          <button
-            ref={reconnectNowButtonRef}
-            type="button"
-            className={`cinema-btn cinema-btn--secondary cinema-btn--sm cinema-focusable${bannerFocused ? " is-focused" : ""}`}
-            onFocus={() => {
-              setBannerFocused(true);
-              bumpOsdActivity();
-            }}
-            onMouseEnter={() => {
-              setBannerFocused(true);
-              bumpOsdActivity();
-            }}
-            onClick={() => {
-              setBannerFocused(false);
-              triggerImmediateReconnect();
-            }}
-          >
-            <RotateCw size={14} aria-hidden="true" />
-            <span>Reconnect now</span>
           </button>
         </div>
       )}
@@ -1625,6 +1626,7 @@ export function VideoPlayer({
           isFullscreen={isFullscreen}
           canFullscreen={canFullscreen}
           needsUnmute={needsUnmute}
+          banner={reconnectBanner}
           bannerFocused={bannerFocused}
           qualityPickerOpen={qualityPickerOpen}
           channelStripOpen={channelStripOpen}

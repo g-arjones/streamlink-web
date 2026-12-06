@@ -142,5 +142,23 @@ describe("Chrome 68 CSS compatibility audit", () => {
         `standard-dashboard.css ${selector} must not use shorthand margin that clobbers .std-card__body > * + *`,
       ).toBeUndefined();
     }
+
+    const playerRoot = parseStylesheet("video-player.css");
+    for (const selector of [
+      ".cinema-player__stream-name",
+      ".cinema-terminal-card__title",
+      ".cinema-terminal-card__headline",
+    ]) {
+      expect(
+        getRuleDecls(playerRoot, selector).margin,
+        `video-player.css ${selector} must not use shorthand margin that clobbers parent > * + *`,
+      ).toBeUndefined();
+    }
+
+    const bannerDecls = getRuleDecls(playerRoot, ".cinema-reconnect-banner");
+    expect(
+      bannerDecls.position ?? "",
+      "video-player.css .cinema-reconnect-banner must be positioned in normal flow relative to controls, not fixed/absolute",
+    ).not.toMatch(/^(fixed|absolute)$/);
   });
 });
