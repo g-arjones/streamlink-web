@@ -175,7 +175,13 @@ export function TvHome({
   }, [spotlightedStreamId, directSpotlight, favorites, quickPlayStreams]);
 
   const spotlightedStream = directSpotlight ?? deletedFallback?.stream ?? null;
-  spotlightedStreamIdRef.current = spotlightedStream ? spotlightedStream.id : null;
+  const effectiveSpotlightId = spotlightedStream ? spotlightedStream.id : null;
+  const effectiveSpotlightOffline = spotlightedStream?.is_offline ?? false;
+  spotlightedStreamIdRef.current = effectiveSpotlightId;
+  const prevSpotlightOfflineRef = useRef<{ id: string | null; isOffline: boolean }>({
+    id: effectiveSpotlightId,
+    isOffline: effectiveSpotlightOffline,
+  });
 
   const activeDeleteTarget = useMemo(() => {
     if (!deleteTarget) {
@@ -272,6 +278,7 @@ export function TvHome({
 
   const runStreamMutation = useCallback(
     async (
+      targetStreamId: string,
       action: Exclude<BusyAction, null>,
       fallbackError: string,
       task: () => Promise<unknown>,
@@ -284,11 +291,13 @@ export function TvHome({
       try {
         await task();
       } catch (err) {
-        setActionError(
-          action === "probe"
-            ? getProbeErrorMessage(err, fallbackError)
-            : getErrorMessage(err, fallbackError),
-        );
+        if (spotlightedStreamIdRef.current === targetStreamId) {
+          setActionError(
+            action === "probe"
+              ? getProbeErrorMessage(err, fallbackError)
+              : getErrorMessage(err, fallbackError),
+          );
+        }
       } finally {
         setBusyAction(null);
       }
@@ -317,7 +326,7 @@ export function TvHome({
       }
       if (stream.is_favorite) {
         if (index === 2) {
-          void runStreamMutation("probe", "Failed to refresh stream metadata", () =>
+          void runStreamMutation(stream.id, "probe", "Failed to refresh stream metadata", () =>
             probeStream(stream.id),
           );
           return;
@@ -336,13 +345,13 @@ export function TvHome({
       }
 
       if (index === 2) {
-        void runStreamMutation("promote", "Failed to save stream as favorite", () =>
+        void runStreamMutation(stream.id, "promote", "Failed to save stream as favorite", () =>
           updateStream(stream.id, { is_favorite: true }),
         );
         return;
       }
       if (index === 3) {
-        void runStreamMutation("remove", "Failed to remove quick-play stream", () =>
+        void runStreamMutation(stream.id, "remove", "Failed to remove quick-play stream", () =>
           deleteStream(stream.id),
         );
       }
@@ -590,6 +599,23 @@ export function TvHome({
     setQualityPickerOpen(false);
     setActionError(null);
   }, [spotlightedStreamId]);
+
+  // Clear stale local probe/action errors when the spotlighted stream transitions back online over WebSocket.
+  useEffect(() => {
+    const prev = prevSpotlightOfflineRef.current;
+    prevSpotlightOfflineRef.current = {
+      id: effectiveSpotlightId,
+      isOffline: effectiveSpotlightOffline,
+    };
+    if (
+      effectiveSpotlightId !== null &&
+      prev.id === effectiveSpotlightId &&
+      prev.isOffline &&
+      !effectiveSpotlightOffline
+    ) {
+      setActionError(null);
+    }
+  }, [effectiveSpotlightId, effectiveSpotlightOffline]);
 
   // Recover DOM focus if a keyed stream card at the current (zone, index) was swapped out
   // or a focused hero action button re-enables after completing a busy mutation.
@@ -923,8 +949,11 @@ export function TvHome({
                     setQualityPickerOpen(false);
                     setFocus("hero-actions", 1);
                     if (nextQuality !== spotlightedStream.quality) {
-                      void runStreamMutation("quality", "Failed to update quality", () =>
-                        updateStream(spotlightedStream.id, { quality: nextQuality }),
+                      void runStreamMutation(
+                        spotlightedStream.id,
+                        "quality",
+                        "Failed to update quality",
+                        () => updateStream(spotlightedStream.id, { quality: nextQuality }),
                       );
                     }
                   }}
@@ -1086,7 +1115,7 @@ export function TvHome({
             return;
           }
           void (async () => {
-            await runStreamMutation("delete", "Failed to delete favorite", () =>
+            await runStreamMutation(target.id, "delete", "Failed to delete favorite", () =>
               deleteStream(target.id),
             );
             setDeleteTarget(null);
