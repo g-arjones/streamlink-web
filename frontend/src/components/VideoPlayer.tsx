@@ -235,6 +235,8 @@ export function VideoPlayer({
     setPlayerError(null);
     setReconnectState(null);
     setTerminalError(null);
+    setTerminalActionIndex(0);
+    setTerminalFocusRow("actions");
     setBannerFocused(false);
   }, [clearReconnectTimer]);
 
@@ -325,6 +327,12 @@ export function VideoPlayer({
     hasReconnectBanner;
 
   useEffect(() => {
+    if (!hasReconnectBanner && bannerFocused) {
+      setBannerFocused(false);
+    }
+  }, [hasReconnectBanner, bannerFocused]);
+
+  useEffect(() => {
     if (!osdVisible || shouldPinOsd) {
       return;
     }
@@ -335,15 +343,6 @@ export function VideoPlayer({
       window.clearTimeout(timer);
     };
   }, [osdVisible, shouldPinOsd, osdActivityTick]);
-
-  // Initialize Terminal Error Overlay focus defaults.
-  useEffect(() => {
-    if (terminalError === null) {
-      return;
-    }
-    setTerminalActionIndex(0);
-    setTerminalFocusRow(terminalError.kind === "quality_unavailable" ? "quality" : "actions");
-  }, [terminalError]);
 
   useEffect(() => {
     if (terminalError === null || terminalFocusRow !== "actions") {
@@ -458,6 +457,8 @@ export function VideoPlayer({
       setNeedsUnmute(false);
       setPlayerError(null);
       setReconnectState(null);
+      setTerminalActionIndex(0);
+      setTerminalFocusRow(err.kind === "quality_unavailable" ? "quality" : "actions");
       setTerminalError(err);
     };
 
@@ -1407,6 +1408,10 @@ export function VideoPlayer({
       }
 
       if (action === "ok") {
+        if (isRangeInputTarget(event.target) || isRangeInputTarget(document.activeElement)) {
+          s.bumpOsdActivity();
+          return;
+        }
         event.preventDefault();
         s.bumpOsdActivity();
         s.activateOsdButton(s.osdFocusIndex);
@@ -1514,6 +1519,10 @@ export function VideoPlayer({
             ref={reconnectNowButtonRef}
             type="button"
             className={`cinema-btn cinema-btn--secondary cinema-btn--sm cinema-focusable${bannerFocused ? " is-focused" : ""}`}
+            onFocus={() => {
+              setBannerFocused(true);
+              bumpOsdActivity();
+            }}
             onMouseEnter={() => {
               setBannerFocused(true);
               bumpOsdActivity();
@@ -1544,7 +1553,10 @@ export function VideoPlayer({
             </div>
 
             {terminalError.kind === "quality_unavailable" && (
-              <div className="cinema-terminal-card__quality">
+              <div
+                className="cinema-terminal-card__quality"
+                onFocus={() => setTerminalFocusRow("quality")}
+              >
                 <span className="cinema-terminal-card__quality-label">Switch quality</span>
                 <PillSelector
                   label="Stream quality"
@@ -1562,6 +1574,10 @@ export function VideoPlayer({
                 ref={retryButtonRef}
                 type="button"
                 className={`cinema-btn cinema-btn--primary cinema-focusable${terminalFocusRow === "actions" && terminalActionIndex === 0 ? " is-focused" : ""}`}
+                onFocus={() => {
+                  setTerminalFocusRow("actions");
+                  setTerminalActionIndex(0);
+                }}
                 onMouseEnter={() => {
                   setTerminalFocusRow("actions");
                   setTerminalActionIndex(0);
@@ -1575,6 +1591,10 @@ export function VideoPlayer({
                 ref={terminalBackButtonRef}
                 type="button"
                 className={`cinema-btn cinema-btn--secondary cinema-focusable${terminalFocusRow === "actions" && terminalActionIndex === 1 ? " is-focused" : ""}`}
+                onFocus={() => {
+                  setTerminalFocusRow("actions");
+                  setTerminalActionIndex(1);
+                }}
                 onMouseEnter={() => {
                   setTerminalFocusRow("actions");
                   setTerminalActionIndex(1);
@@ -1609,7 +1629,10 @@ export function VideoPlayer({
           qualityPickerOpen={qualityPickerOpen}
           channelStripOpen={channelStripOpen}
           focusedButtonIndex={osdFocusIndex}
-          onFocusedButtonIndexChange={setOsdFocusIndex}
+          onFocusedButtonIndexChange={(index) => {
+            setBannerFocused(false);
+            setOsdFocusIndex(index);
+          }}
           onBack={onBack}
           onTogglePlayPause={handleTogglePlayPause}
           onToggleMute={handleToggleMute}

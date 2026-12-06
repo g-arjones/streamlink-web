@@ -232,11 +232,16 @@ export function PlayerOsd({
               type="button"
               tabIndex={visible ? 0 : -1}
               className={`cinema-osd-btn cinema-focusable${isButtonFocused("home") ? " is-focused" : ""}`}
+              onFocus={() => {
+                onFocusedButtonIndexChange(indexOf("home"));
+                onUserActivity();
+              }}
               onMouseEnter={() => {
                 onFocusedButtonIndexChange(indexOf("home"));
                 onUserActivity();
               }}
               onClick={() => {
+                onFocusedButtonIndexChange(indexOf("home"));
                 onUserActivity();
                 onBack();
               }}
@@ -252,11 +257,16 @@ export function PlayerOsd({
               type="button"
               tabIndex={visible ? 0 : -1}
               className={`cinema-osd-btn cinema-focusable${isButtonFocused("play_pause") ? " is-focused" : ""}`}
+              onFocus={() => {
+                onFocusedButtonIndexChange(indexOf("play_pause"));
+                onUserActivity();
+              }}
               onMouseEnter={() => {
                 onFocusedButtonIndexChange(indexOf("play_pause"));
                 onUserActivity();
               }}
               onClick={() => {
+                onFocusedButtonIndexChange(indexOf("play_pause"));
                 onUserActivity();
                 onTogglePlayPause();
               }}
@@ -276,11 +286,16 @@ export function PlayerOsd({
               type="button"
               tabIndex={visible ? 0 : -1}
               className={`cinema-osd-btn cinema-focusable${isButtonFocused("mute") ? " is-focused" : ""}`}
+              onFocus={() => {
+                onFocusedButtonIndexChange(indexOf("mute"));
+                onUserActivity();
+              }}
               onMouseEnter={() => {
                 onFocusedButtonIndexChange(indexOf("mute"));
                 onUserActivity();
               }}
               onClick={() => {
+                onFocusedButtonIndexChange(indexOf("mute"));
                 onUserActivity();
                 onToggleMute();
               }}
@@ -305,6 +320,7 @@ export function PlayerOsd({
                   aria-label="Volume"
                   value={isMuted ? 0 : volume}
                   className="cinema-osd-volume__slider"
+                  onFocus={() => onUserActivity()}
                   onChange={(event) => {
                     onUserActivity();
                     onVolumeChange(Number(event.target.value));
@@ -320,11 +336,16 @@ export function PlayerOsd({
               type="button"
               tabIndex={visible ? 0 : -1}
               className={`cinema-osd-btn cinema-focusable${isButtonFocused("reload") ? " is-focused" : ""}`}
+              onFocus={() => {
+                onFocusedButtonIndexChange(indexOf("reload"));
+                onUserActivity();
+              }}
               onMouseEnter={() => {
                 onFocusedButtonIndexChange(indexOf("reload"));
                 onUserActivity();
               }}
               onClick={() => {
+                onFocusedButtonIndexChange(indexOf("reload"));
                 onUserActivity();
                 onReload();
               }}
@@ -343,6 +364,10 @@ export function PlayerOsd({
               tabIndex={visible ? 0 : -1}
               aria-expanded={qualityPickerOpen}
               className={`cinema-osd-btn cinema-focusable${qualityPickerOpen ? " is-active" : ""}${isButtonFocused("quality") ? " is-focused" : ""}`}
+              onFocus={() => {
+                onFocusedButtonIndexChange(indexOf("quality"));
+                onUserActivity();
+              }}
               onMouseEnter={() => {
                 onFocusedButtonIndexChange(indexOf("quality"));
                 onUserActivity();
@@ -365,6 +390,10 @@ export function PlayerOsd({
               tabIndex={visible ? 0 : -1}
               aria-label={`Playback mode: ${mode === "mpegts" ? "MPEG-TS" : "Native"}`}
               className={`cinema-osd-btn cinema-focusable${isButtonFocused("mode") ? " is-focused" : ""}`}
+              onFocus={() => {
+                onFocusedButtonIndexChange(indexOf("mode"));
+                onUserActivity();
+              }}
               onMouseEnter={() => {
                 onFocusedButtonIndexChange(indexOf("mode"));
                 onUserActivity();
@@ -388,6 +417,10 @@ export function PlayerOsd({
                 tabIndex={visible ? 0 : -1}
                 aria-expanded={channelStripOpen}
                 className={`cinema-osd-btn cinema-focusable${channelStripOpen ? " is-active" : ""}${isButtonFocused("channels") ? " is-focused" : ""}`}
+                onFocus={() => {
+                  onFocusedButtonIndexChange(indexOf("channels"));
+                  onUserActivity();
+                }}
                 onMouseEnter={() => {
                   onFocusedButtonIndexChange(indexOf("channels"));
                   onUserActivity();
@@ -411,6 +444,10 @@ export function PlayerOsd({
                 type="button"
                 tabIndex={visible ? 0 : -1}
                 className={`cinema-osd-btn cinema-focusable${isButtonFocused("fullscreen") ? " is-focused" : ""}`}
+                onFocus={() => {
+                  onFocusedButtonIndexChange(indexOf("fullscreen"));
+                  onUserActivity();
+                }}
                 onMouseEnter={() => {
                   onFocusedButtonIndexChange(indexOf("fullscreen"));
                   onUserActivity();

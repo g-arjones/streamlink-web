@@ -1396,4 +1396,117 @@ describe("VideoPlayer", () => {
     expect(css).toMatch(/\.cinema-player__scrim-top\s*\{[^}]*pointer-events:\s*none/s);
     expect(css).toMatch(/\.cinema-osd-dock\s*\{[^}]*bottom:\s*36px/s);
   });
+
+  it("synchronizes DOM Tab/focus changes with keyboard Enter across PlayerOsd, Volume slider, ChannelStrip, and Terminal Error Overlay", async () => {
+    const user = userEvent.setup();
+    const onBack = vi.fn();
+    const onSwitchStream = vi.fn();
+    const { container, unmount } = renderPlayer(runningStream, onBack, null, {
+      streams: [runningStream, favoriteTwo],
+      tvMode: false,
+      onSwitchStream,
+    });
+    const video = container.querySelector("video") as HTMLVideoElement;
+
+    // 1. Focusing Volume slider and pressing Enter must not trigger any OSD button
+    const slider = screen.getByRole("slider", { name: /volume/i });
+    act(() => {
+      slider.focus();
+    });
+    expect(slider).toHaveFocus();
+    fireEvent.keyDown(slider, { key: "Enter", code: "Enter", keyCode: 13 });
+    expect(onBack).not.toHaveBeenCalled();
+    expect(HTMLMediaElement.prototype.pause).not.toHaveBeenCalled();
+    expect(video.muted).toBe(false);
+
+    // 2. Tabbing/focusing Mute button syncs osdFocusIndex so Enter activates Mute (not Pause)
+    const muteBtn = screen.getByRole("button", { name: /^mute$/i });
+    act(() => {
+      muteBtn.focus();
+    });
+    expect(muteBtn).toHaveClass("is-focused");
+    fireEvent.keyDown(muteBtn, { key: "Enter", code: "Enter", keyCode: 13 });
+    expect(video.muted).toBe(true);
+    expect(HTMLMediaElement.prototype.pause).not.toHaveBeenCalled();
+
+    // 3. Clicking Reload updates osdFocusIndex and triggers reconnect
+    const reloadBtn = screen.getByRole("button", { name: /^reload$/i });
+    await user.click(reloadBtn);
+    expect(reloadBtn).toHaveClass("is-focused");
+    expect(createPlayerMock).toHaveBeenCalledTimes(2);
+
+    // 4. Tabbing/focusing second card in ChannelStrip syncs focusedIndex and Enter switches stream
+    fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
+    const strip = screen.getByRole("region", { name: /quick-switch channels/i });
+    const channelTwoBtn = within(strip).getByRole("button", { name: /channel two/i });
+    act(() => {
+      channelTwoBtn.focus();
+    });
+    expect(channelTwoBtn).toHaveClass("is-focused");
+    fireEvent.keyDown(channelTwoBtn, { key: "Enter", code: "Enter", keyCode: 13 });
+    expect(onSwitchStream).toHaveBeenCalledWith("s2");
+
+    // 5. Terminal Error Overlay (422): focusing Back to Home syncs row/index, and focusing a quality pill re-activates pills
+    act(() => {
+      const errorCbs = listeners.get("error") ?? [];
+      errorCbs[errorCbs.length - 1]("NetworkError", "HttpStatusCodeInvalid", {
+        code: 422,
+        msg: "Unprocessable Content",
+      });
+    });
+
+    const backToHomeBtn = screen.getByRole("button", { name: /back to home/i });
+    act(() => {
+      backToHomeBtn.focus();
+    });
+    expect(backToHomeBtn).toHaveClass("is-focused");
+
+    const qualityGroup = screen.getByRole("group", { name: /stream quality/i });
+    const pill720 = within(qualityGroup).getByRole("button", { name: "720p60" });
+    expect(pill720).not.toHaveClass("is-focused");
+
+    act(() => {
+      pill720.focus();
+    });
+    expect(pill720).toHaveClass("is-focused");
+    expect(backToHomeBtn).not.toHaveClass("is-focused");
+
+    fireEvent.keyDown(pill720, { key: "Enter", code: "Enter", keyCode: 13 });
+    expect(createPlayerMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({ url: "/streams/s1/stream.ts?quality=720p60" }),
+      expect.any(Object),
+    );
+    unmount();
+  });
+
+  it("resets bannerFocused and restores Main OSD focus when stream auto-recovers while Reconnect now is focused", () => {
+    vi.useFakeTimers();
+    const { container } = renderPlayer();
+    const video = container.querySelector("video") as HTMLVideoElement;
+
+    act(() => {
+      const cbs = listeners.get("loading_complete") ?? [];
+      cbs[cbs.length - 1]();
+    });
+
+    const reconnectBtn = screen.getByRole("button", { name: /reconnect now/i });
+    act(() => {
+      fireEvent.keyDown(window, { key: "ArrowUp", code: "ArrowUp", keyCode: 38 });
+    });
+    expect(reconnectBtn).toHaveFocus();
+    expect(reconnectBtn).toHaveClass("is-focused");
+
+    // Auto-recovery triggers playing -> banner disappears and Main OSD Pause button regains focus
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    act(() => {
+      fireEvent(video, new Event("playing"));
+    });
+
+    expect(screen.queryByRole("button", { name: /reconnect now/i })).not.toBeInTheDocument();
+    const pauseBtn = screen.getByRole("button", { name: /^pause$/i });
+    expect(pauseBtn).toHaveFocus();
+    expect(pauseBtn).toHaveClass("is-focused");
+  });
 });

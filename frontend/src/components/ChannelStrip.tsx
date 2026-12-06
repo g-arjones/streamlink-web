@@ -222,6 +222,10 @@ export function ChannelStrip({
               style={cardStyle}
               aria-current={isCurrent ? "true" : undefined}
               className={`cinema-channel-card cinema-focusable${isCurrent ? " is-current" : ""}${isFocused ? " is-focused" : ""}`}
+              onFocus={() => {
+                setFocusedIndex(index);
+                onUserActivity?.();
+              }}
               onMouseEnter={() => {
                 setFocusedIndex(index);
                 onUserActivity?.();

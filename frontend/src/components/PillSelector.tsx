@@ -209,6 +209,15 @@ export function PillSelector({
             disabled={disabled}
             aria-pressed={isSelected}
             className={`cinema-pill cinema-focusable${isSelected ? " is-selected" : ""}${isFocused ? " is-focused" : ""}`}
+            onFocus={() => {
+              if (disabled) {
+                return;
+              }
+              if (!isControlled) {
+                setInternalIndex(index);
+              }
+              onFocusIndex?.(index);
+            }}
             onClick={() => {
               if (disabled) {
                 return;
