@@ -17,6 +17,7 @@ const existingFavorite: StreamView = {
   viewer_count: 0,
   stream_url: "/streams/fav-1/stream.ts",
   player_mode: "mpegts",
+  is_offline: false,
   last_metadata: {
     plugin: "twitch",
     id: null,

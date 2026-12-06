@@ -31,7 +31,7 @@ import { ConfirmDialog } from "./ConfirmDialog";
 import { FavoriteModal } from "./FavoriteModal";
 import { ModeToggle } from "./ModeToggle";
 import { PillSelector } from "./PillSelector";
-import { buildQualityOptions, getErrorMessage } from "./streamHelpers";
+import { buildQualityOptions, getErrorMessage, getProbeErrorMessage } from "./streamHelpers";
 
 export interface TvHomeProps {
   streams: StreamView[];
@@ -284,7 +284,11 @@ export function TvHome({
       try {
         await task();
       } catch (err) {
-        setActionError(getErrorMessage(err, fallbackError));
+        setActionError(
+          action === "probe"
+            ? getProbeErrorMessage(err, fallbackError)
+            : getErrorMessage(err, fallbackError),
+        );
       } finally {
         setBusyAction(null);
       }
@@ -581,19 +585,21 @@ export function TvHome({
     modalOverlayOpenRef.current = modalOverlayOpen;
   }, [modalOverlayOpen]);
 
-  // Close inline Quality pills whenever the spotlighted stream changes or clears.
+  // Close inline Quality pills and clear transient errors whenever the spotlighted stream changes or clears.
   useEffect(() => {
     setQualityPickerOpen(false);
+    setActionError(null);
   }, [spotlightedStreamId]);
 
-  // Recover DOM focus if a keyed stream card at the current (zone, index) was swapped out.
+  // Recover DOM focus if a keyed stream card at the current (zone, index) was swapped out
+  // or a focused hero action button re-enables after completing a busy mutation.
   useEffect(() => {
     if (!isZoneFocusEnabled) {
       return;
     }
     const el = localElementsRef.current.get(`${activeZone}\0${activeIndex}`) ?? null;
     focusDomElement(el);
-  }, [isZoneFocusEnabled, activeZone, activeIndex, streams]);
+  }, [isZoneFocusEnabled, activeZone, activeIndex, streams, busyAction]);
 
   // Close inline quality pills on ArrowUp/ArrowDown and return focus to Quality button.
   useEffect(() => {
@@ -673,6 +679,9 @@ export function TvHome({
     },
     onMouseEnter: () => focusHeroButton(index),
   });
+
+  const displayedError =
+    actionError ?? (spotlightedStream?.is_offline ? "Stream is offline" : null);
 
   return (
     <div
@@ -830,6 +839,7 @@ export function TvHome({
                   <button
                     {...heroFocusProps(2)}
                     type="button"
+                    disabled={busyAction === "probe"}
                     aria-busy={busyAction === "probe"}
                     className={`cinema-btn cinema-btn--secondary cinema-focusable${isFocused("hero-actions", 2) ? " is-focused" : ""}`}
                     onClick={() => {
@@ -951,10 +961,10 @@ export function TvHome({
         )}
       </section>
 
-      {actionError && (
+      {displayedError && (
         <div role="alert" className="cinema-alert cinema-alert--error tv-home__error">
           <AlertCircle size={18} aria-hidden="true" />
-          <span>{actionError}</span>
+          <span>{displayedError}</span>
         </div>
       )}
 

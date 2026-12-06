@@ -17,6 +17,7 @@ const favWatching: StreamView = {
   viewer_count: 2,
   stream_url: "/streams/f1/stream.ts",
   player_mode: "mpegts",
+  is_offline: false,
   last_metadata: {
     plugin: "twitch",
     id: null,
@@ -38,6 +39,7 @@ const favIdle: StreamView = {
   viewer_count: 0,
   stream_url: "/streams/f2/stream.ts",
   player_mode: "mpegts",
+  is_offline: false,
   last_metadata: {
     plugin: "kick",
     id: null,

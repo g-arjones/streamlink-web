@@ -17,6 +17,7 @@ const favKick: StreamView = {
   viewer_count: 1,
   stream_url: "/streams/f1/stream.ts",
   player_mode: "mpegts",
+  is_offline: false,
   last_metadata: {
     plugin: "kick",
     id: "k1",
@@ -38,6 +39,7 @@ const favTwitch: StreamView = {
   viewer_count: 3,
   stream_url: "/streams/f2/stream.ts",
   player_mode: "mpegts",
+  is_offline: false,
   last_metadata: {
     plugin: "twitch",
     id: "t1",
@@ -59,6 +61,7 @@ const quickPlayOne: StreamView = {
   viewer_count: 2,
   stream_url: "/streams/q1/stream.ts",
   player_mode: "mpegts",
+  is_offline: false,
   last_metadata: {
     plugin: "twitch",
     id: "qp1",
@@ -80,6 +83,7 @@ const quickPlayTwo: StreamView = {
   viewer_count: 0,
   stream_url: "/streams/q2/stream.ts",
   player_mode: "mpegts",
+  is_offline: false,
   last_metadata: {
     plugin: "worldsurfleague",
     id: "qp2",
@@ -566,6 +570,7 @@ describe("TvHome", () => {
       viewer_count: 0,
       stream_url: "/streams/f-new/stream.ts",
       player_mode: "mpegts",
+      is_offline: false,
       last_metadata: {
         plugin: "youtube",
         id: "yt1",
@@ -909,5 +914,114 @@ describe("TvHome", () => {
     expect(body?.querySelector(".tv-card__top .tv-card__platform")?.textContent).toBe("KICK");
     expect(body?.querySelector(".tv-card__top .tv-card__quality")?.textContent).toBe("1080p60");
     expect(body?.querySelector(".tv-card__name")?.textContent).toBe("Gaules (Kick)");
+  });
+
+  it("disables hero Refresh while probing and restores focus to Refresh when done", async () => {
+    let resolveProbe!: (stream: StreamView) => void;
+    vi.mocked(api.probeStream).mockImplementationOnce(
+      () =>
+        new Promise<StreamView>((resolve) => {
+          resolveProbe = resolve;
+        }),
+    );
+
+    render(
+      <TvHome
+        streams={[favKick]}
+        connected={true}
+        lanUrls={[]}
+        tvMode={true}
+        onToggleTvMode={vi.fn()}
+        onWatch={vi.fn()}
+      />,
+    );
+
+    // Move to hero-actions -> Refresh (index 2)
+    fireEvent.keyDown(window, { key: "ArrowUp", code: "ArrowUp", keyCode: 38 });
+    fireEvent.keyDown(window, { key: "ArrowRight", code: "ArrowRight", keyCode: 39 });
+    fireEvent.keyDown(window, { key: "ArrowRight", code: "ArrowRight", keyCode: 39 });
+    const refreshBtn = screen.getByRole("button", { name: /^refresh$/i });
+    expect(refreshBtn).toHaveFocus();
+    expect(refreshBtn).not.toBeDisabled();
+
+    fireEvent.keyDown(window, { key: "Enter", code: "Enter", keyCode: 13 });
+    expect(api.probeStream).toHaveBeenCalledWith("f1");
+    expect(refreshBtn).toBeDisabled();
+    expect(refreshBtn).toHaveAttribute("aria-busy", "true");
+
+    await act(async () => {
+      resolveProbe(favKick);
+    });
+
+    await waitFor(() => expect(refreshBtn).not.toBeDisabled());
+    expect(refreshBtn).toHaveFocus();
+  });
+
+  it("shows concise offline banner only when an offline stream is spotlighted and adds no offline badge on TV favorite cards", () => {
+    const offlineKick: StreamView = { ...favKick, is_offline: true };
+    const onlineTwitch: StreamView = { ...favTwitch, is_offline: false };
+
+    const { rerender } = render(
+      <TvHome
+        streams={[offlineKick, onlineTwitch]}
+        connected={true}
+        lanUrls={[]}
+        tvMode={true}
+        onToggleTvMode={vi.fn()}
+        onWatch={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByRole("alert")).toHaveTextContent("Stream is offline");
+    const favKickCard = screen.getByRole("button", { name: /gaules \(kick\)/i });
+    expect(favKickCard).not.toHaveTextContent(/offline/i);
+
+    // Switch spotlight to online stream -> banner disappears
+    fireEvent.keyDown(window, { key: "ArrowRight", code: "ArrowRight", keyCode: 39 });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    // Switch back to offline stream -> banner reappears
+    fireEvent.keyDown(window, { key: "ArrowLeft", code: "ArrowLeft", keyCode: 37 });
+    expect(screen.getByRole("alert")).toHaveTextContent("Stream is offline");
+
+    // Stream comes back online via WS -> banner clears
+    rerender(
+      <TvHome
+        streams={[{ ...favKick, is_offline: false }, onlineTwitch]}
+        connected={true}
+        lanUrls={[]}
+        tvMode={true}
+        onToggleTvMode={vi.fn()}
+        onWatch={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("clears transient non-offline actionError when switching spotlighted stream", async () => {
+    vi.mocked(api.probeStream).mockRejectedValueOnce(new Error("Probe timed out"));
+
+    render(
+      <TvHome
+        streams={[favKick, favTwitch]}
+        connected={true}
+        lanUrls={[]}
+        tvMode={true}
+        onToggleTvMode={vi.fn()}
+        onWatch={vi.fn()}
+      />,
+    );
+
+    fireEvent.keyDown(window, { key: "ArrowUp", code: "ArrowUp", keyCode: 38 });
+    fireEvent.keyDown(window, { key: "ArrowRight", code: "ArrowRight", keyCode: 39 });
+    fireEvent.keyDown(window, { key: "ArrowRight", code: "ArrowRight", keyCode: 39 });
+    fireEvent.keyDown(window, { key: "Enter", code: "Enter", keyCode: 13 });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Probe timed out");
+
+    // Move back to favorites rail and switch to favTwitch -> transient error clears
+    fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
+    fireEvent.keyDown(window, { key: "ArrowRight", code: "ArrowRight", keyCode: 39 });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });

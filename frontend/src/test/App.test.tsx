@@ -48,6 +48,7 @@ const runningStream: StreamView = {
   viewer_count: 1,
   stream_url: "/streams/s1/stream.ts",
   player_mode: "mpegts",
+  is_offline: false,
   last_metadata: {
     plugin: "twitch",
     id: null,
@@ -69,6 +70,7 @@ const secondStream: StreamView = {
   viewer_count: 0,
   stream_url: "/streams/s2/stream.ts",
   player_mode: "mpegts",
+  is_offline: false,
   last_metadata: {
     plugin: "kick",
     id: null,
@@ -90,6 +92,7 @@ const quickPlayArrivalStream: StreamView = {
   viewer_count: 0,
   stream_url: "/streams/qp1/stream.ts",
   player_mode: "mpegts",
+  is_offline: false,
   last_metadata: null,
 };
 
@@ -432,6 +435,7 @@ describe("App routing and state wiring", () => {
       viewer_count: 0,
       stream_url: "/streams/qp-race/stream.ts",
       player_mode: "mpegts",
+      is_offline: false,
       last_metadata: null,
     };
     vi.mocked(api.quickPlay).mockResolvedValue(quickPlayStream);
