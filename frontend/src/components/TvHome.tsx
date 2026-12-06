@@ -990,20 +990,20 @@ export function TvHome({
                 }}
                 onMouseEnter={() => focusRailItem("favorites-rail", index, stream.id)}
               >
-                <div>
-                  <div className="tv-card__stripe" aria-hidden="true" />
-                  <div className="tv-card__top">
+                <span className="tv-card__body">
+                  <span className="tv-card__stripe" aria-hidden="true" />
+                  <span className="tv-card__top">
                     <span className="tv-card__platform">{cardTheme.label}</span>
                     <span className="tv-card__quality">{stream.quality}</span>
-                  </div>
-                  <div className="tv-card__name">{stream.name}</div>
-                </div>
-                <div className="tv-card__footer">
+                  </span>
+                  <span className="tv-card__name">{stream.name}</span>
+                </span>
+                <span className="tv-card__footer">
                   <span className={`tv-card__viewers${stream.viewer_count > 0 ? " is-live" : ""}`}>
                     <Users size={14} aria-hidden="true" />
                     <span>{stream.viewer_count} watching</span>
                   </span>
-                </div>
+                </span>
               </button>
             );
           })}

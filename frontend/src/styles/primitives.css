@@ -206,6 +206,7 @@
 }
 
 .cinema-modal {
+  --focus-ring-gap-color: #0e121c;
   width: 100%;
   max-width: 600px;
   margin: auto;
@@ -413,6 +414,7 @@
 }
 
 .cinema-toast {
+  --focus-ring-gap-color: #0e121c;
   pointer-events: auto;
   display: flex;
   align-items: center;
@@ -440,6 +442,7 @@
 }
 
 .cinema-toast--error {
+  --focus-ring-gap-color: #2d0e14;
   border-color: rgba(248, 113, 113, 0.65);
   background-color: rgba(45, 14, 20, 0.94);
 }

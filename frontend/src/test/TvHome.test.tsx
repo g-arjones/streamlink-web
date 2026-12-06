@@ -890,4 +890,24 @@ describe("TvHome", () => {
     });
     expect(screen.queryByRole("group", { name: /^quality$/i })).not.toBeInTheDocument();
   });
+
+  it("renders favorite card header and title inside a full-width .tv-card__body wrapper for Chrome 68 button alignment", () => {
+    render(
+      <TvHome
+        streams={[favKick]}
+        connected={true}
+        lanUrls={[]}
+        tvMode={true}
+        onToggleTvMode={vi.fn()}
+        onWatch={vi.fn()}
+      />,
+    );
+
+    const favKickCard = screen.getByRole("button", { name: /gaules \(kick\)/i });
+    const body = favKickCard.querySelector(".tv-card__body");
+    expect(body).not.toBeNull();
+    expect(body?.querySelector(".tv-card__top .tv-card__platform")?.textContent).toBe("KICK");
+    expect(body?.querySelector(".tv-card__top .tv-card__quality")?.textContent).toBe("1080p60");
+    expect(body?.querySelector(".tv-card__name")?.textContent).toBe("Gaules (Kick)");
+  });
 });

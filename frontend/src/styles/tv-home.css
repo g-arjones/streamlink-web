@@ -200,6 +200,10 @@
   margin-right: 12px;
 }
 
+.tv-qp-card > svg {
+  flex-shrink: 0;
+}
+
 .tv-qp-card__name {
   display: block;
   font-size: 18px;
@@ -409,9 +413,11 @@
 
 .tv-card {
   flex: 0 0 264px;
+  width: 264px;
   min-height: 126px;
   display: flex;
   flex-direction: column;
+  align-items: stretch;
   justify-content: space-between;
   margin-right: 18px;
   padding: 14px 16px;
@@ -427,7 +433,14 @@
   margin-right: 0;
 }
 
+.tv-card__body {
+  display: block;
+  width: 100%;
+  min-width: 0;
+}
+
 .tv-card__stripe {
+  display: block;
   width: 44px;
   height: 4px;
   border-radius: var(--radius-pill, 9999px);
@@ -450,10 +463,15 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  width: 100%;
   margin-bottom: 6px;
 }
 
 .tv-card__platform {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 15px;
   font-weight: 800;
   letter-spacing: 0.05em;
@@ -461,12 +479,17 @@
 }
 
 .tv-card__quality {
+  flex-shrink: 0;
+  margin-left: 8px;
+  white-space: nowrap;
   font-size: 15px;
   font-weight: 600;
   color: var(--text-secondary, rgba(244, 247, 251, 0.72));
 }
 
 .tv-card__name {
+  display: block;
+  width: 100%;
   font-size: 19px;
   font-weight: 700;
   line-height: 1.2;
@@ -479,6 +502,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  width: 100%;
   margin-top: 10px;
   font-size: 15px;
   color: var(--text-secondary, rgba(244, 247, 251, 0.72));
@@ -500,6 +524,7 @@
 
 .tv-card--add {
   flex: 0 0 220px;
+  width: 220px;
   align-items: center;
   justify-content: center;
   border-style: dashed;
@@ -543,12 +568,14 @@
 
   .tv-card {
     flex: 0 0 236px;
+    width: 236px;
     min-height: 112px;
     padding: 12px 14px;
   }
 
   .tv-card--add {
     flex: 0 0 204px;
+    width: 204px;
   }
 
   .tv-card__name {
