@@ -1,6 +1,7 @@
 import "../styles/primitives.css";
 import { useEffect, useId, useRef, useState } from "react";
 import { normalizeRemoteKey } from "../navigation/remoteKeys";
+import { useModalBackHistory } from "../navigation/useModalBackHistory";
 
 export interface ConfirmDialogProps {
   opened: boolean;
@@ -37,6 +38,12 @@ export function ConfirmDialog({
   const confirmButtonRef = useRef<HTMLButtonElement | null>(null);
   const previousActiveRef = useRef<HTMLElement | null>(null);
   const wasOpenedRef = useRef(false);
+
+  const { notifyHardwareBackKeyClose } = useModalBackHistory({
+    opened,
+    canClose: !busy,
+    onClose: onCancel,
+  });
 
   const latestRef = useRef({ focusedAction, busy, onConfirm, onCancel });
   latestRef.current = { focusedAction, busy, onConfirm, onCancel };
@@ -139,6 +146,10 @@ export function ConfirmDialog({
       if (action === "back") {
         event.preventDefault();
         if (!isBusy) {
+          const isEscape = event.key === "Escape" || event.key === "Esc" || event.keyCode === 27;
+          if (!isEscape) {
+            notifyHardwareBackKeyClose();
+          }
           cancelCallback();
         }
         return;
@@ -161,7 +172,7 @@ export function ConfirmDialog({
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [opened]);
+  }, [opened, notifyHardwareBackKeyClose]);
 
   if (!opened) {
     return null;

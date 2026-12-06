@@ -322,4 +322,18 @@ describe("FavoriteModal", () => {
     expect(saveBtn).toHaveFocus();
     expect(scrollSpy.mock.instances).toContain(saveBtn);
   });
+
+  it("closes on browser/TV remote Back popstate without navigating away from the current URL", () => {
+    const onClose = vi.fn();
+    window.history.replaceState(null, "", "/");
+
+    render(<FavoriteModal opened={true} onClose={onClose} tvMode={true} />);
+    expect(window.history.state).toEqual(
+      expect.objectContaining({ __cinemaModal: expect.any(String) }),
+    );
+
+    window.dispatchEvent(new PopStateEvent("popstate", { state: null }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(window.location.pathname).toBe("/");
+  });
 });

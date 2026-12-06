@@ -377,6 +377,11 @@
   max-width: 100%;
 }
 
+.cinema-meta-strip > .cinema-meta-title {
+  flex-basis: 100%;
+  margin-top: 8px;
+}
+
 /* Inline Alert */
 .cinema-alert {
   display: flex;

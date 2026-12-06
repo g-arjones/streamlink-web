@@ -160,5 +160,10 @@ describe("Chrome 68 CSS compatibility audit", () => {
       bannerDecls.position ?? "",
       "video-player.css .cinema-reconnect-banner must be positioned in normal flow relative to controls, not fixed/absolute",
     ).not.toMatch(/^(fixed|absolute)$/);
+
+    const primitivesRoot = parseStylesheet("primitives.css");
+    const metaTitleDecls = getRuleDecls(primitivesRoot, ".cinema-meta-strip > .cinema-meta-title");
+    expect(metaTitleDecls["flex-basis"]).toBe("100%");
+    expect(metaTitleDecls["margin-top"]).toBeTruthy();
   });
 });

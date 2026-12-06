@@ -241,6 +241,39 @@ describe("ConfirmDialog", () => {
     expect(onCancel).toHaveBeenCalledTimes(1);
     expect(onConfirm).toHaveBeenCalledTimes(1);
   });
+
+  it("closes on browser/TV remote Back popstate when idle and stays open while busy", () => {
+    const onCancel = vi.fn();
+    window.history.replaceState(null, "", "/");
+
+    const { rerender } = render(
+      <ConfirmDialog
+        opened={true}
+        title="Delete Favorite"
+        message='Delete "Channel One"?'
+        busy={true}
+        onConfirm={vi.fn()}
+        onCancel={onCancel}
+      />,
+    );
+
+    window.dispatchEvent(new PopStateEvent("popstate", { state: null }));
+    expect(onCancel).not.toHaveBeenCalled();
+
+    rerender(
+      <ConfirmDialog
+        opened={true}
+        title="Delete Favorite"
+        message='Delete "Channel One"?'
+        busy={false}
+        onConfirm={vi.fn()}
+        onCancel={onCancel}
+      />,
+    );
+
+    window.dispatchEvent(new PopStateEvent("popstate", { state: null }));
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("ToastContainer", () => {
