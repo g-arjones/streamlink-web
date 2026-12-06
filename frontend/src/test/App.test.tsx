@@ -90,7 +90,7 @@ describe("App routing and state wiring", () => {
     expect(window.location.pathname).toBe("/watch/s1");
     expect(screen.getByTestId("player-controls")).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: /back/i }));
+    await user.click(screen.getByRole("button", { name: /^home$/i }));
     expect(window.location.pathname).toBe("/");
     expect(screen.getByText(/favorites/i)).toBeInTheDocument();
 
@@ -155,20 +155,20 @@ describe("App routing and state wiring", () => {
     renderApp();
 
     expect(screen.getByTestId("player-controls")).toBeInTheDocument();
-    expect(screen.getByRole("textbox", { name: /stream quality/i })).toHaveValue("720p60");
+    expect(screen.getByRole("button", { name: /quality/i })).toHaveTextContent("720p60");
     expect(createPlayerMock).toHaveBeenCalledWith(
       expect.objectContaining({ url: "/streams/s1/stream.ts?quality=720p60" }),
       expect.any(Object),
     );
 
-    await user.click(screen.getByRole("button", { name: /^back$/i }));
+    await user.click(screen.getByRole("button", { name: /^home$/i }));
     expect(window.location.pathname).toBe("/");
     expect(window.location.search).toBe("");
     expect(screen.getByText(/favorites/i)).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /^watch$/i }));
     expect(window.location.pathname).toBe("/watch/s1");
-    expect(screen.getByRole("textbox", { name: /stream quality/i })).toHaveValue("1080p60");
+    expect(screen.getByRole("button", { name: /quality/i })).toHaveTextContent("1080p60");
   });
 
   it("navigates directly to /watch/:id and renders VideoPlayer after Quick Play without waiting for WS stream_updated", async () => {

@@ -1,29 +1,23 @@
-import {
-  Alert,
-  Box,
-  Button,
-  Group,
-  Loader,
-  Paper,
-  Select,
-  Stack,
-  Text,
-  Title,
-} from "@mantine/core";
-import {
-  AlertCircle,
-  ArrowLeft,
-  Eye,
-  EyeOff,
-  Maximize,
-  Minimize,
-  RotateCw,
-  Volume2,
-} from "lucide-react";
+import "../styles/primitives.css";
+import "../styles/video-player.css";
+import { AlertCircle, ArrowLeft, Loader2, RotateCw, Volume2 } from "lucide-react";
 import mpegts from "mpegts.js";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type JSX,
+} from "react";
 import { probeStream } from "../api/client";
 import type { StreamView } from "../api/types";
+import { isTextInputTarget, normalizeRemoteKey } from "../navigation/remoteKeys";
+import { resolvePlatformTheme } from "../theme/platformTheme";
+import { orderChannels } from "./ChannelStrip";
+import { PillSelector } from "./PillSelector";
+import { PlayerOsd, buildOsdButtonOrder } from "./PlayerOsd";
 import {
   ACTIVE_STALL_TIMEOUT_MS,
   HEALTHY_PLAYBACK_RESET_MS,
@@ -41,8 +35,12 @@ import { buildQualityOptions } from "./streamHelpers";
 
 type PlayerModeOption = "mpegts" | "native";
 type MpegtsPlayer = ReturnType<typeof mpegts.createPlayer>;
+type TerminalFocusRow = "quality" | "actions";
 
-interface PlaybackStats {
+const OSD_AUTO_HIDE_MS = 5000;
+const DEFAULT_OSD_FOCUS_INDEX = 1; // Pause / Play
+
+export interface PlaybackStats {
   width: number;
   height: number;
   bufferedSeconds: number | null;
@@ -56,14 +54,12 @@ interface ReconnectState {
 
 export interface VideoPlayerProps {
   stream: StreamView;
+  streams?: StreamView[];
   initialQuality?: string | null;
+  tvMode?: boolean;
   onBack: () => void;
+  onSwitchStream?: (streamId: string) => void;
 }
-
-const MODE_OPTIONS = [
-  { value: "mpegts", label: "MPEG-TS" },
-  { value: "native", label: "Native" },
-];
 
 function getBufferedAhead(video: HTMLVideoElement): number | null {
   const { buffered, currentTime } = video;
@@ -108,6 +104,10 @@ function isInteractiveTarget(target: EventTarget | null): boolean {
   );
 }
 
+function isRangeInputTarget(target: EventTarget | null): boolean {
+  return target instanceof HTMLInputElement && target.type.toLowerCase() === "range";
+}
+
 function destroyMpegtsPlayer(player: MpegtsPlayer): void {
   try {
     player.pause();
@@ -131,11 +131,21 @@ function destroyMpegtsPlayer(player: MpegtsPlayer): void {
   }
 }
 
-export function VideoPlayer({ stream, initialQuality, onBack }: VideoPlayerProps) {
+export function VideoPlayer({
+  stream,
+  streams = [],
+  initialQuality,
+  tvMode = false,
+  onBack,
+  onSwitchStream,
+}: VideoPlayerProps): JSX.Element {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const unmuteButtonRef = useRef<HTMLButtonElement | null>(null);
-  const dropdownOpenRef = useRef<Set<string>>(new Set());
+  const reconnectNowButtonRef = useRef<HTMLButtonElement | null>(null);
+  const retryButtonRef = useRef<HTMLButtonElement | null>(null);
+  const terminalBackButtonRef = useRef<HTMLButtonElement | null>(null);
+
   const reconnectAttemptRef = useRef(0);
   const reconnectTimerRef = useRef<number | null>(null);
   const sessionDeadRef = useRef(false);
@@ -143,6 +153,7 @@ export function VideoPlayer({ stream, initialQuality, onBack }: VideoPlayerProps
   const nativeProbedRef = useRef(false);
   const streamQualityRef = useRef(stream.quality);
   streamQualityRef.current = stream.quality;
+  const lastMouseMoveAtRef = useRef(0);
 
   const [selectedQuality, setSelectedQuality] = useState<string>(
     () => initialQuality?.trim() || stream.quality.trim() || "best",
@@ -151,12 +162,23 @@ export function VideoPlayer({ stream, initialQuality, onBack }: VideoPlayerProps
   const [mode, setMode] = useState<PlayerModeOption>(
     stream.player_mode === "native" ? "native" : "mpegts",
   );
-  const [controlsVisible, setControlsVisible] = useState(true);
+  const [osdVisible, setOsdVisible] = useState(true);
+  const [qualityPickerOpen, setQualityPickerOpen] = useState(false);
+  const [channelStripOpen, setChannelStripOpen] = useState(false);
+  const [osdFocusIndex, setOsdFocusIndex] = useState(DEFAULT_OSD_FOCUS_INDEX);
+  const [bannerFocused, setBannerFocused] = useState(false);
+  const [osdActivityTick, setOsdActivityTick] = useState(0);
+
+  const [isPaused, setIsPaused] = useState(false);
+  const [isMuted, setIsMuted] = useState(false);
+  const [volume, setVolume] = useState(1);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [needsUnmute, setNeedsUnmute] = useState(false);
   const [playerError, setPlayerError] = useState<string | null>(null);
   const [reconnectState, setReconnectState] = useState<ReconnectState | null>(null);
   const [terminalError, setTerminalError] = useState<TerminalPlayerError | null>(null);
+  const [terminalFocusRow, setTerminalFocusRow] = useState<TerminalFocusRow>("actions");
+  const [terminalActionIndex, setTerminalActionIndex] = useState<0 | 1>(0);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [stats, setStats] = useState<PlaybackStats>({
     width: 0,
@@ -164,6 +186,37 @@ export function VideoPlayer({ stream, initialQuality, onBack }: VideoPlayerProps
     bufferedSeconds: null,
     speedKbps: null,
   });
+
+  const theme = useMemo(() => resolvePlatformTheme(stream), [stream]);
+  const playerStyle = useMemo(
+    () =>
+      ({
+        "--player-accent": theme.accent,
+        "--player-contrast": theme.accentContrast,
+        "--player-glow": theme.glowTint,
+      }) as CSSProperties,
+    [theme],
+  );
+
+  const orderedChannels = useMemo(() => {
+    if (streams.length === 0) {
+      return [stream];
+    }
+    const ordered = orderChannels(streams);
+    return ordered.some((candidate) => candidate.id === stream.id) ? ordered : [stream, ...ordered];
+  }, [streams, stream]);
+
+  const canSwitchChannels = orderedChannels.length > 1;
+  const canFullscreen =
+    (typeof document !== "undefined" && Boolean(document.fullscreenEnabled)) || !tvMode;
+  const osdButtonOrder = useMemo(
+    () => buildOsdButtonOrder(canSwitchChannels, canFullscreen),
+    [canSwitchChannels, canFullscreen],
+  );
+
+  const bumpOsdActivity = useCallback(() => {
+    setOsdActivityTick((tick) => tick + 1);
+  }, []);
 
   const clearReconnectTimer = useCallback(() => {
     if (reconnectTimerRef.current !== null) {
@@ -182,20 +235,14 @@ export function VideoPlayer({ stream, initialQuality, onBack }: VideoPlayerProps
     setPlayerError(null);
     setReconnectState(null);
     setTerminalError(null);
+    setBannerFocused(false);
   }, [clearReconnectTimer]);
 
   const triggerImmediateReconnect = useCallback(() => {
     resetRecoveryState();
+    setIsPaused(false);
     setReloadNonce((n) => n + 1);
   }, [resetRecoveryState]);
-
-  const setDropdownOpen = useCallback((id: string, open: boolean) => {
-    if (open) {
-      dropdownOpenRef.current.add(id);
-    } else {
-      dropdownOpenRef.current.delete(id);
-    }
-  }, []);
 
   const prevRouteRef = useRef({
     streamId: stream.id,
@@ -220,19 +267,111 @@ export function VideoPlayer({ stream, initialQuality, onBack }: VideoPlayerProps
     setProbedQualities(null);
   }, [stream.id, stream.last_metadata?.probed_at]);
 
+  // Reset OSD/drawer state if stream changes in-place without unmounting.
+  useEffect(() => {
+    setOsdVisible(true);
+    setQualityPickerOpen(false);
+    setChannelStripOpen(false);
+    setOsdFocusIndex(DEFAULT_OSD_FOCUS_INDEX);
+    setBannerFocused(false);
+    setIsPaused(false);
+    bumpOsdActivity();
+  }, [stream.id, bumpOsdActivity]);
+
   useEffect(() => {
     resetRecoveryState();
   }, [stream.id, stream.stream_url, stream.pipeline, selectedQuality, mode, resetRecoveryState]);
 
+  // Reset sub-drawers when OSD hides or terminal error takes over.
   useEffect(() => {
-    if (!controlsVisible || terminalError !== null) {
-      dropdownOpenRef.current.delete("quality");
-      dropdownOpenRef.current.delete("mode");
+    if (!osdVisible || terminalError !== null) {
+      setQualityPickerOpen(false);
+      setChannelStripOpen(false);
+      setBannerFocused(false);
     }
-    if (terminalError?.kind !== "quality_unavailable") {
-      dropdownOpenRef.current.delete("terminal-quality");
+  }, [osdVisible, terminalError]);
+
+  // If the channel list shrinks to 1 over WebSocket, close any open Channel Strip.
+  useEffect(() => {
+    if (!canSwitchChannels && channelStripOpen) {
+      setChannelStripOpen(false);
     }
-  }, [controlsVisible, terminalError]);
+  }, [canSwitchChannels, channelStripOpen]);
+
+  // Keep focused button index clamped if optional buttons appear/disappear.
+  useEffect(() => {
+    setOsdFocusIndex((prev) => Math.max(0, Math.min(prev, osdButtonOrder.length - 1)));
+  }, [osdButtonOrder.length]);
+
+  // Clear DOM focus out of hidden OSD controls so Enter/Space never click hidden buttons.
+  useEffect(() => {
+    if (!osdVisible && terminalError === null && !needsUnmute) {
+      const container = containerRef.current;
+      const activeEl = document.activeElement;
+      if (container && activeEl instanceof HTMLElement && activeEl !== container) {
+        activeEl.blur();
+      }
+    }
+  }, [osdVisible, terminalError, needsUnmute]);
+
+  // Auto-hide OSD after 5s of active unpaused playback without open drawers/overlays.
+  const hasReconnectBanner = Boolean(playerError || reconnectState);
+  const shouldPinOsd =
+    terminalError !== null ||
+    isPaused ||
+    qualityPickerOpen ||
+    channelStripOpen ||
+    needsUnmute ||
+    hasReconnectBanner;
+
+  useEffect(() => {
+    if (!osdVisible || shouldPinOsd) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setOsdVisible(false);
+    }, OSD_AUTO_HIDE_MS);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [osdVisible, shouldPinOsd, osdActivityTick]);
+
+  // Initialize Terminal Error Overlay focus defaults.
+  useEffect(() => {
+    if (terminalError === null) {
+      return;
+    }
+    setTerminalActionIndex(0);
+    setTerminalFocusRow(terminalError.kind === "quality_unavailable" ? "quality" : "actions");
+  }, [terminalError]);
+
+  useEffect(() => {
+    if (terminalError === null || terminalFocusRow !== "actions") {
+      return;
+    }
+    const target =
+      terminalActionIndex === 0 ? retryButtonRef.current : terminalBackButtonRef.current;
+    if (target && document.activeElement !== target) {
+      try {
+        target.focus({ preventScroll: true });
+      } catch {
+        target.focus();
+      }
+    }
+  }, [terminalError, terminalFocusRow, terminalActionIndex]);
+
+  useEffect(() => {
+    if (terminalError === null && bannerFocused && hasReconnectBanner) {
+      const target = reconnectNowButtonRef.current;
+      if (target && document.activeElement !== target) {
+        try {
+          target.focus({ preventScroll: true });
+        } catch {
+          target.focus();
+        }
+      }
+    }
+  }, [terminalError, bannerFocused, hasReconnectBanner]);
 
   const toggleFullscreen = useCallback(async () => {
     const container = containerRef.current;
@@ -260,6 +399,7 @@ export function VideoPlayer({ stream, initialQuality, onBack }: VideoPlayerProps
     };
   }, []);
 
+  // Playback & recovery engine (MPEG-TS MSE + native fallback + 5-attempt backoff + stall watchdog).
   useEffect(() => {
     const video = videoRef.current;
     if (!video) {
@@ -380,6 +520,10 @@ export function VideoPlayer({ stream, initialQuality, onBack }: VideoPlayerProps
     const canUseMpegts = mode === "mpegts" && Boolean(mpegts.getFeatureList?.().mseLivePlayback);
 
     const handleVolumeChange = () => {
+      setIsMuted(video.muted);
+      if (typeof video.volume === "number" && Number.isFinite(video.volume)) {
+        setVolume(video.volume);
+      }
       if (!video.muted) {
         setNeedsUnmute(false);
       }
@@ -467,6 +611,7 @@ export function VideoPlayer({ stream, initialQuality, onBack }: VideoPlayerProps
       if (disposed || terminalErrorRef.current !== null) {
         return;
       }
+      setIsPaused(false);
       if (sessionDeadRef.current || video.ended || reconnectTimerRef.current !== null) {
         triggerImmediateReconnect();
         return;
@@ -478,6 +623,7 @@ export function VideoPlayer({ stream, initialQuality, onBack }: VideoPlayerProps
       if (disposed || sessionDeadRef.current || terminalErrorRef.current !== null) {
         return;
       }
+      setIsPaused(false);
       const now = Date.now();
       hasPlayed = true;
       lastTime = video.currentTime;
@@ -493,6 +639,7 @@ export function VideoPlayer({ stream, initialQuality, onBack }: VideoPlayerProps
       if (disposed || terminalErrorRef.current !== null) {
         return;
       }
+      setIsPaused(true);
       healthySince = null;
       lastProgressAt = Date.now();
     };
@@ -531,6 +678,8 @@ export function VideoPlayer({ stream, initialQuality, onBack }: VideoPlayerProps
     };
 
     setNeedsUnmute(false);
+    setIsMuted(false);
+    setIsPaused(false);
     setStats({ width: 0, height: 0, bufferedSeconds: null, speedKbps: null });
 
     video.addEventListener("volumechange", handleVolumeChange);
@@ -587,6 +736,7 @@ export function VideoPlayer({ stream, initialQuality, onBack }: VideoPlayerProps
 
     const startPlayback = async (invokePlay: () => Promise<void> | void) => {
       video.muted = false;
+      setIsMuted(false);
       const playOnce = async () => {
         const result = invokePlay();
         if (result && typeof (result as Promise<void>).then === "function") {
@@ -604,6 +754,7 @@ export function VideoPlayer({ stream, initialQuality, onBack }: VideoPlayerProps
         }
         if (isNotAllowedError(err)) {
           video.muted = true;
+          setIsMuted(true);
           setNeedsUnmute(true);
           try {
             await playOnce();
@@ -729,11 +880,66 @@ export function VideoPlayer({ stream, initialQuality, onBack }: VideoPlayerProps
     const video = videoRef.current;
     if (video) {
       video.muted = false;
+      setIsMuted(false);
       if (video.paused) {
         void video.play().catch(() => {});
       }
     }
     setNeedsUnmute(false);
+  }, []);
+
+  const handleTogglePlayPause = useCallback(() => {
+    const video = videoRef.current;
+    if (
+      terminalErrorRef.current !== null ||
+      sessionDeadRef.current ||
+      video?.ended ||
+      reconnectTimerRef.current !== null
+    ) {
+      triggerImmediateReconnect();
+      return;
+    }
+    if (!video) {
+      return;
+    }
+    if (isPaused) {
+      setIsPaused(false);
+      void video.play().catch(() => {});
+    } else {
+      setIsPaused(true);
+      video.pause();
+    }
+  }, [isPaused, triggerImmediateReconnect]);
+
+  const handleToggleMute = useCallback(() => {
+    const video = videoRef.current;
+    if (!video) {
+      return;
+    }
+    const nextMuted = !isMuted;
+    video.muted = nextMuted;
+    setIsMuted(nextMuted);
+    if (!nextMuted) {
+      if (video.volume === 0) {
+        video.volume = 1;
+        setVolume(1);
+      }
+      setNeedsUnmute(false);
+    }
+  }, [isMuted]);
+
+  const handleVolumeChange = useCallback((nextVolume: number) => {
+    const clamped = Math.max(0, Math.min(1, nextVolume));
+    const video = videoRef.current;
+    if (video) {
+      video.volume = clamped;
+      video.muted = clamped === 0;
+    }
+    setVolume(clamped);
+    setIsMuted(clamped === 0);
+    if (clamped > 0) {
+      setNeedsUnmute(false);
+    }
   }, []);
 
   const handleQualityChange = useCallback(
@@ -757,81 +963,259 @@ export function VideoPlayer({ stream, initialQuality, onBack }: VideoPlayerProps
     [resetRecoveryState, selectedQuality],
   );
 
+  const handleToggleMode = useCallback(() => {
+    setMode((prev) => (prev === "mpegts" ? "native" : "mpegts"));
+  }, []);
+
+  const switchToStream = useCallback(
+    (targetId: string) => {
+      if (!onSwitchStream || targetId === stream.id) {
+        return;
+      }
+      clearReconnectTimer();
+      setChannelStripOpen(false);
+      setQualityPickerOpen(false);
+      setBannerFocused(false);
+      setOsdVisible(true);
+      bumpOsdActivity();
+      onSwitchStream(targetId);
+    },
+    [onSwitchStream, stream.id, clearReconnectTimer, bumpOsdActivity],
+  );
+
+  const stepChannel = useCallback(
+    (direction: "prev" | "next") => {
+      if (!canSwitchChannels || !onSwitchStream) {
+        return;
+      }
+      const currentIdx = orderedChannels.findIndex((candidate) => candidate.id === stream.id);
+      const safeIdx = currentIdx >= 0 ? currentIdx : 0;
+      const offset = direction === "prev" ? -1 : 1;
+      const nextIdx = (safeIdx + offset + orderedChannels.length) % orderedChannels.length;
+      const target = orderedChannels[nextIdx];
+      if (target) {
+        switchToStream(target.id);
+      }
+    },
+    [canSwitchChannels, onSwitchStream, orderedChannels, stream.id, switchToStream],
+  );
+
+  const activateOsdButton = useCallback(
+    (index: number) => {
+      const buttonId = osdButtonOrder[index];
+      if (!buttonId) {
+        return;
+      }
+      switch (buttonId) {
+        case "home":
+          onBack();
+          return;
+        case "play_pause":
+          handleTogglePlayPause();
+          return;
+        case "mute":
+          handleToggleMute();
+          return;
+        case "reload":
+          triggerImmediateReconnect();
+          return;
+        case "quality":
+          setChannelStripOpen(false);
+          setQualityPickerOpen((open) => !open);
+          return;
+        case "mode":
+          handleToggleMode();
+          return;
+        case "channels":
+          if (canSwitchChannels) {
+            setQualityPickerOpen(false);
+            setChannelStripOpen((open) => !open);
+          }
+          return;
+        case "fullscreen":
+          void toggleFullscreen();
+          return;
+      }
+    },
+    [
+      osdButtonOrder,
+      onBack,
+      handleTogglePlayPause,
+      handleToggleMute,
+      triggerImmediateReconnect,
+      handleToggleMode,
+      canSwitchChannels,
+      toggleFullscreen,
+    ],
+  );
+
   useEffect(() => {
     if (terminalError === null && needsUnmute) {
       unmuteButtonRef.current?.focus();
     }
   }, [terminalError, needsUnmute]);
 
+  const stateRef = useRef({
+    osdVisible,
+    qualityPickerOpen,
+    channelStripOpen,
+    osdFocusIndex,
+    bannerFocused,
+    hasReconnectBanner,
+    needsUnmute,
+    canSwitchChannels,
+    osdButtonOrder,
+    terminalFocusRow,
+    terminalActionIndex,
+    onBack,
+    handleUnmute,
+    triggerImmediateReconnect,
+    toggleFullscreen,
+    activateOsdButton,
+    stepChannel,
+    bumpOsdActivity,
+  });
+  stateRef.current = {
+    osdVisible,
+    qualityPickerOpen,
+    channelStripOpen,
+    osdFocusIndex,
+    bannerFocused,
+    hasReconnectBanner,
+    needsUnmute,
+    canSwitchChannels,
+    osdButtonOrder,
+    terminalFocusRow,
+    terminalActionIndex,
+    onBack,
+    handleUnmute,
+    triggerImmediateReconnect,
+    toggleFullscreen,
+    activateOsdButton,
+    stepChannel,
+    bumpOsdActivity,
+  };
+
+  // Global D-pad, webOS remote, media keys, channel zap, and layered Back state machine.
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey) {
+        return;
+      }
+
+      const s = stateRef.current;
       const video = videoRef.current;
       const key = event.key;
+      const action = normalizeRemoteKey(event);
       const targetElement = event.target instanceof HTMLElement ? event.target : null;
-      const dropdownExpanded =
-        dropdownOpenRef.current.size > 0 ||
-        targetElement?.getAttribute("data-expanded") === "true" ||
-        targetElement?.getAttribute("aria-expanded") === "true";
       const unmuteButton = unmuteButtonRef.current;
       const isUnmuteButtonTarget =
         targetElement !== null && unmuteButton !== null && unmuteButton.contains(targetElement);
       const isOtherInteractiveTarget =
         targetElement !== null && !isUnmuteButtonTarget && isInteractiveTarget(targetElement);
 
+      // MediaStop (413) always returns to Home immediately.
+      if (action === "stop") {
+        event.preventDefault();
+        s.onBack();
+        return;
+      }
+
+      // Terminal Error Overlay keyboard & D-pad navigation.
+      const currentTerminalError = terminalErrorRef.current;
+      if (currentTerminalError !== null) {
+        if (
+          currentTerminalError.kind === "quality_unavailable" &&
+          s.terminalFocusRow === "quality"
+        ) {
+          if (action === "down") {
+            event.preventDefault();
+            setTerminalFocusRow("actions");
+            setTerminalActionIndex(0);
+          } else if (action === "up") {
+            event.preventDefault();
+          }
+          return;
+        }
+
+        if (action === "back") {
+          event.preventDefault();
+          s.onBack();
+          return;
+        }
+        if (action === "up" && currentTerminalError.kind === "quality_unavailable") {
+          event.preventDefault();
+          setTerminalFocusRow("quality");
+          return;
+        }
+        if (action === "left") {
+          event.preventDefault();
+          setTerminalActionIndex(0);
+          return;
+        }
+        if (action === "right") {
+          event.preventDefault();
+          setTerminalActionIndex(1);
+          return;
+        }
+        if (action === "ok") {
+          event.preventDefault();
+          if (s.terminalActionIndex === 0) {
+            s.triggerImmediateReconnect();
+          } else {
+            s.onBack();
+          }
+        }
+        return;
+      }
+
+      // Enter/OK unmutes immediately when awaiting autoplay unmute (unless focus is on another button).
       if (
-        key === "Enter" &&
-        terminalErrorRef.current === null &&
-        needsUnmute &&
-        !dropdownExpanded &&
+        action === "ok" &&
+        s.needsUnmute &&
+        !s.qualityPickerOpen &&
+        !s.channelStripOpen &&
         !isOtherInteractiveTarget
       ) {
         event.preventDefault();
-        handleUnmute();
+        s.handleUnmute();
         return;
       }
 
-      if (event.keyCode === 413 || key === "MediaStop") {
+      // Global media transport keys.
+      if (action === "play") {
         event.preventDefault();
-        onBack();
-        return;
-      }
-
-      if (event.keyCode === 415 || key === "MediaPlay") {
-        event.preventDefault();
-        if (
-          terminalErrorRef.current !== null ||
-          sessionDeadRef.current ||
-          video?.ended ||
-          reconnectTimerRef.current !== null
-        ) {
-          triggerImmediateReconnect();
+        s.bumpOsdActivity();
+        if (sessionDeadRef.current || video?.ended || reconnectTimerRef.current !== null) {
+          s.triggerImmediateReconnect();
         } else if (video) {
+          setIsPaused(false);
           void video.play().catch(() => {});
         }
         return;
       }
 
-      if (event.keyCode === 19 || key === "MediaPause") {
+      if (action === "pause") {
         event.preventDefault();
-        if (video && terminalErrorRef.current === null) {
+        s.bumpOsdActivity();
+        if (video) {
+          setIsPaused(true);
           video.pause();
         }
         return;
       }
 
-      if (key === "MediaPlayPause") {
+      if (action === "play_pause") {
         event.preventDefault();
-        if (
-          terminalErrorRef.current !== null ||
-          sessionDeadRef.current ||
-          video?.ended ||
-          reconnectTimerRef.current !== null
-        ) {
-          triggerImmediateReconnect();
+        s.bumpOsdActivity();
+        if (sessionDeadRef.current || video?.ended || reconnectTimerRef.current !== null) {
+          s.triggerImmediateReconnect();
         } else if (video) {
           if (video.paused) {
+            setIsPaused(false);
             void video.play().catch(() => {});
           } else {
+            setIsPaused(true);
             video.pause();
           }
         }
@@ -842,351 +1226,429 @@ export function VideoPlayer({ stream, initialQuality, onBack }: VideoPlayerProps
         if (isInteractiveTarget(event.target)) {
           return;
         }
-        if (video && terminalErrorRef.current === null) {
+        if (video) {
           event.preventDefault();
+          s.bumpOsdActivity();
           if (sessionDeadRef.current || video.ended || reconnectTimerRef.current !== null) {
-            triggerImmediateReconnect();
+            s.triggerImmediateReconnect();
           } else if (video.paused) {
+            setIsPaused(false);
             void video.play().catch(() => {});
           } else {
+            setIsPaused(true);
             video.pause();
           }
         }
         return;
       }
 
-      if ((key === "f" || key === "F") && !isInteractiveTarget(event.target)) {
+      if ((key === "f" || key === "F") && !isTextInputTarget(event.target)) {
         event.preventDefault();
-        void toggleFullscreen();
+        s.bumpOsdActivity();
+        void s.toggleFullscreen();
         return;
       }
 
-      if (
-        (key === "h" || key === "H") &&
-        !isInteractiveTarget(event.target) &&
-        terminalErrorRef.current === null
-      ) {
+      if ((key === "h" || key === "H") && !isTextInputTarget(event.target)) {
         event.preventDefault();
-        setControlsVisible((prev) => !prev);
+        s.bumpOsdActivity();
+        setOsdVisible((prev) => {
+          const next = !prev;
+          if (next) {
+            setOsdFocusIndex(DEFAULT_OSD_FOCUS_INDEX);
+          } else {
+            setQualityPickerOpen(false);
+            setChannelStripOpen(false);
+            setBannerFocused(false);
+          }
+          return next;
+        });
         return;
       }
 
-      if (key === "Escape") {
-        if (dropdownExpanded) {
+      // CH+ / CH- (427 / 428 / PageUp / PageDown) zap channels with wrap-around.
+      if (action === "channel_up") {
+        if (s.canSwitchChannels) {
+          event.preventDefault();
+          s.stepChannel("prev");
+        }
+        return;
+      }
+      if (action === "channel_down") {
+        if (s.canSwitchChannels) {
+          event.preventDefault();
+          s.stepChannel("next");
+        }
+        return;
+      }
+
+      // Channel Strip handles its own Left/Right/OK/Up/Back keys when open.
+      if (s.osdVisible && s.channelStripOpen) {
+        return;
+      }
+
+      // Quality PillSelector handles Left/Right/OK/Back when open; ArrowDown returns to Quality button.
+      if (s.osdVisible && s.qualityPickerOpen) {
+        if (action === "down") {
+          event.preventDefault();
+          s.bumpOsdActivity();
+          setQualityPickerOpen(false);
+          const qualityIdx = s.osdButtonOrder.indexOf("quality");
+          if (qualityIdx >= 0) {
+            setOsdFocusIndex(qualityIdx);
+          }
+        } else if (action === "up") {
+          event.preventDefault();
+          s.bumpOsdActivity();
+        }
+        return;
+      }
+
+      // When OSD is hidden: wake Main OSD Row on Up/Left/Right/OK, open Channel Strip on Down, exit on Back.
+      if (!s.osdVisible) {
+        if (action === "back") {
+          event.preventDefault();
+          s.onBack();
           return;
         }
-        if (terminalErrorRef.current === null) {
+        if (action === "down") {
           event.preventDefault();
-          setControlsVisible((prev) => !prev);
+          s.bumpOsdActivity();
+          setOsdVisible(true);
+          if (s.canSwitchChannels) {
+            setChannelStripOpen(true);
+          } else {
+            setOsdFocusIndex(DEFAULT_OSD_FOCUS_INDEX);
+          }
+          return;
         }
+        if (action === "up" || action === "left" || action === "right" || action === "ok") {
+          event.preventDefault();
+          s.bumpOsdActivity();
+          setOsdVisible(true);
+          setOsdFocusIndex(DEFAULT_OSD_FOCUS_INDEX);
+        }
+        return;
+      }
+
+      // Reconnect banner focus row when user navigated Up from Main OSD Row.
+      if (s.bannerFocused && s.hasReconnectBanner) {
+        if (action === "down") {
+          event.preventDefault();
+          s.bumpOsdActivity();
+          setBannerFocused(false);
+          return;
+        }
+        if (action === "ok") {
+          event.preventDefault();
+          s.bumpOsdActivity();
+          setBannerFocused(false);
+          s.triggerImmediateReconnect();
+          return;
+        }
+        if (action === "back") {
+          event.preventDefault();
+          setBannerFocused(false);
+          setOsdVisible(false);
+          return;
+        }
+        if (action === "up" || action === "left" || action === "right") {
+          event.preventDefault();
+          s.bumpOsdActivity();
+        }
+        return;
+      }
+
+      // Main OSD Row is open.
+      if (action === "back") {
+        event.preventDefault();
+        setOsdVisible(false);
+        return;
+      }
+
+      if (action === "left") {
+        if (isRangeInputTarget(event.target)) {
+          s.bumpOsdActivity();
+          return;
+        }
+        event.preventDefault();
+        s.bumpOsdActivity();
+        setOsdFocusIndex((prev) => Math.max(0, prev - 1));
+        return;
+      }
+
+      if (action === "right") {
+        if (isRangeInputTarget(event.target)) {
+          s.bumpOsdActivity();
+          return;
+        }
+        event.preventDefault();
+        s.bumpOsdActivity();
+        setOsdFocusIndex((prev) => Math.min(s.osdButtonOrder.length - 1, prev + 1));
+        return;
+      }
+
+      if (action === "down") {
+        event.preventDefault();
+        s.bumpOsdActivity();
+        if (s.canSwitchChannels) {
+          setChannelStripOpen(true);
+        }
+        return;
+      }
+
+      if (action === "up") {
+        event.preventDefault();
+        s.bumpOsdActivity();
+        if (s.hasReconnectBanner) {
+          setBannerFocused(true);
+        }
+        return;
+      }
+
+      if (action === "ok") {
+        event.preventDefault();
+        s.bumpOsdActivity();
+        s.activateOsdButton(s.osdFocusIndex);
       }
     };
 
-    document.addEventListener("keydown", handleKeyDown, true);
+    window.addEventListener("keydown", handleKeyDown);
     return () => {
-      document.removeEventListener("keydown", handleKeyDown, true);
+      window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [handleUnmute, needsUnmute, onBack, toggleFullscreen, triggerImmediateReconnect]);
+  }, []);
 
   const qualityOptions = buildQualityOptions(
     probedQualities ?? stream.last_metadata?.available_qualities,
     selectedQuality,
   );
 
-  const statsItems: string[] = [];
-  if (stats.width > 0 && stats.height > 0) {
-    statsItems.push(`${stats.width}x${stats.height}`);
-  }
-  if (stats.bufferedSeconds !== null) {
-    statsItems.push(`buf ${stats.bufferedSeconds.toFixed(1)}s`);
-  }
-  if (stats.speedKbps !== null) {
-    statsItems.push(`${stats.speedKbps} KB/s`);
-  }
+  const handleVideoCanvasClick = () => {
+    if (terminalError !== null) {
+      return;
+    }
+    if (qualityPickerOpen) {
+      setQualityPickerOpen(false);
+      bumpOsdActivity();
+      return;
+    }
+    if (channelStripOpen) {
+      setChannelStripOpen(false);
+      bumpOsdActivity();
+      return;
+    }
+    setOsdVisible((prev) => {
+      const next = !prev;
+      if (next) {
+        setOsdFocusIndex(DEFAULT_OSD_FOCUS_INDEX);
+        bumpOsdActivity();
+      }
+      return next;
+    });
+  };
+
+  const handlePointerMove = () => {
+    const now = Date.now();
+    if (now - lastMouseMoveAtRef.current < 350) {
+      return;
+    }
+    lastMouseMoveAtRef.current = now;
+    if (osdVisible) {
+      bumpOsdActivity();
+    }
+  };
 
   return (
-    <Box
+    <div
       ref={containerRef}
-      style={{
-        position: "relative",
-        width: "100vw",
-        height: "100vh",
-        backgroundColor: "#000",
-        overflow: "hidden",
-      }}
+      tabIndex={-1}
+      style={playerStyle}
+      className={`cinema-player${tvMode ? " cinema-player--tv" : ""}`}
+      onMouseMove={handlePointerMove}
+      onClick={handleVideoCanvasClick}
     >
-      <video
-        ref={videoRef}
-        controls
-        playsInline
-        style={{
-          width: "100vw",
-          height: "100vh",
-          display: "block",
-          objectFit: "contain",
-          background: "#000",
-        }}
-      />
+      <video ref={videoRef} playsInline className="cinema-player__video" />
 
       {terminalError === null && needsUnmute && (
-        <Box
-          style={{
-            position: "fixed",
-            left: "50%",
-            top: "50%",
-            transform: "translate(-50%, -50%)",
-            zIndex: 30,
-          }}
-        >
-          <Button
+        <div className="cinema-unmute-wrap" onClick={(event) => event.stopPropagation()}>
+          <button
             ref={unmuteButtonRef}
-            size="xl"
-            color="yellow"
-            leftSection={<Volume2 size={22} />}
+            type="button"
+            className="cinema-unmute-btn cinema-focusable is-focused"
             onClick={handleUnmute}
           >
-            Muted for autoplay — Click / Press OK to Unmute
-          </Button>
-        </Box>
+            <Volume2 size={22} aria-hidden="true" />
+            <span>Muted for autoplay — Click / Press OK to Unmute</span>
+          </button>
+        </div>
       )}
 
-      {terminalError === null && (playerError || reconnectState) && (
-        <Box
-          style={{
-            position: "fixed",
-            bottom: 168,
-            left: 32,
-            right: 32,
-            zIndex: 25,
-          }}
+      {terminalError === null && hasReconnectBanner && (
+        <div
+          role="alert"
+          className={`cinema-reconnect-banner${playerError ? " is-error" : ""}`}
+          onClick={(event) => event.stopPropagation()}
         >
-          <Alert
-            color={playerError ? "red" : "yellow"}
-            icon={
-              reconnectState && !playerError ? (
-                <Loader size={18} color="dark" />
+          <div className="cinema-reconnect-banner__body">
+            <span className="cinema-reconnect-banner__icon" aria-hidden="true">
+              {reconnectState && !playerError ? (
+                <Loader2 size={18} className="cinema-reconnect-banner__spinner" />
               ) : (
                 <AlertCircle size={18} />
-              )
-            }
-            styles={{
-              wrapper: { alignItems: "center" },
-              icon: { marginTop: 0, justifyContent: "center" },
+              )}
+            </span>
+            <span className="cinema-reconnect-banner__text">
+              {[
+                playerError ?? reconnectState?.reason ?? null,
+                reconnectState
+                  ? `Reconnecting (attempt ${reconnectState.attempt} of ${MAX_RECONNECT_ATTEMPTS})...`
+                  : null,
+              ]
+                .filter(Boolean)
+                .join(" — ")}
+            </span>
+          </div>
+
+          <button
+            ref={reconnectNowButtonRef}
+            type="button"
+            className={`cinema-btn cinema-btn--secondary cinema-btn--sm cinema-focusable${bannerFocused ? " is-focused" : ""}`}
+            onMouseEnter={() => {
+              setBannerFocused(true);
+              bumpOsdActivity();
             }}
-            variant="filled"
+            onClick={() => {
+              setBannerFocused(false);
+              triggerImmediateReconnect();
+            }}
           >
-            <Group justify="space-between" align="center" wrap="wrap" gap="sm">
-              <Text size="sm" fw={500} c={playerError ? undefined : "dark"}>
-                {[
-                  playerError ?? reconnectState?.reason ?? null,
-                  reconnectState
-                    ? `Reconnecting (attempt ${reconnectState.attempt} of ${MAX_RECONNECT_ATTEMPTS})...`
-                    : null,
-                ]
-                  .filter(Boolean)
-                  .join(" — ")}
-              </Text>
-              <Button
-                size="sm"
-                variant="white"
-                color="dark"
-                leftSection={<RotateCw size={14} />}
-                onClick={triggerImmediateReconnect}
-              >
-                Reconnect now
-              </Button>
-            </Group>
-          </Alert>
-        </Box>
+            <RotateCw size={14} aria-hidden="true" />
+            <span>Reconnect now</span>
+          </button>
+        </div>
       )}
 
       {terminalError !== null && (
-        <Box
-          style={{
-            position: "fixed",
-            top: 0,
-            right: 0,
-            bottom: 0,
-            left: 0,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            padding: 32,
-            backgroundColor: "rgba(5, 7, 10, 0.85)",
-            zIndex: 30,
-          }}
-        >
-          <Paper withBorder p="xl" radius="md" maw={520} w="100%">
-            <Stack gap="md" align="center" ta="center">
-              <Title order={2} size="h3">
-                {stream.name}
-              </Title>
+        <div className="cinema-terminal-overlay" onClick={(event) => event.stopPropagation()}>
+          <div role="dialog" aria-modal="true" className="cinema-terminal-card">
+            <div className="cinema-terminal-card__head">
+              <span className="cinema-player__platform-badge">{theme.label}</span>
+              <h2 className="cinema-terminal-card__title">{stream.name}</h2>
+              <p className="cinema-terminal-card__headline">{terminalError.headline}</p>
+            </div>
 
-              <Text size="lg" fw={600}>
-                {terminalError.headline}
-              </Text>
+            <div role="alert" className="cinema-alert cinema-alert--error">
+              <AlertCircle size={18} aria-hidden="true" />
+              <span>{terminalError.message}</span>
+            </div>
 
-              <Alert color="red" icon={<AlertCircle size={18} />} w="100%" ta="left">
-                {terminalError.message}
-              </Alert>
-
-              {terminalError.kind === "quality_unavailable" && (
-                <Select
-                  aria-label="Stream quality"
-                  label="Switch quality"
-                  data={qualityOptions}
+            {terminalError.kind === "quality_unavailable" && (
+              <div className="cinema-terminal-card__quality">
+                <span className="cinema-terminal-card__quality-label">Switch quality</span>
+                <PillSelector
+                  label="Stream quality"
+                  options={qualityOptions}
                   value={selectedQuality}
-                  onChange={handleQualityChange}
-                  onDropdownOpen={() => setDropdownOpen("terminal-quality", true)}
-                  onDropdownClose={() => setDropdownOpen("terminal-quality", false)}
-                  allowDeselect={false}
-                  comboboxProps={{ transitionProps: { duration: 0 } }}
-                  size="md"
-                  w="100%"
-                  ta="left"
+                  active={terminalFocusRow === "quality"}
+                  onSelect={handleQualityChange}
+                  onClose={onBack}
                 />
-              )}
+              </div>
+            )}
 
-              <Group gap="md" justify="center" wrap="wrap">
-                <Button
-                  size="lg"
-                  color="green"
-                  leftSection={<RotateCw size={18} />}
-                  onClick={triggerImmediateReconnect}
-                >
-                  Retry
-                </Button>
-                <Button
-                  size="lg"
-                  variant="light"
-                  leftSection={<ArrowLeft size={18} />}
-                  onClick={onBack}
-                >
-                  Back to Dashboard
-                </Button>
-              </Group>
-            </Stack>
-          </Paper>
-        </Box>
-      )}
-
-      {terminalError === null && controlsVisible && (
-        <Paper
-          data-testid="player-controls"
-          withBorder
-          p="sm"
-          radius="md"
-          style={{
-            position: "fixed",
-            bottom: 88,
-            left: 32,
-            right: 32,
-            zIndex: 20,
-            backgroundColor: "rgba(15, 19, 26, 0.9)",
-            backdropFilter: "blur(8px)",
-          }}
-        >
-          <Group justify="space-between" align="center" wrap="wrap" gap="sm">
-            <Group gap="sm" wrap="wrap" align="center">
-              <Button
-                size="md"
-                variant="light"
-                leftSection={<ArrowLeft size={18} />}
-                onClick={onBack}
-              >
-                Back
-              </Button>
-              <Stack gap={0}>
-                <Text fw={700} size="md">
-                  {stream.name}
-                </Text>
-                {stream.last_metadata?.title && (
-                  <Text size="xs" c="dimmed" lineClamp={1}>
-                    {stream.last_metadata.title}
-                  </Text>
-                )}
-              </Stack>
-            </Group>
-
-            <Group gap="sm" wrap="wrap" align="center">
-              {statsItems.length > 0 && (
-                <Text size="sm" c="dimmed" ff="monospace">
-                  {statsItems.join(" • ")}
-                </Text>
-              )}
-              <Select
-                aria-label="Stream quality"
-                data={qualityOptions}
-                value={selectedQuality}
-                onChange={handleQualityChange}
-                onDropdownOpen={() => setDropdownOpen("quality", true)}
-                onDropdownClose={() => setDropdownOpen("quality", false)}
-                allowDeselect={false}
-                comboboxProps={{ transitionProps: { duration: 0 } }}
-                size="md"
-                w={136}
-              />
-              <Select
-                aria-label="Playback mode"
-                data={MODE_OPTIONS}
-                value={mode}
-                onChange={(value) => {
-                  if (value === "mpegts" || value === "native") {
-                    setMode(value);
-                  }
+            <div className="cinema-terminal-card__actions">
+              <button
+                ref={retryButtonRef}
+                type="button"
+                className={`cinema-btn cinema-btn--primary cinema-focusable${terminalFocusRow === "actions" && terminalActionIndex === 0 ? " is-focused" : ""}`}
+                onMouseEnter={() => {
+                  setTerminalFocusRow("actions");
+                  setTerminalActionIndex(0);
                 }}
-                onDropdownOpen={() => setDropdownOpen("mode", true)}
-                onDropdownClose={() => setDropdownOpen("mode", false)}
-                allowDeselect={false}
-                comboboxProps={{ transitionProps: { duration: 0 } }}
-                size="md"
-                w={136}
-              />
-              <Button
-                size="md"
-                variant="light"
-                leftSection={<RotateCw size={18} />}
                 onClick={triggerImmediateReconnect}
               >
-                Reload
-              </Button>
-              <Button
-                size="md"
-                variant="light"
-                leftSection={isFullscreen ? <Minimize size={18} /> : <Maximize size={18} />}
-                onClick={() => void toggleFullscreen()}
+                <RotateCw size={18} aria-hidden="true" />
+                <span>Retry</span>
+              </button>
+              <button
+                ref={terminalBackButtonRef}
+                type="button"
+                className={`cinema-btn cinema-btn--secondary cinema-focusable${terminalFocusRow === "actions" && terminalActionIndex === 1 ? " is-focused" : ""}`}
+                onMouseEnter={() => {
+                  setTerminalFocusRow("actions");
+                  setTerminalActionIndex(1);
+                }}
+                onClick={onBack}
               >
-                {isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
-              </Button>
-              <Button
-                size="md"
-                variant="subtle"
-                leftSection={<EyeOff size={18} />}
-                onClick={() => setControlsVisible(false)}
-              >
-                Hide
-              </Button>
-            </Group>
-          </Group>
-        </Paper>
+                <ArrowLeft size={18} aria-hidden="true" />
+                <span>Back to Home</span>
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
-      {terminalError === null && !controlsVisible && (
-        <Button
-          size="md"
-          variant="light"
-          leftSection={<Eye size={18} />}
-          onClick={() => setControlsVisible(true)}
-          style={{
-            position: "fixed",
-            bottom: 88,
-            right: 32,
-            zIndex: 20,
+      {terminalError === null && (
+        <PlayerOsd
+          stream={stream}
+          channels={orderedChannels}
+          stats={stats}
+          selectedQuality={selectedQuality}
+          qualityOptions={qualityOptions}
+          mode={mode}
+          tvMode={tvMode}
+          visible={osdVisible}
+          isPaused={isPaused}
+          isMuted={isMuted}
+          volume={volume}
+          isFullscreen={isFullscreen}
+          canFullscreen={canFullscreen}
+          needsUnmute={needsUnmute}
+          bannerFocused={bannerFocused}
+          qualityPickerOpen={qualityPickerOpen}
+          channelStripOpen={channelStripOpen}
+          focusedButtonIndex={osdFocusIndex}
+          onFocusedButtonIndexChange={setOsdFocusIndex}
+          onBack={onBack}
+          onTogglePlayPause={handleTogglePlayPause}
+          onToggleMute={handleToggleMute}
+          onVolumeChange={handleVolumeChange}
+          onReload={triggerImmediateReconnect}
+          onToggleQualityPicker={() => {
+            setChannelStripOpen(false);
+            setQualityPickerOpen((open) => !open);
           }}
-        >
-          Controls
-        </Button>
+          onSelectQuality={(quality) => {
+            setQualityPickerOpen(false);
+            handleQualityChange(quality);
+          }}
+          onCloseQualityPicker={() => {
+            setQualityPickerOpen(false);
+            const qualityIdx = osdButtonOrder.indexOf("quality");
+            if (qualityIdx >= 0) {
+              setOsdFocusIndex(qualityIdx);
+            }
+          }}
+          onToggleMode={handleToggleMode}
+          onToggleChannelStrip={() => {
+            if (canSwitchChannels) {
+              setQualityPickerOpen(false);
+              setChannelStripOpen((open) => !open);
+            }
+          }}
+          onSelectChannel={switchToStream}
+          onCloseChannelStrip={() => {
+            setChannelStripOpen(false);
+            const channelsIdx = osdButtonOrder.indexOf("channels");
+            if (channelsIdx >= 0 && osdFocusIndex === channelsIdx) {
+              setOsdFocusIndex(channelsIdx);
+            }
+          }}
+          onToggleFullscreen={() => void toggleFullscreen()}
+          onUserActivity={bumpOsdActivity}
+        />
       )}
-    </Box>
+    </div>
   );
 }
