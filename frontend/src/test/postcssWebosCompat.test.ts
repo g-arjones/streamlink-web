@@ -1,17 +1,7 @@
 // @vitest-environment node
-import { readFileSync } from "node:fs";
 import postcss from "postcss";
 import { describe, expect, it } from "vitest";
 import { postcssWebosCompat } from "../compat/postcssWebosCompat";
-
-const mantineCoreCss = readFileSync(
-  new URL("../../node_modules/@mantine/core/styles.css", import.meta.url),
-  "utf8",
-);
-const mantineNotificationsCss = readFileSync(
-  new URL("../../node_modules/@mantine/notifications/styles.css", import.meta.url),
-  "utf8",
-);
 
 async function transform(css: string): Promise<string> {
   const result = await postcss([postcssWebosCompat()]).process(css, { from: undefined });
@@ -23,7 +13,7 @@ describe("postcssWebosCompat", () => {
     const input = `
       .box:where([data-strategy='block']) { max-width: 1200px; }
       .box:where([data-strategy='block']):where([data-fluid]) { max-width: 100%; }
-      :where([data-mantine-color-scheme='dark']) .card { background-color: #222; }
+      :where([data-color-scheme='dark']) .card { background-color: #222; }
       .group :where(*):focus { z-index: 1; }
     `;
     const output = await transform(input);
@@ -31,7 +21,7 @@ describe("postcssWebosCompat", () => {
     expect(output).not.toContain(":where(");
     expect(output).toContain(".box[data-strategy='block']");
     expect(output).toContain(".box[data-strategy='block'][data-fluid]");
-    expect(output).toContain("[data-mantine-color-scheme='dark'] .card");
+    expect(output).toContain("[data-color-scheme='dark'] .card");
     expect(output).toContain(".group *:focus");
   });
 
@@ -43,7 +33,7 @@ describe("postcssWebosCompat", () => {
       .btn:where(:disabled:not([data-loading]), [data-disabled]:not([data-loading])) {
         cursor: not-allowed;
       }
-      :where([data-mantine-color-scheme='dark']) .opt:hover:where(:not([data-combobox-selected], [data-combobox-disabled])) {
+      :where([data-color-scheme='dark']) .opt:hover:where(:not([data-selected], [data-disabled])) {
         background-color: #333;
       }
       .input[data-error]:not([data-variant='unstyled']) {
@@ -59,15 +49,15 @@ describe("postcssWebosCompat", () => {
       ".btn:disabled:not([data-loading]), .btn[data-disabled]:not([data-loading])",
     );
     expect(output).toContain(
-      "[data-mantine-color-scheme='dark'] .opt:hover:not([data-combobox-selected]):not([data-combobox-disabled])",
+      "[data-color-scheme='dark'] .opt:hover:not([data-selected]):not([data-disabled])",
     );
     expect(output).toContain(".input[data-error]:not([data-variant='unstyled'])");
   });
 
   it("splits :has() and :host selectors into separate rules so older Chromium keeps valid selectors", async () => {
     const input = `
-      :root, :host { --mantine-scale: 1; }
-      :root[data-mantine-color-scheme='dark'], :host([data-mantine-color-scheme='dark']) { --bg: #000; }
+      :root, :host { --ui-scale: 1; }
+      :root[data-color-scheme='dark'], :host([data-color-scheme='dark']) { --bg: #000; }
       .item:where([data-disabled], :has(button:disabled)) { opacity: 0.5; }
     `;
     const output = await transform(input);
@@ -79,7 +69,7 @@ describe("postcssWebosCompat", () => {
     });
 
     expect(selectors).toContain(":root");
-    expect(selectors).toContain(":root[data-mantine-color-scheme='dark']");
+    expect(selectors).toContain(":root[data-color-scheme='dark']");
     expect(selectors).toContain(".item[data-disabled]");
     expect(selectors.every((s) => !(s.includes(":root") && s.includes(":host")))).toBe(true);
     expect(selectors.every((s) => !(s.includes(":has(") && s.includes(",")))).toBe(true);
@@ -163,8 +153,40 @@ describe("postcssWebosCompat", () => {
     expect(output).toContain("calc(100vh - var(--modal-y-offset) * 2)");
   });
 
-  it("downlevels real Mantine v8 core and notifications stylesheets cleanly for Chromium 68", async () => {
-    const output = await transform(`${mantineCoreCss}\n${mantineNotificationsCss}`);
+  it("downlevels a full multi-rule stylesheet fixture cleanly for Chromium 68", async () => {
+    const fixture = `
+      :root, :host {
+        --ui-scale: 1;
+        --modal-y-offset: 4dvh;
+      }
+      :root[data-color-scheme='dark'], :host([data-color-scheme='dark']) {
+        --surface-bg: #0b0f18;
+      }
+      .shell:where([data-strategy='block']) {
+        max-inline-size: 1280px;
+        margin-inline: auto;
+        padding-block: 16px 24px;
+      }
+      :where([data-color-scheme='dark']) .panel[data-with-border] {
+        border-inline: 1px solid rgba(255, 255, 255, 0.14);
+        border-start-start-radius: 12px;
+        border-end-end-radius: 12px;
+        transition: padding-inline-start 120ms ease-out;
+      }
+      .list-row:where([data-active], :has(.action-btn:focus)):hover:where(:not([data-disabled], [data-loading])) {
+        background-color: #161d2b;
+        inset: 0 8px;
+      }
+      .viewport-modal {
+        min-block-size: 40svh;
+        max-block-size: calc(100lvh - var(--modal-y-offset) * 2);
+      }
+      @keyframes pulse-fade {
+        from { opacity: 0.4; }
+        to { opacity: 1; }
+      }
+    `;
+    const output = await transform(fixture);
 
     // Must parse cleanly as valid CSS
     const parsed = postcss.parse(output);
@@ -173,7 +195,7 @@ describe("postcssWebosCompat", () => {
     expect(output).not.toMatch(/:not\([^)]*,[^)]*\)/);
     expect(output).not.toMatch(/\d+(dvh|svh|lvh)\b/);
     expect(output).not.toMatch(
-      /[{;\s](padding-inline|padding-block|margin-inline|margin-block|inset|inset-inline|inset-block|border-inline|border-block|border-start-|border-end-|min-inline-size|inline-size|block-size)[a-z-]*\s*:/,
+      /[{;\s](padding-inline|padding-block|margin-inline|margin-block|inset|inset-inline|inset-block|border-inline|border-block|border-start-|border-end-|min-inline-size|max-inline-size|inline-size|min-block-size|max-block-size|block-size)[a-z-]*\s*:/,
     );
 
     let mixedHostRootCount = 0;
@@ -189,10 +211,15 @@ describe("postcssWebosCompat", () => {
     expect(mixedHostRootCount).toBe(0);
     expect(mixedHasCount).toBe(0);
 
-    // Spot-check key Mantine component rules survive intact
-    expect(output).toContain(".m_7485cace[data-strategy='block']");
-    expect(output).toContain("grid-template-columns: auto 1fr");
-    expect(output).toContain("[data-mantine-color-scheme='dark'] .m_e615b15f");
-    expect(output).toContain(".m_1b7284a3[data-with-border]");
+    // Verify expected downleveled selectors and physical declarations survive intact
+    expect(output).toContain(".shell[data-strategy='block']");
+    expect(output).toContain("max-width: 1280px");
+    expect(output).toContain("[data-color-scheme='dark'] .panel[data-with-border]");
+    expect(output).toContain("transition: padding-left 120ms ease-out");
+    expect(output).toContain(
+      ".list-row[data-active]:hover:not([data-disabled]):not([data-loading])",
+    );
+    expect(output).toContain("min-height: 40vh");
+    expect(output).toContain("max-height: calc(100vh - var(--modal-y-offset) * 2)");
   });
 });

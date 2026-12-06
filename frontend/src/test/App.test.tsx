@@ -1,7 +1,6 @@
-import { MantineProvider } from "@mantine/core";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "../api/client";
 import type { StreamView } from "../api/types";
 import * as socketHook from "../api/useStreamsSocket";
@@ -22,7 +21,11 @@ vi.mock("mpegts.js", () => ({
   default: {
     getFeatureList: () => ({ mseLivePlayback: true }),
     createPlayer: (...args: unknown[]) => createPlayerMock(...args),
-    Events: { ERROR: "error", STATISTICS_INFO: "statistics_info" },
+    Events: {
+      ERROR: "error",
+      LOADING_COMPLETE: "loading_complete",
+      STATISTICS_INFO: "statistics_info",
+    },
   },
 }));
 
@@ -30,6 +33,10 @@ vi.mock("../api/client");
 vi.mock("../api/useStreamsSocket");
 
 import { App } from "../App";
+
+const DESKTOP_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0";
+const WEBOS_UA =
+  "Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/68.0.3440.106 Safari/537.36";
 
 const runningStream: StreamView = {
   id: "s1",
@@ -52,17 +59,58 @@ const runningStream: StreamView = {
   },
 };
 
+const secondStream: StreamView = {
+  id: "s2",
+  name: "Channel Two",
+  url: "https://kick.com/two",
+  quality: "720p",
+  pipeline: "direct_ts",
+  is_favorite: true,
+  viewer_count: 0,
+  stream_url: "/streams/s2/stream.ts",
+  player_mode: "mpegts",
+  last_metadata: {
+    plugin: "kick",
+    id: null,
+    author: "ChannelTwo",
+    title: "Evening Broadcast",
+    category: "IRL",
+    available_qualities: ["1080p", "720p", "best"],
+    probed_at: "2026-12-03T12:00:00Z",
+  },
+};
+
+const quickPlayArrivalStream: StreamView = {
+  id: "qp1",
+  name: "Quick Play Live",
+  url: "https://twitch.tv/qplive",
+  quality: "best",
+  pipeline: "direct_ts",
+  is_favorite: false,
+  viewer_count: 0,
+  stream_url: "/streams/qp1/stream.ts",
+  player_mode: "mpegts",
+  last_metadata: null,
+};
+
+function setUserAgent(userAgent: string) {
+  Object.defineProperty(navigator, "userAgent", {
+    value: userAgent,
+    configurable: true,
+  });
+}
+
 function renderApp() {
-  return render(
-    <MantineProvider forceColorScheme="dark">
-      <App />
-    </MantineProvider>,
-  );
+  return render(<App />);
 }
 
 describe("App routing and state wiring", () => {
+  const originalUserAgent = navigator.userAgent;
+
   beforeEach(() => {
     vi.clearAllMocks();
+    window.localStorage.clear();
+    setUserAgent(DESKTOP_UA);
     window.history.replaceState(null, "", "/");
     HTMLMediaElement.prototype.play = vi.fn().mockResolvedValue(undefined);
     HTMLMediaElement.prototype.pause = vi.fn();
@@ -80,10 +128,17 @@ describe("App routing and state wiring", () => {
     });
   });
 
-  it("loads /api/health LAN URLs, navigates between Dashboard and VideoPlayer via pushState/popstate", async () => {
-    const user = userEvent.setup();
-    renderApp();
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    setUserAgent(originalUserAgent);
+  });
 
+  it("loads /api/health LAN URLs, navigates between StandardDashboard and VideoPlayer via pushState/popstate", async () => {
+    const user = userEvent.setup();
+    const { container } = renderApp();
+
+    expect(container.querySelector(".app-shell")).toHaveAttribute("data-ui-mode", "standard");
     expect(await screen.findByText(/192\.168\.1\.50:8000/)).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /watch/i }));
@@ -92,12 +147,60 @@ describe("App routing and state wiring", () => {
 
     await user.click(screen.getByRole("button", { name: /^home$/i }));
     expect(window.location.pathname).toBe("/");
-    expect(screen.getByText(/favorites/i)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: /^favorites$/i })).toBeInTheDocument();
 
     // Browser Back/Forward via popstate
     window.history.pushState(null, "", "/watch/s1");
     window.dispatchEvent(new PopStateEvent("popstate"));
     await waitFor(() => expect(screen.getByTestId("player-controls")).toBeInTheDocument());
+  });
+
+  it("boots into TvHome on LG webOS UA, StandardDashboard on desktop UA, and flips live via TV Mode switch", async () => {
+    const user = userEvent.setup();
+    setUserAgent(WEBOS_UA);
+
+    const { container, unmount } = renderApp();
+    await waitFor(() => expect(api.getHealth).toHaveBeenCalledTimes(1));
+
+    expect(container.querySelector(".app-shell")).toHaveAttribute("data-ui-mode", "tv");
+    expect(screen.getByRole("region", { name: /spotlight/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /watch now/i })).toBeInTheDocument();
+
+    const tvSwitch = screen.getByRole("switch", { name: /tv mode/i });
+    expect(tvSwitch).toHaveAttribute("aria-checked", "true");
+
+    await user.click(tvSwitch);
+    expect(container.querySelector(".app-shell")).toHaveAttribute("data-ui-mode", "standard");
+    expect(screen.getByRole("button", { name: /add favorite/i })).toBeInTheDocument();
+    expect(screen.getByPlaceholderText(/paste any stream url/i)).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: /tv mode/i })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+
+    await user.click(screen.getByRole("switch", { name: /tv mode/i }));
+    expect(container.querySelector(".app-shell")).toHaveAttribute("data-ui-mode", "tv");
+    expect(screen.getByRole("region", { name: /spotlight/i })).toBeInTheDocument();
+    unmount();
+
+    // Fresh desktop UA session boots into StandardDashboard and flips live to TvHome
+    window.localStorage.clear();
+    setUserAgent(DESKTOP_UA);
+    const desktop = renderApp();
+    await waitFor(() => expect(api.getHealth).toHaveBeenCalledTimes(2));
+
+    expect(desktop.container.querySelector(".app-shell")).toHaveAttribute(
+      "data-ui-mode",
+      "standard",
+    );
+    expect(screen.getByRole("switch", { name: /tv mode/i })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+
+    await user.click(screen.getByRole("switch", { name: /tv mode/i }));
+    expect(desktop.container.querySelector(".app-shell")).toHaveAttribute("data-ui-mode", "tv");
+    expect(screen.getByRole("region", { name: /spotlight/i })).toBeInTheDocument();
   });
 
   it("shows loading state on /watch/:id until initial snapshot arrives, then Stream not found when missing", async () => {
@@ -122,11 +225,7 @@ describe("App routing and state wiring", () => {
       error: null,
       upsertStream: vi.fn(),
     });
-    rerender(
-      <MantineProvider forceColorScheme="dark">
-        <App />
-      </MantineProvider>,
-    );
+    rerender(<App />);
     expect(screen.getByText(/loading stream/i)).toBeInTheDocument();
     expect(screen.queryByText(/stream not found/i)).not.toBeInTheDocument();
 
@@ -137,16 +236,45 @@ describe("App routing and state wiring", () => {
       error: null,
       upsertStream: vi.fn(),
     });
-    rerender(
-      <MantineProvider forceColorScheme="dark">
-        <App />
-      </MantineProvider>,
-    );
+    rerender(<App />);
 
     expect(screen.getByText(/stream not found/i)).toBeInTheDocument();
     expect(screen.getByText(/stream may have been removed or deleted/i)).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: /back to dashboard/i }));
+
+    const backBtn = screen.getByRole("button", { name: /back to home/i });
+    expect(backBtn).toHaveFocus();
+    await user.click(backBtn);
     expect(window.location.pathname).toBe("/");
+  });
+
+  it("returns to / from Stream not found when pressing Escape or LG webOS keyCode 461", async () => {
+    window.history.replaceState(null, "", "/watch/missing");
+    vi.mocked(socketHook.useStreamsSocket).mockReturnValue({
+      streams: [],
+      connected: true,
+      initialized: true,
+      error: null,
+      upsertStream: vi.fn(),
+    });
+
+    renderApp();
+    await waitFor(() => expect(api.getHealth).toHaveBeenCalledTimes(1));
+
+    expect(screen.getByText(/stream not found/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /back to home/i })).toHaveFocus();
+
+    fireEvent.keyDown(window, { key: "Escape", code: "Escape", keyCode: 27 });
+    expect(window.location.pathname).toBe("/");
+    expect(screen.getByRole("heading", { name: /^favorites$/i })).toBeInTheDocument();
+
+    // Navigate back to missing route via popstate and test LG webOS Back (461)
+    window.history.pushState(null, "", "/watch/missing");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    await waitFor(() => expect(screen.getByText(/stream not found/i)).toBeInTheDocument());
+
+    fireEvent.keyDown(window, { key: "Unidentified", code: "", keyCode: 461 });
+    expect(window.location.pathname).toBe("/");
+    expect(screen.getByRole("heading", { name: /^favorites$/i })).toBeInTheDocument();
   });
 
   it("passes ?quality= query parameter as initialQuality to VideoPlayer on /watch/:id", async () => {
@@ -164,11 +292,110 @@ describe("App routing and state wiring", () => {
     await user.click(screen.getByRole("button", { name: /^home$/i }));
     expect(window.location.pathname).toBe("/");
     expect(window.location.search).toBe("");
-    expect(screen.getByText(/favorites/i)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: /^favorites$/i })).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /^watch$/i }));
     expect(window.location.pathname).toBe("/watch/s1");
     expect(screen.getByRole("button", { name: /quality/i })).toHaveTextContent("1080p60");
+  });
+
+  it("switches channels inside VideoPlayer via replaceState so Back returns to home", async () => {
+    const user = userEvent.setup();
+    vi.mocked(socketHook.useStreamsSocket).mockReturnValue({
+      streams: [runningStream, secondStream],
+      connected: true,
+      initialized: true,
+      error: null,
+      upsertStream: vi.fn(),
+    });
+    window.history.replaceState(null, "", "/watch/s1?quality=720p60");
+
+    const replaceSpy = vi.spyOn(window.history, "replaceState");
+    const pushSpy = vi.spyOn(window.history, "pushState");
+
+    renderApp();
+    await waitFor(() => expect(api.getHealth).toHaveBeenCalledTimes(1));
+
+    expect(screen.getByTestId("player-controls")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /quality/i })).toHaveTextContent("720p60");
+    expect(createPlayerMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({ url: "/streams/s1/stream.ts?quality=720p60" }),
+      expect.any(Object),
+    );
+
+    // Zap to s2 via ChannelStrip (ArrowDown -> ArrowRight -> Enter)
+    fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
+    expect(screen.getByRole("region", { name: /quick-switch channels/i })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "ArrowRight", code: "ArrowRight", keyCode: 39 });
+    fireEvent.keyDown(window, { key: "Enter", code: "Enter", keyCode: 13 });
+
+    expect(replaceSpy).toHaveBeenCalledWith(null, "", "/watch/s2");
+    expect(pushSpy).not.toHaveBeenCalled();
+    expect(window.location.pathname).toBe("/watch/s2");
+    expect(window.location.search).toBe("");
+
+    // New channel starts at its saved default quality ("720p") rather than stale 720p60
+    expect(screen.getByRole("button", { name: /quality/i })).toHaveTextContent("720p");
+    expect(createPlayerMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({ url: "/streams/s2/stream.ts?quality=720p" }),
+      expect.any(Object),
+    );
+
+    // Zap back to s1 via CH+ (keyCode 427) — still uses replaceState without pushing history
+    replaceSpy.mockClear();
+    fireEvent.keyDown(window, { key: "Unidentified", code: "", keyCode: 427 });
+    expect(replaceSpy).toHaveBeenCalledWith(null, "", "/watch/s1");
+    expect(pushSpy).not.toHaveBeenCalled();
+    expect(window.location.pathname).toBe("/watch/s1");
+    expect(screen.getByRole("button", { name: /quality/i })).toHaveTextContent("1080p60");
+
+    // Clicking Home returns cleanly to /
+    await user.click(screen.getByRole("button", { name: /^home$/i }));
+    expect(window.location.pathname).toBe("/");
+    expect(screen.getByRole("heading", { name: /^favorites$/i })).toBeInTheDocument();
+  });
+
+  it("displays and auto-dismisses TvHome Quick Play arrival toasts via ToastContainer", () => {
+    vi.useFakeTimers();
+    setUserAgent(WEBOS_UA);
+    vi.mocked(api.getHealth).mockImplementation(() => new Promise(() => {}));
+
+    const { rerender } = renderApp();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+
+    vi.mocked(socketHook.useStreamsSocket).mockReturnValue({
+      streams: [runningStream, quickPlayArrivalStream],
+      connected: true,
+      initialized: true,
+      error: null,
+      upsertStream: vi.fn(),
+    });
+    rerender(<App />);
+
+    const toast = screen.getByRole("status");
+    expect(toast).toHaveTextContent("Quick Play ready: Quick Play Live");
+
+    act(() => {
+      vi.advanceTimersByTime(4000);
+    });
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+
+    // Subsequent toast can also be dismissed manually
+    vi.mocked(socketHook.useStreamsSocket).mockReturnValue({
+      streams: [
+        runningStream,
+        quickPlayArrivalStream,
+        { ...quickPlayArrivalStream, id: "qp2", name: "Quick Play Two" },
+      ],
+      connected: true,
+      initialized: true,
+      error: null,
+      upsertStream: vi.fn(),
+    });
+    rerender(<App />);
+    expect(screen.getByRole("status")).toHaveTextContent("Quick Play ready: Quick Play Two");
+    fireEvent.click(screen.getByRole("button", { name: /dismiss notification/i }));
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 
   it("navigates directly to /watch/:id and renders VideoPlayer after Quick Play without waiting for WS stream_updated", async () => {
