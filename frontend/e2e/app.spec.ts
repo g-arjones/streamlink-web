@@ -7,6 +7,8 @@ import { fileURLToPath } from "node:url";
 import { expect, test, type Page, type Request } from "@playwright/test";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const WEBOS_USER_AGENT =
+  "Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/68.0.3440.106 Safari/537.36";
 
 interface RunningServer {
   baseUrl: string;
@@ -152,7 +154,7 @@ async function startE2eServer(port: number, dataDir: string): Promise<RunningSer
   return { baseUrl, stop };
 }
 
-test("stateless per-viewer streaming: favorite, live WS sync, per-viewer quality, quick play handoff, offline detection, and restart persistence", async ({
+test("TV-first Cinema Spotlight & Standard Mode: D-pad navigation, live WS sync, per-viewer quality, channel strip, quick play handoff, offline detection, persistence, and mode toggle", async ({
   browser,
 }) => {
   const port = await getFreePort();
@@ -164,6 +166,7 @@ test("stateless per-viewer streaming: favorite, live WS sync, per-viewer quality
   });
   const webosContext = await browser.newContext({
     viewport: { width: 1536, height: 856 },
+    userAgent: WEBOS_USER_AGENT,
   });
 
   try {
@@ -173,10 +176,22 @@ test("stateless per-viewer streaming: favorite, live WS sync, per-viewer quality
     const page1 = await desktopContext.newPage();
     const page2 = await webosContext.newPage();
     await Promise.all([page1.goto(baseUrl), page2.goto(baseUrl)]);
+
+    // 1. Page 1 boots in Standard Mode; Page 2 (LG webOS Chrome 68 UA) boots in TV Mode.
+    await expect(page1.locator(".app-shell")).toHaveAttribute("data-ui-mode", "standard");
+    await expect(page2.locator(".app-shell")).toHaveAttribute("data-ui-mode", "tv");
+    await expect(page1.getByRole("switch", { name: "TV Mode" })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+    await expect(page2.getByRole("switch", { name: "TV Mode" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
     await expect(page1.getByText("Connected", { exact: true })).toBeVisible();
     await expect(page2.getByText("Connected", { exact: true })).toBeVisible();
 
-    // 1. Add favorite via modal (no Start checkbox) -> pushed to Page 2 via WS with Watch directly.
+    // 2. Add favorite e2echan (720p60) via FavoriteModal on Page 1 -> live WS sync onto Page 2 TV Home.
     await page1.getByRole("button", { name: "Add Favorite" }).click();
     const dialog = page1.getByRole("dialog");
     await expect(dialog).toBeVisible();
@@ -188,26 +203,42 @@ test("stateless per-viewer streaming: favorite, live WS sync, per-viewer quality
     await expect(dialog.getByText("twitch", { exact: true })).toBeVisible();
     await expect(dialog.getByLabel("Name")).toHaveValue("e2echan");
 
-    await dialog.getByLabel("Quality").click();
-    await expect(page1.getByRole("option", { name: "1080p60" })).toBeVisible();
-    await expect(page1.getByRole("option", { name: "720p60" })).toBeVisible();
-    await expect(page1.getByRole("option", { name: "best" })).toBeVisible();
-    await page1.getByRole("option", { name: "720p60" }).click();
+    const qualitySelect = dialog.getByLabel("Quality");
+    await expect(qualitySelect.locator("option")).toHaveText([
+      "1080p60",
+      "720p60",
+      "best",
+      "worst",
+    ]);
+    await qualitySelect.selectOption("720p60");
+    await expect(qualitySelect).toHaveValue("720p60");
 
     await dialog.getByRole("button", { name: "Save Favorite" }).click();
     await expect(dialog).toBeHidden();
 
-    for (const page of [page1, page2]) {
-      await expect(page.getByText("e2echan", { exact: true })).toBeVisible();
-      await expect(page.getByRole("button", { name: "Watch" })).toBeVisible();
-      await expect(page.getByRole("button", { name: "Start" })).toHaveCount(0);
-      await expect(page.getByRole("button", { name: "Stop" })).toHaveCount(0);
-    }
+    await expect(
+      page1.getByRole("heading", { level: 3, name: "e2echan", exact: true }),
+    ).toBeVisible();
+    await expect(page1.getByRole("button", { name: "Watch" })).toBeVisible();
+    await expect(page1.getByRole("button", { name: "Start" })).toHaveCount(0);
+    await expect(page1.getByRole("button", { name: "Stop" })).toHaveCount(0);
 
-    // 2. Click Watch on both Page 1 (desktop) and Page 2 (LG webOS) -> independent per-viewer quality.
+    const tvFavRegion = page2.getByRole("region", { name: "Favorites" });
+    const tvFavCard1 = tvFavRegion.getByRole("button", { name: /\be2echan\b/ });
+    await expect(
+      page2.getByRole("heading", { level: 1, name: "e2echan", exact: true }),
+    ).toBeVisible();
+    await expect(page2.getByRole("button", { name: "Watch Now" })).toBeVisible();
+    await expect(page2.getByRole("button", { name: "Start" })).toHaveCount(0);
+    await expect(page2.getByRole("button", { name: "Stop" })).toHaveCount(0);
+    await expect(tvFavCard1).toBeVisible();
+    await expect(tvFavCard1).toHaveClass(/is-focused/);
+    await expect(tvFavCard1).toBeFocused();
+
+    // 3. Watch e2echan on Page 1 (click) and Page 2 (pure D-pad Enter on focused Favorite card).
     await Promise.all([
       page1.getByRole("button", { name: "Watch" }).click(),
-      page2.getByRole("button", { name: "Watch" }).click(),
+      page2.keyboard.press("Enter"),
     ]);
 
     await Promise.all([
@@ -215,23 +246,41 @@ test("stateless per-viewer streaming: favorite, live WS sync, per-viewer quality
       waitForVideoPlayback(page2, "Page 2 (720p60)"),
     ]);
 
-    // Verify webOS top-bar safe clearance on player-controls (top > 200).
+    // 4. Verify webOS top-bar safe clearance on player-controls (y > 200).
+    await page2.keyboard.press("ArrowUp");
+    await expect(page2.getByTestId("player-controls")).toBeVisible();
     const controlsBox = await page2.getByTestId("player-controls").boundingBox();
     expect(controlsBox).not.toBeNull();
     expect(controlsBox!.y).toBeGreaterThan(200);
 
-    // Switch Page 2's in-player Stream quality to 1080p60 while Page 1 remains on 720p60.
+    // 5. Switch Page 2's quality to 1080p60 via inline Quality pill bar while Page 1 stays on 720p60.
+    await page2.keyboard.press("ArrowRight");
+    await page2.keyboard.press("ArrowRight");
+    await page2.keyboard.press("ArrowRight");
+    await expect(page2.getByRole("button", { name: "Quality: 720p60" })).toBeFocused();
+
+    await page2.keyboard.press("Enter");
+    const qualityPillGroup = page2.getByRole("group", { name: "Stream quality" });
+    await expect(qualityPillGroup).toBeVisible();
+    await expect(
+      qualityPillGroup.getByRole("button", { name: "720p60", exact: true }),
+    ).toBeFocused();
+
+    await page2.keyboard.press("ArrowLeft");
+    await expect(
+      qualityPillGroup.getByRole("button", { name: "1080p60", exact: true }),
+    ).toBeFocused();
+
     const qualitySwitchResponsePromise = page2.waitForResponse(
       (res) => res.url().includes("/stream.ts") && res.url().includes("quality=1080p60"),
     );
-    await page2.getByRole("textbox", { name: "Stream quality" }).click();
-    await expect(page2.getByRole("option", { name: "1080p60" })).toBeVisible();
-    await page2.getByRole("option", { name: "1080p60" }).click();
+    await page2.keyboard.press("Enter");
     const switchResponse = await qualitySwitchResponsePromise;
     expect(switchResponse.status()).toBe(200);
 
-    await expect(page2.getByRole("textbox", { name: "Stream quality" })).toHaveValue("1080p60");
-    await expect(page1.getByRole("textbox", { name: "Stream quality" })).toHaveValue("720p60");
+    await expect(page2.getByRole("button", { name: "Quality: 1080p60" })).toBeVisible();
+    await page1.keyboard.press("ArrowUp");
+    await expect(page1.getByRole("button", { name: "Quality: 720p60" })).toBeVisible();
     await waitForVideoPlayback(page2, "Page 2 (1080p60)");
 
     await expect.poll(async () => await fetchStreamViewerCount(baseUrl, "e2echan")).toBe(2);
@@ -243,12 +292,23 @@ test("stateless per-viewer streaming: favorite, live WS sync, per-viewer quality
         open_qualities: ["1080p60", "720p60"],
       });
 
-    // 3. Return both pages to Dashboard -> verify viewer_count == 0 and active_processes == 0.
-    await page1.getByRole("button", { name: "Back" }).click();
-    await page2.getByRole("button", { name: "Back" }).click();
+    // 6. Return Page 1 via Home button and Page 2 via layered Escape (hide OSD -> return to TV Home).
+    await page1.keyboard.press("ArrowUp");
+    await page1.getByRole("button", { name: "Home" }).click();
+
+    await page2.keyboard.press("ArrowUp");
+    await expect(page2.getByTestId("player-controls")).toHaveAttribute("aria-hidden", "false");
+    await expect(page2.getByTestId("player-controls")).toHaveClass(/is-visible/);
+    await page2.keyboard.press("Escape");
+    await expect(page2.getByTestId("player-controls")).toHaveAttribute("aria-hidden", "true");
+    await expect(page2.getByTestId("player-controls")).toHaveClass(/is-hidden/);
+    await expect(page2.getByTestId("player-controls")).toHaveCSS("opacity", "0");
+    await expect(page2.locator("video")).toBeVisible();
+    await page2.keyboard.press("Escape");
 
     await expect(page1.getByRole("button", { name: "Watch" })).toBeVisible();
-    await expect(page2.getByRole("button", { name: "Watch" })).toBeVisible();
+    await expect(page2.getByRole("button", { name: "Watch Now" })).toBeVisible();
+    await expect(page2.locator("video")).toHaveCount(0);
 
     await expect.poll(async () => await fetchStreamViewerCount(baseUrl, "e2echan")).toBe(0);
     await expect
@@ -258,24 +318,95 @@ test("stateless per-viewer streaming: favorite, live WS sync, per-viewer quality
         open_qualities: [],
       });
 
-    // 4. Quick Play phone-to-TV handoff: submit on Page 1 -> appears on Page 2 -> Remove on Page 2.
+    // 7. Quick Play phone-to-TV handoff: submit on Page 1 -> top Quick Play strip above Hero on Page 2 -> Remove via D-pad.
     await page1.getByLabel("Quick play URL").fill("https://twitch.tv/quicke2e");
     await page1.getByRole("button", { name: "Quick Play" }).click();
-
-    await expect(page2.getByRole("heading", { name: "Quick Play" })).toBeVisible();
-    await expect(page2.getByText("https://twitch.tv/quicke2e")).toBeVisible();
     await waitForVideoPlayback(page1, "Page 1 Quick Play");
 
-    await page2.getByRole("button", { name: "Remove" }).click();
-    await expect(page2.getByText("https://twitch.tv/quicke2e")).toHaveCount(0);
+    const tvQuickPlaySection = page2.getByRole("region", { name: "Quick Play" });
+    const tvHeroSection = page2.getByRole("region", { name: "Spotlight" });
+    await expect(tvQuickPlaySection).toBeVisible();
+    await expect(tvQuickPlaySection.getByRole("button", { name: /quicke2e/ })).toBeFocused();
+    await expect(
+      tvHeroSection.getByRole("heading", { level: 1, name: "quicke2e", exact: true }),
+    ).toBeVisible();
+
+    const qpBox = await tvQuickPlaySection.boundingBox();
+    const heroBox = await tvHeroSection.boundingBox();
+    expect(qpBox).not.toBeNull();
+    expect(heroBox).not.toBeNull();
+    expect(qpBox!.y).toBeLessThan(heroBox!.y);
+
+    await page2.keyboard.press("ArrowDown");
+    await expect(page2.getByRole("button", { name: "Watch Now" })).toBeFocused();
+    await page2.keyboard.press("ArrowRight");
+    await page2.keyboard.press("ArrowRight");
+    await page2.keyboard.press("ArrowRight");
+    await expect(page2.getByRole("button", { name: "Remove" })).toBeFocused();
+    await page2.keyboard.press("Enter");
+
+    await expect(page2.getByRole("region", { name: "Quick Play" })).toHaveCount(0);
+    await expect(
+      page2.getByRole("heading", { level: 1, name: "e2echan", exact: true }),
+    ).toBeVisible();
 
     await expect.poll(async () => (await fetchE2eStats(baseUrl)).active_processes).toBe(0);
 
     await expect(page1.getByRole("heading", { name: "Stream not found" })).toBeVisible();
-    await page1.getByRole("button", { name: "Back to Dashboard" }).click();
+    await page1.getByRole("button", { name: "Back to Home" }).click();
     await expect(page1.getByText("https://twitch.tv/quicke2e")).toHaveCount(0);
 
-    // 5. Offline stream detection: Quick Play https://twitch.tv/offline -> terminal overlay without looping.
+    // 8. Add second favorite (e2echan2), watch on Page 2, open Quick-Switch Channel Strip via ArrowDown, zap with ArrowRight + Enter, and return directly to TV Home.
+    await page1.getByRole("button", { name: "Add Favorite" }).click();
+    const dialog2 = page1.getByRole("dialog");
+    await expect(dialog2).toBeVisible();
+    await dialog2.getByLabel(/^Stream URL/).fill("https://twitch.tv/e2echan2");
+    await dialog2.getByRole("button", { name: "Probe" }).click();
+    await expect(dialog2.getByLabel("Name")).toHaveValue("e2echan2");
+    await dialog2.getByRole("button", { name: "Save Favorite" }).click();
+    await expect(dialog2).toBeHidden();
+
+    const tvFavCard2 = tvFavRegion.getByRole("button", { name: /\be2echan2\b/ });
+    await expect(tvFavCard2).toBeVisible();
+    await expect(tvFavCard1).toBeFocused();
+
+    await page2.keyboard.press("Enter");
+    await expect(
+      page2.getByRole("heading", { level: 2, name: "e2echan", exact: true }),
+    ).toBeVisible();
+    await waitForVideoPlayback(page2, "Page 2 (e2echan before channel switch)");
+
+    await page2.keyboard.press("ArrowDown");
+    const channelStrip = page2.getByRole("region", { name: "Quick-Switch Channels" });
+    await expect(channelStrip).toBeVisible();
+    await expect(channelStrip.getByRole("button", { name: /\be2echan\b/ })).toBeFocused();
+
+    await page2.keyboard.press("ArrowRight");
+    await expect(channelStrip.getByRole("button", { name: /\be2echan2\b/ })).toBeFocused();
+    await page2.keyboard.press("Enter");
+
+    await expect(page2).toHaveURL(/\/watch\//);
+    await expect(
+      page2.getByRole("heading", { level: 2, name: "e2echan2", exact: true }),
+    ).toBeVisible();
+    await expect(page2.getByRole("region", { name: "Quick-Switch Channels" })).toHaveCount(0);
+    await waitForVideoPlayback(page2, "Page 2 (e2echan2 after channel switch)");
+
+    await expect.poll(async () => await fetchStreamViewerCount(baseUrl, "e2echan")).toBe(0);
+    await expect.poll(async () => await fetchStreamViewerCount(baseUrl, "e2echan2")).toBe(1);
+
+    await page2.keyboard.press("ArrowUp");
+    await page2.keyboard.press("ArrowLeft");
+    await expect(page2.getByRole("button", { name: "Home" })).toBeFocused();
+    await page2.keyboard.press("Enter");
+
+    await expect(page2).toHaveURL(/\/$/);
+    await expect(page2.getByRole("button", { name: "Watch Now" })).toBeVisible();
+    await expect(page2.locator("video")).toHaveCount(0);
+    await expect.poll(async () => await fetchStreamViewerCount(baseUrl, "e2echan2")).toBe(0);
+    await expect.poll(async () => (await fetchE2eStats(baseUrl)).active_processes).toBe(0);
+
+    // 9. Offline detection, restart server persistence, and TV Mode switch toggle on Page 1.
     let offlineStreamRequests = 0;
     const countOfflineStreamRequests = (req: Request) => {
       if (req.url().includes("/stream.ts")) {
@@ -302,32 +433,68 @@ test("stateless per-viewer streaming: favorite, live WS sync, per-viewer quality
     expect(statsAfterWait.active_processes).toBe(0);
     expect(offlineStreamRequests).toBe(1);
 
-    await page1.getByRole("button", { name: "Back to Dashboard" }).click();
+    await page1.getByRole("button", { name: "Back to Home" }).click();
 
-    // 6. Restart e2e_server.py against same data_dir -> persisted favorite loads cleanly, ephemeral Quick Play does not.
+    // Restart e2e_server.py against same data_dir -> persisted favorites load cleanly, ephemeral Quick Play does not.
     await server.stop();
     server = null;
     server = await startE2eServer(port, dataDir);
 
     await page2.reload();
+    await expect(page2.locator(".app-shell")).toHaveAttribute("data-ui-mode", "tv");
     await expect(page2.getByText("Connected", { exact: true })).toBeVisible();
     await expect(page1.getByText("Connected", { exact: true })).toBeVisible();
 
-    for (const page of [page1, page2]) {
-      await expect(page.getByText("e2echan", { exact: true })).toBeVisible();
-      await expect(page.getByRole("textbox", { name: "Quality for e2echan" })).toHaveValue(
-        "720p60",
-      );
-      await expect(page.getByRole("button", { name: "Watch" })).toBeVisible();
-      await expect(page.getByText("0 watching")).toBeVisible();
-      await expect(page.getByText("https://twitch.tv/offline")).toHaveCount(0);
-    }
+    const stdCard1 = page1
+      .locator("article.std-card")
+      .filter({ has: page1.getByRole("heading", { level: 3, name: "e2echan", exact: true }) });
+    const stdCard2 = page1
+      .locator("article.std-card")
+      .filter({ has: page1.getByRole("heading", { level: 3, name: "e2echan2", exact: true }) });
+    await expect(stdCard1.getByLabel("Quality for e2echan")).toHaveValue("720p60");
+    await expect(stdCard1.getByRole("button", { name: "Watch" })).toBeVisible();
+    await expect(stdCard1.getByText("0 watching")).toBeVisible();
+    await expect(stdCard2.getByLabel("Quality for e2echan2")).toHaveValue("best");
+    await expect(stdCard2.getByRole("button", { name: "Watch" })).toBeVisible();
+    await expect(stdCard2.getByText("0 watching")).toBeVisible();
+    await expect(page1.getByText("https://twitch.tv/offline")).toHaveCount(0);
+
+    await expect(
+      page2.getByRole("heading", { level: 1, name: "e2echan", exact: true }),
+    ).toBeVisible();
+    await expect(page2.getByRole("button", { name: "Watch Now" })).toBeVisible();
+    await expect(tvFavCard1).toBeVisible();
+    await expect(tvFavCard1).toContainText("720p60");
+    await expect(tvFavCard1).toContainText("0 watching");
+    await expect(tvFavCard2).toBeVisible();
+    await expect(tvFavCard2).toContainText("best");
+    await expect(tvFavCard2).toContainText("0 watching");
+    await expect(page2.getByText("https://twitch.tv/offline")).toHaveCount(0);
 
     expect(await fetchE2eStats(baseUrl)).toEqual({
       open_count: 0,
       active_processes: 0,
       open_qualities: [],
     });
+
+    // Flipping the TV Mode switch on Page 1 toggles between Standard Mode and TV Mode.
+    const page1ModeSwitch = page1.getByRole("switch", { name: "TV Mode" });
+    await expect(page1ModeSwitch).toHaveAttribute("aria-checked", "false");
+    await page1ModeSwitch.click();
+    await expect(page1.locator(".app-shell")).toHaveAttribute("data-ui-mode", "tv");
+    await expect(page1.getByRole("switch", { name: "TV Mode" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    await expect(page1.getByRole("button", { name: "Watch Now" })).toBeVisible();
+
+    await page1.getByRole("switch", { name: "TV Mode" }).click();
+    await expect(page1.locator(".app-shell")).toHaveAttribute("data-ui-mode", "standard");
+    await expect(page1.getByRole("switch", { name: "TV Mode" })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+    await expect(page1.getByRole("button", { name: "Add Favorite" })).toBeVisible();
   } finally {
     await Promise.allSettled([desktopContext.close(), webosContext.close()]);
     if (server !== null) {
