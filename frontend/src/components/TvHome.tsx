@@ -27,6 +27,7 @@ import type { StreamView } from "../api/types";
 import { normalizeRemoteKey, scrollFocusTargetIntoView } from "../navigation/remoteKeys";
 import { useZoneFocus, type ZoneConfig } from "../navigation/useZoneFocus";
 import { resolvePlatformTheme } from "../theme/platformTheme";
+import { CarouselRail } from "./CarouselRail";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { FavoriteModal } from "./FavoriteModal";
 import { ModeToggle } from "./ModeToggle";
@@ -763,7 +764,14 @@ export function TvHome({
             </h2>
             <span className="tv-section-count">{quickPlayStreams.length}</span>
           </div>
-          <div className="tv-qp-list">
+          <CarouselRail
+            className="tv-qp-carousel"
+            viewportClassName="tv-qp-list"
+            trackClassName="tv-qp-list__track"
+            itemCount={quickPlayStreams.length}
+            edgeMargin={56}
+            endPad={16}
+          >
             {quickPlayStreams.map((stream, index) => {
               const qpTheme = resolvePlatformTheme(stream);
               const focused = isFocused("quick-play-rail", index);
@@ -804,7 +812,7 @@ export function TvHome({
                 </button>
               );
             })}
-          </div>
+          </CarouselRail>
         </section>
       )}
 
@@ -1005,7 +1013,14 @@ export function TvHome({
           <span className="tv-section-count">{favorites.length}</span>
         </div>
 
-        <div className="tv-rail">
+        <CarouselRail
+          className="tv-rail-carousel"
+          viewportClassName="tv-rail"
+          trackClassName="tv-rail__track"
+          itemCount={favorites.length + 1}
+          edgeMargin={64}
+          endPad={18}
+        >
           {favorites.map((stream, index) => {
             const cardTheme = resolvePlatformTheme(stream);
             const focused = isFocused("favorites-rail", index);
@@ -1067,7 +1082,7 @@ export function TvHome({
             </span>
             <span className="tv-card--add__label">+ Add Favorite</span>
           </button>
-        </div>
+        </CarouselRail>
       </section>
 
       <FavoriteModal

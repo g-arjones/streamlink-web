@@ -282,11 +282,12 @@
 
 .cinema-channel-strip {
   margin-top: 12px;
-  padding: 12px 14px;
+  padding: 12px 0 4px 0;
   border-radius: var(--radius-md, 12px);
   border: 1px solid var(--border-strong, rgba(255, 255, 255, 0.22));
   background-color: rgba(11, 15, 24, 0.94);
   box-shadow: 0 18px 44px rgba(0, 0, 0, 0.72);
+  overflow: hidden;
   animation: cinema-strip-enter 160ms ease-out;
 }
 
@@ -294,7 +295,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 10px;
+  padding: 0 14px;
+  margin-bottom: 2px;
 }
 
 .cinema-channel-strip__title {
@@ -311,12 +313,16 @@
   color: var(--text-muted, rgba(244, 247, 251, 0.48));
 }
 
-.cinema-channel-strip__rail {
-  display: flex;
-  align-items: stretch;
-  overflow-x: auto;
-  padding: 4px;
-  margin: -4px;
+.cinema-channel-strip__carousel {
+  --carousel-edge-width: 56px;
+  --carousel-fade-solid-stop: 25%;
+  --carousel-fade-solid: rgba(11, 15, 24, 0.98);
+  --carousel-fade-mid: rgba(11, 15, 24, 0.74);
+  --carousel-fade-clear: rgba(11, 15, 24, 0);
+}
+
+.cinema-channel-strip__track {
+  padding: 10px 14px 12px 14px;
 }
 
 .cinema-channel-card {

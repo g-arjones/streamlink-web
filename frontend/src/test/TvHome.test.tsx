@@ -1151,4 +1151,31 @@ describe("TvHome", () => {
     );
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
+
+  it("wraps TV Favorites and Quick Play rails in scrollbar-free CarouselRail tracks", () => {
+    const qpStream: StreamView = {
+      ...favTwitch,
+      id: "qp1",
+      name: "Quick Play Live",
+      is_favorite: false,
+    };
+    const { container } = render(
+      <TvHome
+        streams={[qpStream, favKick, favTwitch]}
+        connected={true}
+        lanUrls={[]}
+        tvMode={true}
+        onToggleTvMode={vi.fn()}
+        onWatch={vi.fn()}
+      />,
+    );
+
+    const favViewport = container.querySelector('.tv-rail[data-carousel-rail="true"]');
+    expect(favViewport).not.toBeNull();
+    expect(favViewport?.querySelector(".cinema-carousel__track.tv-rail__track")).not.toBeNull();
+
+    const qpViewport = container.querySelector('.tv-qp-list[data-carousel-rail="true"]');
+    expect(qpViewport).not.toBeNull();
+    expect(qpViewport?.querySelector(".cinema-carousel__track.tv-qp-list__track")).not.toBeNull();
+  });
 });

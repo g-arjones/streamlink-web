@@ -1576,4 +1576,21 @@ describe("VideoPlayer", () => {
     expect(reconnectBtn).toHaveClass("cinema-osd-btn");
     expect(reconnectBtn).not.toHaveClass("cinema-btn--sm");
   });
+
+  it("wraps ChannelStrip channel cards in a scrollbar-free CarouselRail track", () => {
+    renderPlayer(runningStream, vi.fn(), null, {
+      streams: [runningStream, favoriteTwo],
+      onSwitchStream: vi.fn(),
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /^channels$/i }));
+    const strip = screen.getByRole("region", { name: /quick-switch channels/i });
+    const railViewport = strip.querySelector(
+      '.cinema-channel-strip__rail[data-carousel-rail="true"]',
+    );
+    expect(railViewport).not.toBeNull();
+    expect(
+      railViewport?.querySelector(".cinema-carousel__track.cinema-channel-strip__track"),
+    ).not.toBeNull();
+  });
 });

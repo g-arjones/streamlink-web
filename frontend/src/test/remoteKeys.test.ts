@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  computeCarouselScrollLeft,
   isTextInputTarget,
   normalizeRemoteKey,
   scrollFocusTargetIntoView,
@@ -104,5 +105,114 @@ describe("scrollFocusTargetIntoView", () => {
     expect(fallbackMock).toHaveBeenLastCalledWith();
 
     expect(() => scrollFocusTargetIntoView(null)).not.toThrow();
+  });
+
+  it("scrolls carousel rail horizontally with constant margin instead of calling scrollIntoView", () => {
+    const rail = document.createElement("div");
+    rail.dataset.carouselRail = "true";
+    rail.dataset.carouselEdgeMargin = "56";
+    rail.dataset.carouselEndPad = "14";
+
+    const track = document.createElement("div");
+    const cards = Array.from({ length: 6 }, (_, index) => {
+      const btn = document.createElement("button");
+      const left = 14 + index * 240;
+      Object.defineProperty(btn, "offsetLeft", { value: left, configurable: true });
+      Object.defineProperty(btn, "offsetWidth", { value: 228, configurable: true });
+      Object.defineProperty(btn, "offsetParent", { value: rail, configurable: true });
+      btn.scrollIntoView = vi.fn();
+      track.appendChild(btn);
+      return btn;
+    });
+    rail.appendChild(track);
+    document.body.appendChild(rail);
+
+    Object.defineProperty(rail, "clientWidth", { value: 1184, configurable: true });
+    Object.defineProperty(rail, "scrollWidth", { value: 1456, configurable: true });
+    let scrollLeftValue = 0;
+    Object.defineProperty(rail, "scrollLeft", {
+      get: () => scrollLeftValue,
+      set: (value: number) => {
+        scrollLeftValue = value;
+      },
+      configurable: true,
+    });
+    const scrollToSpy = vi.fn((options?: ScrollToOptions | number) => {
+      if (typeof options === "object" && options !== null && typeof options.left === "number") {
+        scrollLeftValue = options.left;
+      }
+    });
+    rail.scrollTo = scrollToSpy as unknown as typeof rail.scrollTo;
+
+    try {
+      // Initial focus on card 4 (index 4: [974, 1202]) snaps with behavior "auto" so it sits 56px clear of right edge
+      scrollFocusTargetIntoView(cards[4]);
+      expect(cards[4].scrollIntoView).not.toHaveBeenCalled();
+      expect(scrollToSpy).toHaveBeenLastCalledWith({ left: 74, behavior: "auto" });
+      expect(scrollLeftValue).toBe(74);
+
+      // Moving to last card (index 5: [1214, 1442]) glides smoothly to maxScroll (272) for exact 14px right margin
+      scrollFocusTargetIntoView(cards[5]);
+      expect(cards[5].scrollIntoView).not.toHaveBeenCalled();
+      expect(scrollToSpy).toHaveBeenLastCalledWith({ left: 272, behavior: "smooth" });
+      expect(scrollLeftValue).toBe(272);
+
+      // Moving back to card 1 (index 1: [254, 482]) glides smoothly so it sits 56px clear of left edge
+      scrollFocusTargetIntoView(cards[1]);
+      expect(scrollToSpy).toHaveBeenLastCalledWith({ left: 198, behavior: "smooth" });
+      expect(scrollLeftValue).toBe(198);
+
+      // Moving to first card (index 0: [14, 242]) glides smoothly to 0 for exact 14px left margin
+      scrollFocusTargetIntoView(cards[0]);
+      expect(scrollToSpy).toHaveBeenLastCalledWith({ left: 0, behavior: "smooth" });
+      expect(scrollLeftValue).toBe(0);
+    } finally {
+      rail.remove();
+    }
+  });
+});
+
+describe("computeCarouselScrollLeft", () => {
+  const base = {
+    itemWidth: 228,
+    clientWidth: 1184,
+    scrollWidth: 1456,
+    edgeMargin: 56,
+    endPadLeft: 14,
+    endPadRight: 14,
+  };
+
+  it("returns 0 when content fits without horizontal overflow", () => {
+    expect(
+      computeCarouselScrollLeft({
+        ...base,
+        scrollWidth: 1000,
+        itemLeft: 500,
+        currentScrollLeft: 0,
+      }),
+    ).toBe(0);
+  });
+
+  it("keeps first and last cards flush to constant end padding and interior cards clear of edge fades", () => {
+    expect(computeCarouselScrollLeft({ ...base, itemLeft: 14, currentScrollLeft: 200 })).toBe(0);
+    expect(computeCarouselScrollLeft({ ...base, itemLeft: 1214, currentScrollLeft: 0 })).toBe(272);
+    expect(computeCarouselScrollLeft({ ...base, itemLeft: 494, currentScrollLeft: 0 })).toBe(0);
+    expect(computeCarouselScrollLeft({ ...base, itemLeft: 974, currentScrollLeft: 0 })).toBe(74);
+    expect(computeCarouselScrollLeft({ ...base, itemLeft: 254, currentScrollLeft: 272 })).toBe(198);
+  });
+
+  it("caps safe edge margin cleanly on narrow viewports so scroll target never oscillates", () => {
+    expect(
+      computeCarouselScrollLeft({
+        itemLeft: 300,
+        itemWidth: 228,
+        clientWidth: 260,
+        scrollWidth: 900,
+        currentScrollLeft: 0,
+        edgeMargin: 64,
+        endPadLeft: 14,
+        endPadRight: 14,
+      }),
+    ).toBe(284);
   });
 });

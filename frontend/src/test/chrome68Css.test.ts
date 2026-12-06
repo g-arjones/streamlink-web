@@ -166,4 +166,20 @@ describe("Chrome 68 CSS compatibility audit", () => {
     expect(metaTitleDecls["flex-basis"]).toBe("100%");
     expect(metaTitleDecls["margin-top"]).toBeTruthy();
   });
+
+  it("hides horizontal scrollbars and uses an inline-flex carousel track so Chrome 68 preserves right padding", () => {
+    const primitivesRoot = parseStylesheet("primitives.css");
+    const viewportDecls = getRuleDecls(primitivesRoot, ".cinema-carousel__viewport");
+    expect(viewportDecls["overflow-x"]).toBe("auto");
+    expect(viewportDecls["scrollbar-width"]).toBe("none");
+
+    const webkitScrollbarDecls = getRuleDecls(
+      primitivesRoot,
+      ".cinema-carousel__viewport::-webkit-scrollbar",
+    );
+    expect(webkitScrollbarDecls.display).toBe("none");
+
+    const trackDecls = getRuleDecls(primitivesRoot, ".cinema-carousel__track");
+    expect(trackDecls.display).toBe("inline-flex");
+  });
 });
