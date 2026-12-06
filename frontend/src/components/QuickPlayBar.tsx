@@ -1,5 +1,6 @@
-import { Alert, Badge, Button, Card, Group, Select, Stack, Text, TextInput } from "@mantine/core";
-import { AlertCircle, Play, Search } from "lucide-react";
+import "../styles/primitives.css";
+import "../styles/standard-dashboard.css";
+import { AlertCircle, Play, Search, X, Zap } from "lucide-react";
 import { useState, type FormEvent } from "react";
 import { probeUrl, quickPlay } from "../api/client";
 import type { StreamMetadata, StreamView } from "../api/types";
@@ -76,91 +77,95 @@ export function QuickPlayBar({ onWatch, onStreamReady }: QuickPlayBarProps) {
   }
 
   return (
-    <Card withBorder padding="lg" radius="md">
-      <Stack gap="sm">
-        <Group justify="space-between" align="center">
-          <Text fw={700} size="lg">
-            Quick Play
-          </Text>
-          {probedMetadata && (
-            <Group gap="xs">
-              <Badge variant="light" color="blue">
-                {probedMetadata.plugin}
-              </Badge>
-              {probedMetadata.author && <Badge variant="outline">{probedMetadata.author}</Badge>}
-              {probedMetadata.title && (
-                <Text size="sm" c="dimmed" lineClamp={1}>
-                  {probedMetadata.title}
-                </Text>
-              )}
-            </Group>
-          )}
-        </Group>
+    <div className="std-qp-bar">
+      <div className="std-qp-bar__header">
+        <span className="std-qp-bar__title">
+          <Zap size={18} aria-hidden="true" />
+          <span>Quick Play</span>
+        </span>
 
-        <form onSubmit={handleSubmit}>
-          <Group align="stretch" gap="sm" wrap="wrap">
-            <TextInput
-              aria-label="Quick play URL"
-              placeholder="Paste any stream URL (Twitch, YouTube, Kick...)"
-              value={url}
-              onChange={(event) => {
-                setUrl(event.currentTarget.value);
-                if (probedMetadata) {
-                  setProbedMetadata(null);
-                }
-                if (error) {
-                  setError(null);
-                }
-              }}
-              size="lg"
-              style={{ flex: 1, minWidth: 260 }}
-              disabled={launching}
-            />
-            <Select
-              aria-label="Quick play quality"
-              data={qualityOptions}
-              value={quality}
-              onChange={(value) => setQuality(value ?? "best")}
-              allowDeselect={false}
-              comboboxProps={{ transitionProps: { duration: 0 } }}
-              size="lg"
-              w={{ base: "100%", sm: 160 }}
-              disabled={launching}
-            />
-            <Button
-              type="button"
-              variant="light"
-              size="lg"
-              leftSection={<Search size={18} />}
-              loading={probing}
-              disabled={launching}
-              onClick={handleProbe}
-            >
-              Inspect
-            </Button>
-            <Button
-              type="submit"
-              size="lg"
-              leftSection={<Play size={18} />}
-              loading={launching}
-              disabled={probing}
-            >
-              Quick Play
-            </Button>
-          </Group>
-        </form>
-
-        {error && (
-          <Alert
-            color="red"
-            icon={<AlertCircle size={18} />}
-            withCloseButton
-            onClose={() => setError(null)}
-          >
-            {error}
-          </Alert>
+        {probedMetadata && (
+          <div className="std-qp-bar__preview">
+            <span className="cinema-badge cinema-badge--accent">{probedMetadata.plugin}</span>
+            {probedMetadata.author && <span className="cinema-badge">{probedMetadata.author}</span>}
+            {probedMetadata.title && (
+              <span className="cinema-meta-title">{probedMetadata.title}</span>
+            )}
+          </div>
         )}
-      </Stack>
-    </Card>
+      </div>
+
+      <form onSubmit={handleSubmit}>
+        <div className="std-qp-bar__controls">
+          <input
+            type="text"
+            aria-label="Quick play URL"
+            placeholder="Paste any stream URL (Twitch, YouTube, Kick...)"
+            value={url}
+            onChange={(event) => {
+              setUrl(event.currentTarget.value);
+              if (probedMetadata) {
+                setProbedMetadata(null);
+              }
+              if (error) {
+                setError(null);
+              }
+            }}
+            disabled={launching}
+            className="cinema-input cinema-focusable std-qp-bar__input"
+          />
+
+          <select
+            aria-label="Quick play quality"
+            value={quality}
+            onChange={(event) => setQuality(event.currentTarget.value)}
+            disabled={launching}
+            className="cinema-select cinema-focusable std-qp-bar__select"
+          >
+            {qualityOptions.map((option) => (
+              <option key={option} value={option}>
+                {option}
+              </option>
+            ))}
+          </select>
+
+          <button
+            type="button"
+            disabled={launching || probing}
+            aria-busy={probing}
+            onClick={() => void handleProbe()}
+            className="cinema-btn cinema-btn--secondary cinema-focusable"
+          >
+            <Search size={18} aria-hidden="true" />
+            <span>Inspect</span>
+          </button>
+
+          <button
+            type="submit"
+            disabled={probing || launching}
+            aria-busy={launching}
+            className="cinema-btn cinema-btn--primary cinema-focusable"
+          >
+            <Play size={18} aria-hidden="true" />
+            <span>Quick Play</span>
+          </button>
+        </div>
+      </form>
+
+      {error && (
+        <div role="alert" className="cinema-alert cinema-alert--error">
+          <AlertCircle size={18} aria-hidden="true" />
+          <span>{error}</span>
+          <button
+            type="button"
+            aria-label="Dismiss quick play error"
+            onClick={() => setError(null)}
+            className="std-alert-dismiss cinema-focusable"
+          >
+            <X size={16} aria-hidden="true" />
+          </button>
+        </div>
+      )}
+    </div>
   );
 }

@@ -217,9 +217,8 @@ describe("Dashboard", () => {
     vi.mocked(api.updateStream).mockResolvedValue({ ...favWatching, quality: "720p60" });
     renderDashboard(vi.fn(), [favWatching]);
 
-    const qualityInput = screen.getByRole("textbox", { name: /quality for channel one/i });
-    await user.click(qualityInput);
-    await user.click(screen.getByText("720p60"));
+    const qualitySelect = screen.getByRole("combobox", { name: /quality for channel one/i });
+    await user.selectOptions(qualitySelect, "720p60");
 
     await waitFor(() => expect(api.updateStream).toHaveBeenCalledWith("f1", { quality: "720p60" }));
   });
@@ -309,14 +308,13 @@ describe("Dashboard", () => {
     renderDashboard(onWatch, []);
 
     const quickUrlInput = screen.getByLabelText(/quick play url/i);
-    const quickQualitySelect = screen.getByRole("textbox", { name: /quick play quality/i });
+    const quickQualitySelect = screen.getByRole("combobox", { name: /quick play quality/i });
 
     await user.type(quickUrlInput, "https://twitch.tv/first");
     await user.click(screen.getByRole("button", { name: /inspect/i }));
     expect(await screen.findByText("First Stream Title")).toBeInTheDocument();
 
-    await user.click(quickQualitySelect);
-    await user.click(screen.getByText("1080p60"));
+    await user.selectOptions(quickQualitySelect, "1080p60");
     expect(quickQualitySelect).toHaveValue("1080p60");
 
     // Editing URL clears stale probed metadata.

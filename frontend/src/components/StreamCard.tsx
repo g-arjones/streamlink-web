@@ -1,8 +1,10 @@
-import { ActionIcon, Alert, Badge, Button, Card, Group, Select, Stack, Text } from "@mantine/core";
+import "../styles/primitives.css";
+import "../styles/standard-dashboard.css";
 import { AlertCircle, Pencil, RefreshCw, Trash2, Tv, Users } from "lucide-react";
-import { useState } from "react";
+import { useState, type CSSProperties } from "react";
 import { deleteStream, probeStream, updateStream } from "../api/client";
 import type { StreamView } from "../api/types";
+import { resolvePlatformTheme } from "../theme/platformTheme";
 import { buildQualityOptions, getErrorMessage } from "./streamHelpers";
 
 type BusyAction = "probe" | "quality" | "delete" | null;
@@ -17,6 +19,7 @@ export function StreamCard({ stream, onWatch, onEdit }: StreamCardProps) {
   const [busyAction, setBusyAction] = useState<BusyAction>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const theme = resolvePlatformTheme(stream);
   const qualityOptions = buildQualityOptions(
     stream.last_metadata?.available_qualities,
     stream.quality,
@@ -26,6 +29,13 @@ export function StreamCard({ stream, onWatch, onEdit }: StreamCardProps) {
     stream.last_metadata?.category,
     stream.last_metadata?.plugin,
   ].filter((part): part is string => Boolean(part));
+
+  const cardStyle = {
+    "--card-accent": theme.accent,
+    "--card-contrast": theme.accentContrast,
+    "--card-glow": theme.glowTint,
+    "--card-tint": theme.cardTint,
+  } as CSSProperties;
 
   async function runAction(action: Exclude<BusyAction, null>, task: () => Promise<unknown>) {
     setError(null);
@@ -39,7 +49,7 @@ export function StreamCard({ stream, onWatch, onEdit }: StreamCardProps) {
     }
   }
 
-  function handleQualityChange(nextQuality: string | null) {
+  function handleQualityChange(nextQuality: string) {
     if (!nextQuality || nextQuality === stream.quality) {
       return;
     }
@@ -47,111 +57,103 @@ export function StreamCard({ stream, onWatch, onEdit }: StreamCardProps) {
   }
 
   return (
-    <Card withBorder padding="lg" radius="md">
-      <Stack gap="sm" justify="space-between" h="100%">
-        <Stack gap="xs">
-          <Text fw={700} size="lg" lineClamp={1}>
-            {stream.name}
-          </Text>
+    <article className="std-card" data-platform={theme.key} style={cardStyle}>
+      <div className="std-card__stripe" aria-hidden="true" />
 
-          {stream.last_metadata?.title ? (
-            <Text fw={500} size="sm" lineClamp={2}>
-              {stream.last_metadata.title}
-            </Text>
-          ) : (
-            <Text size="sm" c="dimmed" lineClamp={1}>
-              {stream.url}
-            </Text>
-          )}
+      <div className="std-card__body">
+        <div className="std-card__head">
+          <span className="std-platform-badge">{theme.label}</span>
+        </div>
 
-          {metaParts.length > 0 && (
-            <Text size="xs" c="dimmed" lineClamp={1}>
-              {metaParts.join(" • ")}
-            </Text>
-          )}
+        <h3 className="std-card__title">{stream.name}</h3>
 
-          <Group gap="xs" wrap="wrap">
-            <Badge
-              variant={stream.viewer_count > 0 ? "light" : "outline"}
-              color={stream.viewer_count > 0 ? "green" : "gray"}
-              leftSection={<Users size={12} />}
-              size="md"
-            >
-              {stream.viewer_count} watching
-            </Badge>
-            <Badge variant="outline" color="blue" size="md">
-              {stream.player_mode}
-            </Badge>
-          </Group>
+        {stream.last_metadata?.title ? (
+          <p className="std-card__subtitle">{stream.last_metadata.title}</p>
+        ) : (
+          <p className="std-card__subtitle std-card__subtitle--url">{stream.url}</p>
+        )}
 
-          {error && (
-            <Alert color="red" icon={<AlertCircle size={16} />} p="xs">
-              {error}
-            </Alert>
-          )}
-        </Stack>
+        {metaParts.length > 0 && <p className="std-card__meta-line">{metaParts.join(" • ")}</p>}
 
-        <Stack gap="xs">
-          <Group gap="xs" align="center" wrap="nowrap">
-            <Select
-              aria-label={`Quality for ${stream.name}`}
-              data={qualityOptions}
-              value={stream.quality}
-              onChange={handleQualityChange}
-              allowDeselect={false}
-              comboboxProps={{ transitionProps: { duration: 0 } }}
-              size="md"
-              style={{ flex: 1 }}
-              disabled={busyAction !== null}
-            />
-            <ActionIcon
-              aria-label={`Refresh metadata for ${stream.name}`}
-              title="Refresh metadata"
-              variant="light"
-              size="xl"
-              loading={busyAction === "probe"}
-              disabled={busyAction !== null && busyAction !== "probe"}
-              onClick={() => void runAction("probe", () => probeStream(stream.id))}
-            >
-              <RefreshCw size={18} />
-            </ActionIcon>
-          </Group>
+        <div className="std-card__badges">
+          <span className={`cinema-badge${stream.viewer_count > 0 ? " std-badge-live" : ""}`}>
+            <Users size={12} aria-hidden="true" />
+            <span>{stream.viewer_count} watching</span>
+          </span>
+          <span className="cinema-badge cinema-badge--accent">{stream.player_mode}</span>
+        </div>
 
-          <Group gap="xs" wrap="nowrap">
-            <Button
-              size="md"
-              leftSection={<Tv size={18} />}
-              style={{ flex: 1 }}
-              onClick={() => onWatch(stream.id)}
-            >
-              Watch
-            </Button>
+        {error && (
+          <div role="alert" className="cinema-alert cinema-alert--error">
+            <AlertCircle size={16} aria-hidden="true" />
+            <span>{error}</span>
+          </div>
+        )}
+      </div>
 
-            <ActionIcon
-              aria-label={`Edit ${stream.name}`}
-              title={`Edit ${stream.name}`}
-              variant="subtle"
-              size="xl"
-              disabled={busyAction !== null}
-              onClick={() => onEdit(stream)}
-            >
-              <Pencil size={18} />
-            </ActionIcon>
-            <ActionIcon
-              aria-label={`Delete ${stream.name}`}
-              title={`Delete ${stream.name}`}
-              color="red"
-              variant="subtle"
-              size="xl"
-              loading={busyAction === "delete"}
-              disabled={busyAction !== null && busyAction !== "delete"}
-              onClick={() => void runAction("delete", () => deleteStream(stream.id))}
-            >
-              <Trash2 size={18} />
-            </ActionIcon>
-          </Group>
-        </Stack>
-      </Stack>
-    </Card>
+      <div className="std-card__footer">
+        <div className="std-card__row">
+          <select
+            aria-label={`Quality for ${stream.name}`}
+            value={stream.quality}
+            onChange={(event) => handleQualityChange(event.currentTarget.value)}
+            disabled={busyAction !== null}
+            className="cinema-select cinema-focusable std-card__select"
+          >
+            {qualityOptions.map((option) => (
+              <option key={option} value={option}>
+                {option}
+              </option>
+            ))}
+          </select>
+
+          <button
+            type="button"
+            aria-label={`Refresh metadata for ${stream.name}`}
+            title="Refresh metadata"
+            aria-busy={busyAction === "probe"}
+            disabled={busyAction !== null}
+            onClick={() => void runAction("probe", () => probeStream(stream.id))}
+            className="cinema-btn cinema-btn--secondary cinema-focusable std-icon-btn"
+          >
+            <RefreshCw size={18} aria-hidden="true" />
+          </button>
+        </div>
+
+        <div className="std-card__row">
+          <button
+            type="button"
+            onClick={() => onWatch(stream.id)}
+            className="cinema-btn cinema-focusable std-card__watch-btn"
+          >
+            <Tv size={18} aria-hidden="true" />
+            <span>Watch</span>
+          </button>
+
+          <button
+            type="button"
+            aria-label={`Edit ${stream.name}`}
+            title={`Edit ${stream.name}`}
+            disabled={busyAction !== null}
+            onClick={() => onEdit(stream)}
+            className="cinema-btn cinema-btn--subtle cinema-focusable std-icon-btn"
+          >
+            <Pencil size={18} aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            aria-label={`Delete ${stream.name}`}
+            title={`Delete ${stream.name}`}
+            aria-busy={busyAction === "delete"}
+            disabled={busyAction !== null}
+            onClick={() => void runAction("delete", () => deleteStream(stream.id))}
+            className="cinema-btn cinema-btn--danger cinema-focusable std-icon-btn"
+          >
+            <Trash2 size={18} aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+    </article>
   );
 }
