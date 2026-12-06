@@ -342,4 +342,31 @@ describe("StandardDashboard", () => {
     const favSection = screen.getByRole("region", { name: /favorites/i });
     expect(await within(favSection).findByRole("alert")).toHaveTextContent("Probe timed out");
   });
+
+  it("persists offline alert banner on offline cards and clears it when stream comes back online", () => {
+    const offlineCard: StreamView = { ...favIdle, is_offline: true };
+    const { rerender } = renderStandardDashboard({ streams: [offlineCard, favWatching] });
+
+    const articles = screen.getAllByRole("article");
+    const offlineArticle = articles.find((el) => el.textContent?.includes("Channel Two"));
+    const onlineArticle = articles.find((el) => el.textContent?.includes("Channel One"));
+    expect(offlineArticle).toBeDefined();
+    expect(onlineArticle).toBeDefined();
+
+    expect(within(offlineArticle!).getByRole("alert")).toHaveTextContent("Stream is offline");
+    expect(within(onlineArticle!).queryByRole("alert")).not.toBeInTheDocument();
+
+    rerender(
+      <StandardDashboard
+        streams={[{ ...favIdle, is_offline: false }, favWatching]}
+        connected={true}
+        lanUrls={[]}
+        tvMode={false}
+        onToggleTvMode={vi.fn()}
+        onWatch={vi.fn()}
+      />,
+    );
+
+    expect(within(offlineArticle!).queryByRole("alert")).not.toBeInTheDocument();
+  });
 });

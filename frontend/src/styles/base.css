@@ -115,6 +115,10 @@ button {
   margin-top: 14px;
 }
 
+.cinema-status-card > :first-child {
+  margin-top: 0;
+}
+
 .cinema-status-card__icon {
   display: inline-flex;
   align-items: center;
@@ -136,7 +140,9 @@ button {
 }
 
 .cinema-status-card__title {
-  margin: 0;
+  margin-right: 0;
+  margin-bottom: 0;
+  margin-left: 0;
   font-size: 24px;
   font-weight: 800;
   color: var(--text-primary, #f4f7fb);
@@ -147,7 +153,9 @@ button {
 }
 
 .cinema-status-card__text {
-  margin: 0;
+  margin-right: 0;
+  margin-bottom: 0;
+  margin-left: 0;
   font-size: var(--text-meta, 14px);
   line-height: 1.45;
   color: var(--text-secondary, rgba(244, 247, 251, 0.72));

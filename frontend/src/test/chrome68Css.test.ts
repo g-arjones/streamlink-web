@@ -125,4 +125,22 @@ describe("Chrome 68 CSS compatibility audit", () => {
       ).toBe("100%");
     }
   });
+
+  it("prevents margin: 0 child rules from clobbering parent > * + * spacing", () => {
+    const baseRoot = parseStylesheet("base.css");
+    for (const selector of [".cinema-status-card__title", ".cinema-status-card__text"]) {
+      expect(
+        getRuleDecls(baseRoot, selector).margin,
+        `base.css ${selector} must not use shorthand margin that clobbers .cinema-status-card > * + *`,
+      ).toBeUndefined();
+    }
+
+    const stdRoot = parseStylesheet("standard-dashboard.css");
+    for (const selector of [".std-card__title", ".std-card__subtitle", ".std-card__meta-line"]) {
+      expect(
+        getRuleDecls(stdRoot, selector).margin,
+        `standard-dashboard.css ${selector} must not use shorthand margin that clobbers .std-card__body > * + *`,
+      ).toBeUndefined();
+    }
+  });
 });
