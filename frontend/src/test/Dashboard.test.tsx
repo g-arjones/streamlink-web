@@ -343,14 +343,13 @@ describe("Dashboard", () => {
     // FavoriteModal also resets unsupported quality when re-probing.
     await user.click(screen.getByRole("button", { name: /add favorite/i }));
     const modalUrlInput = screen.getByLabelText(/stream url/i);
-    const modalQualitySelect = screen.getByRole("textbox", { name: /^quality$/i });
+    const modalQualitySelect = screen.getByRole("combobox", { name: /^quality$/i });
 
     await user.type(modalUrlInput, "https://twitch.tv/fav1");
     await user.click(screen.getByRole("button", { name: /probe/i }));
     expect(await screen.findByText("Fav First Title")).toBeInTheDocument();
 
-    await user.click(modalQualitySelect);
-    await user.click(screen.getByText("1080p60"));
+    await user.selectOptions(modalQualitySelect, "1080p60");
     expect(modalQualitySelect).toHaveValue("1080p60");
 
     await user.clear(modalUrlInput);
