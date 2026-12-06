@@ -9,6 +9,9 @@ dist/
 build/
 *.egg-info/
 
+# Superpowers
+.superpowers/
+
 # Runtime data
 data/
 
