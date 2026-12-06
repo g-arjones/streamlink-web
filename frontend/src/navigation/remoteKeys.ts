@@ -28,6 +28,7 @@ const KEY_MAP: Readonly<Record<string, RemoteAction>> = {
   Esc: "back",
   GoBack: "back",
   BrowserBack: "back",
+  XF86Back: "back",
   Back: "back",
   MediaPlay: "play",
   MediaPause: "pause",

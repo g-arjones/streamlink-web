@@ -17,12 +17,18 @@ describe("normalizeRemoteKey", () => {
     expect(normalizeRemoteKey({ key: "Select", code: "", keyCode: 0 })).toBe("ok");
     expect(normalizeRemoteKey({ key: "Escape", code: "Escape", keyCode: 27 })).toBe("back");
     expect(normalizeRemoteKey({ key: "MediaPlayPause", code: "", keyCode: 0 })).toBe("play_pause");
+    expect(normalizeRemoteKey({ key: "MediaPlay", code: "", keyCode: 0 })).toBe("play");
+    expect(normalizeRemoteKey({ key: "MediaPause", code: "", keyCode: 0 })).toBe("pause");
+    expect(normalizeRemoteKey({ key: "MediaStop", code: "", keyCode: 0 })).toBe("stop");
+    expect(normalizeRemoteKey({ key: "ChannelUp", code: "", keyCode: 0 })).toBe("channel_up");
+    expect(normalizeRemoteKey({ key: "ChannelDown", code: "", keyCode: 0 })).toBe("channel_down");
   });
 
   it("maps LG webOS legacy keyCodes for Back, Stop, Play, Pause, and Channel Up/Down", () => {
     expect(normalizeRemoteKey({ key: "Unidentified", code: "", keyCode: 461 })).toBe("back");
     expect(normalizeRemoteKey({ key: "GoBack", code: "", keyCode: 0 })).toBe("back");
     expect(normalizeRemoteKey({ key: "BrowserBack", code: "", keyCode: 0 })).toBe("back");
+    expect(normalizeRemoteKey({ key: "XF86Back", code: "", keyCode: 0 })).toBe("back");
     expect(normalizeRemoteKey({ key: "Unidentified", code: "", keyCode: 413 })).toBe("stop");
     expect(normalizeRemoteKey({ key: "Unidentified", code: "", keyCode: 415 })).toBe("play");
     expect(normalizeRemoteKey({ key: "Unidentified", code: "", keyCode: 19 })).toBe("pause");
