@@ -149,6 +149,7 @@ export function TvHome({
     quickPlayIds: quickPlayStreams.map((stream) => stream.id),
   });
   const pendingFocusIdRef = useRef<string | null>(null);
+  const modalModeRef = useRef<"add" | "edit" | null>(null);
   const spotlightedStreamIdRef = useRef<string | null>(null);
   const lastHeroActionsStreamIdRef = useRef<string | null>(null);
   const setFocusRef = useRef<(zoneId: string, index?: number) => void>(() => {});
@@ -189,7 +190,9 @@ export function TvHome({
     !streams.some((stream) => stream.id === editingStream.id);
   const activeModalOpen = modalOpen && !editingStreamRemoved;
   const activeQualityPickerOpen = qualityPickerOpen && directSpotlight !== null;
-  const isZoneFocusEnabled = !activeModalOpen && !activeDeleteTarget && !activeQualityPickerOpen;
+  const modalOverlayOpen = activeModalOpen || Boolean(activeDeleteTarget);
+  const modalOverlayOpenRef = useRef(modalOverlayOpen);
+  const isZoneFocusEnabled = !modalOverlayOpen && !activeQualityPickerOpen;
 
   const focusedZoneStateRef = useRef<{ zoneId: string; index: number }>({
     zoneId: quickPlayStreams.length > 0 ? "quick-play-rail" : "favorites-rail",
@@ -291,6 +294,8 @@ export function TvHome({
 
   const openAddModal = useCallback(() => {
     setActionError(null);
+    pendingFocusIdRef.current = null;
+    modalModeRef.current = "add";
     setEditingStream(null);
     setModalOpen(true);
   }, []);
@@ -314,6 +319,8 @@ export function TvHome({
           return;
         }
         if (index === 3) {
+          pendingFocusIdRef.current = null;
+          modalModeRef.current = "edit";
           setEditingStream(stream);
           setModalOpen(true);
           return;
@@ -424,6 +431,26 @@ export function TvHome({
   setFocusRef.current = setFocus;
   focusedZoneStateRef.current = { zoneId: activeZone, index: activeIndex };
 
+  const focusRailItem = useCallback(
+    (zoneId: "quick-play-rail" | "favorites-rail", index: number, streamId: string | null) => {
+      setQualityPickerOpen(false);
+      setFocus(zoneId, index);
+      setSpotlightedStreamId(streamId);
+    },
+    [setFocus],
+  );
+
+  const focusHeroButton = useCallback(
+    (index: number) => {
+      if (index !== 1) {
+        setQualityPickerOpen(false);
+      }
+      lastHeroActionsStreamIdRef.current = spotlightedStreamIdRef.current;
+      setFocus("hero-actions", index);
+    },
+    [setFocus],
+  );
+
   const bindElement = useCallback(
     (zoneId: string, index: number) => {
       const zoneRegister = registerElement(zoneId, index);
@@ -463,6 +490,7 @@ export function TvHome({
       setQualityPickerOpen(false);
     }
     if (editingStreamRemoved) {
+      modalModeRef.current = null;
       setModalOpen(false);
       setEditingStream(null);
     }
@@ -473,8 +501,14 @@ export function TvHome({
 
     const overlayBlocksAutoFocus =
       activeModalOpen || Boolean(activeDeleteTarget) || activeQualityPickerOpen;
+    const pendingIdx = pendingFocusIdRef.current
+      ? favorites.findIndex((stream) => stream.id === pendingFocusIdRef.current)
+      : -1;
 
     if (newlyArrivedQp.length > 0 && !overlayBlocksAutoFocus) {
+      if (pendingIdx >= 0) {
+        pendingFocusIdRef.current = null;
+      }
       const newest = newlyArrivedQp[newlyArrivedQp.length - 1];
       const newestIdx = quickPlayStreams.findIndex((stream) => stream.id === newest.id);
       hasSeenNonEmptyStreamsRef.current = true;
@@ -483,6 +517,11 @@ export function TvHome({
         setFocus("quick-play-rail", newestIdx);
       }
       onNotify?.(`Quick Play ready: ${newest.name}`, "info");
+    } else if (pendingIdx >= 0 && !overlayBlocksAutoFocus) {
+      pendingFocusIdRef.current = null;
+      hasSeenNonEmptyStreamsRef.current = true;
+      setSpotlightedStreamId(favorites[pendingIdx].id);
+      setFocus("favorites-rail", pendingIdx);
     } else if (!hasSeenNonEmptyStreamsRef.current && streams.length > 0) {
       hasSeenNonEmptyStreamsRef.current = true;
       if (!overlayBlocksAutoFocus) {
@@ -497,13 +536,6 @@ export function TvHome({
     } else if (spotlightedStreamId !== null && directSpotlight === null && deletedFallback) {
       setSpotlightedStreamId(deletedFallback.stream ? deletedFallback.stream.id : null);
       setFocus(deletedFallback.zone, deletedFallback.index);
-    } else if (pendingFocusIdRef.current) {
-      const pendingIdx = favorites.findIndex((stream) => stream.id === pendingFocusIdRef.current);
-      if (pendingIdx >= 0) {
-        pendingFocusIdRef.current = null;
-        setSpotlightedStreamId(favorites[pendingIdx].id);
-        setFocus("favorites-rail", pendingIdx);
-      }
     } else if (activeZone === "favorites-rail") {
       const expectedIdx =
         spotlightedStreamId === null
@@ -542,6 +574,17 @@ export function TvHome({
     setFocus,
     onNotify,
   ]);
+
+  // Track modal/dialog overlay visibility after child effects commit so focus restoration
+  // from closing a modal does not clobber explicit focus transitions in TvHome.
+  useEffect(() => {
+    modalOverlayOpenRef.current = modalOverlayOpen;
+  }, [modalOverlayOpen]);
+
+  // Close inline Quality pills whenever the spotlighted stream changes or clears.
+  useEffect(() => {
+    setQualityPickerOpen(false);
+  }, [spotlightedStreamId]);
 
   // Recover DOM focus if a keyed stream card at the current (zone, index) was swapped out.
   useEffect(() => {
@@ -616,6 +659,21 @@ export function TvHome({
     return spotlightedStream.url;
   }, [spotlightedStream]);
 
+  const heroFocusProps = (index: number) => ({
+    ref: bindElement("hero-actions", index),
+    onFocus: () => {
+      if (
+        modalOverlayOpenRef.current ||
+        (focusedZoneStateRef.current.zoneId === "hero-actions" &&
+          focusedZoneStateRef.current.index === index)
+      ) {
+        return;
+      }
+      focusHeroButton(index);
+    },
+    onMouseEnter: () => focusHeroButton(index),
+  });
+
   return (
     <div
       className={`tv-home${quickPlayStreams.length > 0 ? " tv-home--has-quickplay" : ""}`}
@@ -648,7 +706,12 @@ export function TvHome({
             onToggle={onToggleTvMode}
             focused={isFocused("top-bar", 0)}
             buttonRef={bindElement("top-bar", 0)}
-            onPointerFocus={() => setFocus("top-bar", 0)}
+            onPointerFocus={() => {
+              if (!modalOverlayOpenRef.current) {
+                setQualityPickerOpen(false);
+                setFocus("top-bar", 0);
+              }
+            }}
           />
           <time className="tv-clock" aria-label="Local time">
             {clockText}
@@ -681,10 +744,12 @@ export function TvHome({
                   style={cardStyle}
                   className={`tv-qp-card cinema-focusable${focused ? " is-focused" : ""}`}
                   onClick={() => onWatch(stream.id)}
-                  onMouseEnter={() => {
-                    setFocus("quick-play-rail", index);
-                    setSpotlightedStreamId(stream.id);
+                  onFocus={() => {
+                    if (!modalOverlayOpenRef.current) {
+                      focusRailItem("quick-play-rail", index, stream.id);
+                    }
                   }}
+                  onMouseEnter={() => focusRailItem("quick-play-rail", index, stream.id)}
                 >
                   <span className="tv-qp-card__main">
                     <span className="tv-qp-card__name">{stream.name}</span>
@@ -733,30 +798,28 @@ export function TvHome({
 
             <div className="tv-hero__actions">
               <button
-                ref={bindElement("hero-actions", 0)}
+                {...heroFocusProps(0)}
                 type="button"
                 className={`cinema-btn tv-hero__watch-btn cinema-focusable${isFocused("hero-actions", 0) ? " is-focused" : ""}`}
                 onClick={() => {
-                  setFocus("hero-actions", 0);
+                  focusHeroButton(0);
                   activateHeroAction(spotlightedStream, 0, false);
                 }}
-                onMouseEnter={() => setFocus("hero-actions", 0)}
               >
                 <Play size={18} aria-hidden="true" />
                 <span>Watch Now</span>
               </button>
 
               <button
-                ref={bindElement("hero-actions", 1)}
+                {...heroFocusProps(1)}
                 type="button"
                 aria-expanded={activeQualityPickerOpen}
                 aria-busy={busyAction === "quality"}
                 className={`cinema-btn cinema-btn--secondary cinema-focusable${isFocused("hero-actions", 1) ? " is-focused" : ""}`}
                 onClick={() => {
-                  setFocus("hero-actions", 1);
+                  focusHeroButton(1);
                   activateHeroAction(spotlightedStream, 1, true);
                 }}
-                onMouseEnter={() => setFocus("hero-actions", 1)}
               >
                 <SlidersHorizontal size={18} aria-hidden="true" />
                 <span>Quality: {spotlightedStream.quality}</span>
@@ -765,44 +828,41 @@ export function TvHome({
               {spotlightedStream.is_favorite ? (
                 <>
                   <button
-                    ref={bindElement("hero-actions", 2)}
+                    {...heroFocusProps(2)}
                     type="button"
                     aria-busy={busyAction === "probe"}
                     className={`cinema-btn cinema-btn--secondary cinema-focusable${isFocused("hero-actions", 2) ? " is-focused" : ""}`}
                     onClick={() => {
-                      setFocus("hero-actions", 2);
+                      focusHeroButton(2);
                       activateHeroAction(spotlightedStream, 2, false);
                     }}
-                    onMouseEnter={() => setFocus("hero-actions", 2)}
                   >
                     <RefreshCw size={18} aria-hidden="true" />
                     <span>Refresh</span>
                   </button>
 
                   <button
-                    ref={bindElement("hero-actions", 3)}
+                    {...heroFocusProps(3)}
                     type="button"
                     className={`cinema-btn cinema-btn--secondary cinema-focusable${isFocused("hero-actions", 3) ? " is-focused" : ""}`}
                     onClick={() => {
-                      setFocus("hero-actions", 3);
+                      focusHeroButton(3);
                       activateHeroAction(spotlightedStream, 3, false);
                     }}
-                    onMouseEnter={() => setFocus("hero-actions", 3)}
                   >
                     <Pencil size={18} aria-hidden="true" />
                     <span>Edit</span>
                   </button>
 
                   <button
-                    ref={bindElement("hero-actions", 4)}
+                    {...heroFocusProps(4)}
                     type="button"
                     aria-busy={busyAction === "delete"}
                     className={`cinema-btn cinema-btn--danger cinema-focusable${isFocused("hero-actions", 4) ? " is-focused" : ""}`}
                     onClick={() => {
-                      setFocus("hero-actions", 4);
+                      focusHeroButton(4);
                       activateHeroAction(spotlightedStream, 4, false);
                     }}
-                    onMouseEnter={() => setFocus("hero-actions", 4)}
                   >
                     <Trash2 size={18} aria-hidden="true" />
                     <span>Delete</span>
@@ -811,30 +871,28 @@ export function TvHome({
               ) : (
                 <>
                   <button
-                    ref={bindElement("hero-actions", 2)}
+                    {...heroFocusProps(2)}
                     type="button"
                     aria-busy={busyAction === "promote"}
                     className={`cinema-btn cinema-btn--secondary cinema-focusable${isFocused("hero-actions", 2) ? " is-focused" : ""}`}
                     onClick={() => {
-                      setFocus("hero-actions", 2);
+                      focusHeroButton(2);
                       activateHeroAction(spotlightedStream, 2, false);
                     }}
-                    onMouseEnter={() => setFocus("hero-actions", 2)}
                   >
                     <BookmarkPlus size={18} aria-hidden="true" />
                     <span>Save as Favorite</span>
                   </button>
 
                   <button
-                    ref={bindElement("hero-actions", 3)}
+                    {...heroFocusProps(3)}
                     type="button"
                     aria-busy={busyAction === "remove"}
                     className={`cinema-btn cinema-btn--danger cinema-focusable${isFocused("hero-actions", 3) ? " is-focused" : ""}`}
                     onClick={() => {
-                      setFocus("hero-actions", 3);
+                      focusHeroButton(3);
                       activateHeroAction(spotlightedStream, 3, false);
                     }}
-                    onMouseEnter={() => setFocus("hero-actions", 3)}
                   >
                     <Trash2 size={18} aria-hidden="true" />
                     <span>Remove</span>
@@ -925,10 +983,12 @@ export function TvHome({
                 style={cardStyle}
                 className={`tv-card cinema-focusable${focused ? " is-focused" : ""}`}
                 onClick={() => onWatch(stream.id)}
-                onMouseEnter={() => {
-                  setFocus("favorites-rail", index);
-                  setSpotlightedStreamId(stream.id);
+                onFocus={() => {
+                  if (!modalOverlayOpenRef.current) {
+                    focusRailItem("favorites-rail", index, stream.id);
+                  }
                 }}
+                onMouseEnter={() => focusRailItem("favorites-rail", index, stream.id)}
               >
                 <div>
                   <div className="tv-card__stripe" aria-hidden="true" />
@@ -953,14 +1013,15 @@ export function TvHome({
             type="button"
             className={`tv-card tv-card--add cinema-focusable${isFocused("favorites-rail", favorites.length) ? " is-focused" : ""}`}
             onClick={() => {
-              setFocus("favorites-rail", favorites.length);
-              setSpotlightedStreamId(null);
+              focusRailItem("favorites-rail", favorites.length, null);
               openAddModal();
             }}
-            onMouseEnter={() => {
-              setFocus("favorites-rail", favorites.length);
-              setSpotlightedStreamId(null);
+            onFocus={() => {
+              if (!modalOverlayOpenRef.current) {
+                focusRailItem("favorites-rail", favorites.length, null);
+              }
             }}
+            onMouseEnter={() => focusRailItem("favorites-rail", favorites.length, null)}
           >
             <span className="tv-card--add__icon" aria-hidden="true">
               <Plus size={22} />
@@ -973,13 +1034,25 @@ export function TvHome({
       <FavoriteModal
         opened={activeModalOpen}
         onClose={() => {
+          modalModeRef.current = null;
           setModalOpen(false);
           setEditingStream(null);
         }}
         stream={editingStream}
         onSaved={(saved) => {
+          if (editingStream !== null || modalModeRef.current === "edit") {
+            return;
+          }
+          const savedIdx = latestCallbacksRef.current.favorites.findIndex(
+            (stream) => stream.id === saved.id,
+          );
+          if (savedIdx >= 0) {
+            pendingFocusIdRef.current = null;
+            setSpotlightedStreamId(saved.id);
+            setFocus("favorites-rail", savedIdx);
+            return;
+          }
           pendingFocusIdRef.current = saved.id;
-          setSpotlightedStreamId(saved.id);
         }}
         tvMode={true}
       />

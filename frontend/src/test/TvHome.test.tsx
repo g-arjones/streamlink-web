@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "../api/client";
 import type { StreamView } from "../api/types";
@@ -543,5 +544,350 @@ describe("TvHome", () => {
 
     fireEvent.keyDown(window, { key: "Unidentified", code: "", keyCode: 461 });
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("focuses and spotlights newly added favorite when WebSocket delivers stream_updated before HTTP resolves", async () => {
+    const user = userEvent.setup();
+    let resolveCreate!: (stream: StreamView) => void;
+    vi.mocked(api.createStream).mockImplementationOnce(
+      () =>
+        new Promise<StreamView>((resolve) => {
+          resolveCreate = resolve;
+        }),
+    );
+
+    const newFav: StreamView = {
+      id: "f-new",
+      name: "New Favorite",
+      url: "https://youtube.com/@newfav",
+      quality: "1080p",
+      pipeline: "direct_ts",
+      is_favorite: true,
+      viewer_count: 0,
+      stream_url: "/streams/f-new/stream.ts",
+      player_mode: "mpegts",
+      last_metadata: {
+        plugin: "youtube",
+        id: "yt1",
+        author: "New Favorite",
+        title: "Live Showcase",
+        category: "Tech",
+        available_qualities: ["1080p", "720p", "best"],
+        probed_at: "2026-12-05T20:20:00Z",
+      },
+    };
+
+    const { rerender } = render(
+      <TvHome
+        streams={[favKick]}
+        connected={true}
+        lanUrls={[]}
+        tvMode={true}
+        onToggleTvMode={vi.fn()}
+        onWatch={vi.fn()}
+      />,
+    );
+
+    // Move to + Add Favorite and open modal
+    fireEvent.keyDown(window, { key: "ArrowRight", code: "ArrowRight", keyCode: 39 });
+    const addTile = screen.getByRole("button", { name: /\+?\s*add favorite/i });
+    expect(addTile).toHaveFocus();
+    fireEvent.keyDown(window, { key: "Enter", code: "Enter", keyCode: 13 });
+
+    const dialog = screen.getByRole("dialog", { name: /add favorite/i });
+    await user.type(within(dialog).getByLabelText(/stream url/i), "https://youtube.com/@newfav");
+    await user.type(within(dialog).getByLabelText(/^name$/i), "New Favorite");
+    await user.click(within(dialog).getByRole("button", { name: /save favorite/i }));
+    await waitFor(() => expect(api.createStream).toHaveBeenCalledTimes(1));
+
+    // Real backend WS-before-HTTP ordering: stream_updated arrives while createStream is still pending.
+    rerender(
+      <TvHome
+        streams={[favKick, newFav]}
+        connected={true}
+        lanUrls={[]}
+        tvMode={true}
+        onToggleTvMode={vi.fn()}
+        onWatch={vi.fn()}
+      />,
+    );
+
+    await act(async () => {
+      resolveCreate(newFav);
+    });
+
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+
+    const hero = screen.getByRole("region", { name: /spotlight/i });
+    expect(within(hero).getByRole("heading", { name: "New Favorite" })).toBeInTheDocument();
+    const newFavCard = screen.getByRole("button", { name: /new favorite/i });
+    expect(newFavCard).toHaveFocus();
+    expect(newFavCard).toHaveClass("is-focused");
+
+    // Moving away and receiving an unrelated WS update must NOT yank focus back to newFav.
+    fireEvent.keyDown(window, { key: "ArrowLeft", code: "ArrowLeft", keyCode: 37 });
+    const favKickCard = screen.getByRole("button", { name: /gaules \(kick\)/i });
+    expect(favKickCard).toHaveFocus();
+
+    rerender(
+      <TvHome
+        streams={[{ ...favKick, viewer_count: 5 }, newFav]}
+        connected={true}
+        lanUrls={[]}
+        tvMode={true}
+        onToggleTvMode={vi.fn()}
+        onWatch={vi.fn()}
+      />,
+    );
+    expect(favKickCard).toHaveFocus();
+    expect(within(hero).getByRole("heading", { name: "Gaules (Kick)" })).toBeInTheDocument();
+  });
+
+  it("keeps focus on the Edit button in hero-actions after saving an Edit under WS-before-HTTP and HTTP-before-WS", async () => {
+    const user = userEvent.setup();
+    let resolveFirstUpdate!: (stream: StreamView) => void;
+    vi.mocked(api.updateStream).mockImplementationOnce(
+      () =>
+        new Promise<StreamView>((resolve) => {
+          resolveFirstUpdate = resolve;
+        }),
+    );
+
+    const updatedKick: StreamView = { ...favKick, name: "Gaules Updated" };
+    const finalKick: StreamView = { ...favKick, name: "Gaules Final" };
+
+    const { rerender } = render(
+      <TvHome
+        streams={[favKick, favTwitch]}
+        connected={true}
+        lanUrls={[]}
+        tvMode={true}
+        onToggleTvMode={vi.fn()}
+        onWatch={vi.fn()}
+      />,
+    );
+
+    // Move to hero-actions -> Edit
+    fireEvent.keyDown(window, { key: "ArrowUp", code: "ArrowUp", keyCode: 38 });
+    fireEvent.keyDown(window, { key: "ArrowRight", code: "ArrowRight", keyCode: 39 });
+    fireEvent.keyDown(window, { key: "ArrowRight", code: "ArrowRight", keyCode: 39 });
+    fireEvent.keyDown(window, { key: "ArrowRight", code: "ArrowRight", keyCode: 39 });
+    const editBtn = screen.getByRole("button", { name: /^edit$/i });
+    expect(editBtn).toHaveFocus();
+    fireEvent.keyDown(window, { key: "Enter", code: "Enter", keyCode: 13 });
+
+    const editDialog = screen.getByRole("dialog", { name: /edit favorite/i });
+    const nameInput = within(editDialog).getByLabelText(/^name$/i);
+    await user.clear(nameInput);
+    await user.type(nameInput, "Gaules Updated");
+    await user.click(within(editDialog).getByRole("button", { name: /save changes/i }));
+    await waitFor(() => expect(api.updateStream).toHaveBeenCalledTimes(1));
+
+    // WS stream_updated arrives before HTTP updateStream resolves.
+    rerender(
+      <TvHome
+        streams={[updatedKick, favTwitch]}
+        connected={true}
+        lanUrls={[]}
+        tvMode={true}
+        onToggleTvMode={vi.fn()}
+        onWatch={vi.fn()}
+      />,
+    );
+
+    await act(async () => {
+      resolveFirstUpdate(updatedKick);
+    });
+
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    const hero = screen.getByRole("region", { name: /spotlight/i });
+    expect(within(hero).getByRole("heading", { name: "Gaules Updated" })).toBeInTheDocument();
+    expect(editBtn).toHaveFocus();
+    expect(editBtn).toHaveClass("is-focused");
+
+    // Subsequent unrelated WS update must NOT pull focus out of hero-actions into favorites-rail.
+    rerender(
+      <TvHome
+        streams={[updatedKick, { ...favTwitch, viewer_count: 10 }]}
+        connected={true}
+        lanUrls={[]}
+        tvMode={true}
+        onToggleTvMode={vi.fn()}
+        onWatch={vi.fn()}
+      />,
+    );
+    expect(editBtn).toHaveFocus();
+    expect(editBtn).toHaveClass("is-focused");
+
+    // HTTP-before-WS ordering on Edit also keeps focus on Edit button.
+    vi.mocked(api.updateStream).mockResolvedValueOnce(finalKick);
+    fireEvent.keyDown(window, { key: "Enter", code: "Enter", keyCode: 13 });
+    const secondDialog = screen.getByRole("dialog", { name: /edit favorite/i });
+    const secondName = within(secondDialog).getByLabelText(/^name$/i);
+    await user.clear(secondName);
+    await user.type(secondName, "Gaules Final");
+    await user.click(within(secondDialog).getByRole("button", { name: /save changes/i }));
+
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(editBtn).toHaveFocus();
+
+    rerender(
+      <TvHome
+        streams={[finalKick, { ...favTwitch, viewer_count: 10 }]}
+        connected={true}
+        lanUrls={[]}
+        tvMode={true}
+        onToggleTvMode={vi.fn()}
+        onWatch={vi.fn()}
+      />,
+    );
+    expect(within(hero).getByRole("heading", { name: "Gaules Final" })).toBeInTheDocument();
+    expect(editBtn).toHaveFocus();
+    expect(editBtn).toHaveClass("is-focused");
+  });
+
+  it("synchronizes focus on DOM Tab across top-bar, rails, hero-actions, and + Add Favorite so Enter activates the focused element", async () => {
+    const user = userEvent.setup();
+    const onToggleTvMode = vi.fn();
+    const onWatch = vi.fn();
+
+    render(
+      <TvHome
+        streams={[quickPlayOne, favKick, favTwitch]}
+        connected={true}
+        lanUrls={[]}
+        tvMode={true}
+        onToggleTvMode={onToggleTvMode}
+        onWatch={onWatch}
+      />,
+    );
+
+    const hero = screen.getByRole("region", { name: /spotlight/i });
+    const tvSwitch = screen.getByRole("switch", { name: /tv mode/i });
+    const qpCard = screen.getByRole("button", { name: /esl counter-strike/i });
+    const favKickCard = screen.getByRole("button", { name: /gaules \(kick\)/i });
+    const favTwitchCard = screen.getByRole("button", { name: /gaules \(twitch\)/i });
+    const addTile = screen.getByRole("button", { name: /\+?\s*add favorite/i });
+
+    expect(qpCard).toHaveFocus();
+
+    // Shift+Tab into ModeToggle and press Enter -> toggles TV Mode instead of watching q1.
+    await user.tab({ shift: true });
+    expect(tvSwitch).toHaveFocus();
+    expect(tvSwitch).toHaveClass("is-focused");
+    await user.keyboard("{Enter}");
+    expect(onToggleTvMode).toHaveBeenCalledTimes(1);
+    expect(onWatch).not.toHaveBeenCalled();
+
+    // Tab forward through quick-play-rail -> hero-actions (Watch Now -> Quality).
+    await user.tab();
+    expect(qpCard).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole("button", { name: /watch now/i })).toHaveFocus();
+    await user.tab();
+    const qualityBtn = screen.getByRole("button", { name: /quality/i });
+    expect(qualityBtn).toHaveFocus();
+    expect(qualityBtn).toHaveClass("is-focused");
+    await user.keyboard("{Enter}");
+    expect(screen.getByRole("group", { name: /^quality$/i })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape", code: "Escape", keyCode: 27 });
+    expect(screen.queryByRole("group", { name: /^quality$/i })).not.toBeInTheDocument();
+
+    // Tab past Save as Favorite, Remove, favKick -> lands on favTwitch, updates spotlight, and watches f2 on Enter.
+    await user.tab();
+    await user.tab();
+    await user.tab();
+    expect(favKickCard).toHaveFocus();
+    await user.tab();
+    expect(favTwitchCard).toHaveFocus();
+    expect(favTwitchCard).toHaveClass("is-focused");
+    expect(within(hero).getByRole("heading", { name: "Gaules (Twitch)" })).toBeInTheDocument();
+
+    await user.keyboard("{Enter}");
+    expect(onWatch).toHaveBeenCalledTimes(1);
+    expect(onWatch).toHaveBeenCalledWith("f2");
+
+    // Tab onto + Add Favorite and press Enter -> opens Add modal instead of watching a stale favorite.
+    await user.tab();
+    expect(addTile).toHaveFocus();
+    expect(addTile).toHaveClass("is-focused");
+    expect(
+      within(hero).getByRole("heading", { name: /add a favorite channel/i }),
+    ).toBeInTheDocument();
+    await user.keyboard("{Enter}");
+    expect(screen.getByRole("dialog", { name: /add favorite/i })).toBeInTheDocument();
+    expect(onWatch).toHaveBeenCalledTimes(1);
+
+    fireEvent.keyDown(window, { key: "Escape", code: "Escape", keyCode: 27 });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    // Shift+Tab to favKick then back into favorite hero-actions -> Edit opens Edit modal for favKick.
+    await user.tab({ shift: true });
+    expect(favTwitchCard).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(favKickCard).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(screen.getByRole("button", { name: /^delete$/i })).toHaveFocus();
+    await user.tab({ shift: true });
+    const editBtn = screen.getByRole("button", { name: /^edit$/i });
+    expect(editBtn).toHaveFocus();
+    expect(editBtn).toHaveClass("is-focused");
+    await user.keyboard("{Enter}");
+    const editDialog = screen.getByRole("dialog", { name: /edit favorite/i });
+    expect(within(editDialog).getByLabelText(/^name$/i)).toHaveValue("Gaules (Kick)");
+  });
+
+  it("resets qualityPickerOpen when hovering or focusing + Add Favorite or another rail card", () => {
+    render(
+      <TvHome
+        streams={[favKick, favTwitch]}
+        connected={true}
+        lanUrls={[]}
+        tvMode={true}
+        onToggleTvMode={vi.fn()}
+        onWatch={vi.fn()}
+      />,
+    );
+
+    const favKickCard = screen.getByRole("button", { name: /gaules \(kick\)/i });
+    const favTwitchCard = screen.getByRole("button", { name: /gaules \(twitch\)/i });
+    const addTile = screen.getByRole("button", { name: /\+?\s*add favorite/i });
+
+    // Open Quality pills on favKick.
+    fireEvent.keyDown(window, { key: "ArrowUp", code: "ArrowUp", keyCode: 38 });
+    fireEvent.keyDown(window, { key: "ArrowRight", code: "ArrowRight", keyCode: 39 });
+    fireEvent.keyDown(window, { key: "Enter", code: "Enter", keyCode: 13 });
+    expect(screen.getByRole("group", { name: /^quality$/i })).toBeInTheDocument();
+
+    // Hovering + Add Favorite closes Quality pills and does NOT leak back open when returning to favKick.
+    fireEvent.mouseEnter(addTile);
+    expect(screen.queryByRole("group", { name: /^quality$/i })).not.toBeInTheDocument();
+    fireEvent.mouseEnter(favKickCard);
+    expect(screen.queryByRole("group", { name: /^quality$/i })).not.toBeInTheDocument();
+
+    // Re-open Quality pills on favKick (hero-actions remembers index 1 for favKick), then hover favTwitch -> closes cleanly without swapping mid-selection.
+    fireEvent.keyDown(window, { key: "ArrowUp", code: "ArrowUp", keyCode: 38 });
+    expect(screen.getByRole("button", { name: /quality/i })).toHaveFocus();
+    fireEvent.keyDown(window, { key: "Enter", code: "Enter", keyCode: 13 });
+    expect(screen.getByRole("group", { name: /^quality$/i })).toBeInTheDocument();
+
+    fireEvent.mouseEnter(favTwitchCard);
+    expect(screen.queryByRole("group", { name: /^quality$/i })).not.toBeInTheDocument();
+    expect(
+      within(screen.getByRole("region", { name: /spotlight/i })).getByRole("heading", {
+        name: "Gaules (Twitch)",
+      }),
+    ).toBeInTheDocument();
+
+    // Re-open Quality pills on favTwitch, then focus favKick via DOM focus -> closes cleanly.
+    fireEvent.keyDown(window, { key: "ArrowUp", code: "ArrowUp", keyCode: 38 });
+    fireEvent.keyDown(window, { key: "ArrowRight", code: "ArrowRight", keyCode: 39 });
+    fireEvent.keyDown(window, { key: "Enter", code: "Enter", keyCode: 13 });
+    expect(screen.getByRole("group", { name: /^quality$/i })).toBeInTheDocument();
+
+    act(() => {
+      favKickCard.focus();
+    });
+    expect(screen.queryByRole("group", { name: /^quality$/i })).not.toBeInTheDocument();
   });
 });

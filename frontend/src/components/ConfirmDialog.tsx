@@ -200,6 +200,7 @@ export function ConfirmDialog({
             disabled={busy}
             className={`cinema-btn cinema-btn--secondary cinema-focusable${focusedAction === "cancel" ? " is-focused" : ""}`}
             onClick={onCancel}
+            onFocus={() => setFocusedAction("cancel")}
             onMouseEnter={() => setFocusedAction("cancel")}
           >
             {cancelLabel}
@@ -210,6 +211,7 @@ export function ConfirmDialog({
             disabled={busy}
             className={`cinema-btn ${danger ? "cinema-btn--danger" : "cinema-btn--primary"} cinema-focusable${focusedAction === "confirm" ? " is-focused" : ""}`}
             onClick={onConfirm}
+            onFocus={() => setFocusedAction("confirm")}
             onMouseEnter={() => setFocusedAction("confirm")}
           >
             {confirmLabel}

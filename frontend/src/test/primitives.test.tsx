@@ -31,6 +31,9 @@ describe("ModeToggle", () => {
     fireEvent.mouseEnter(switchEl);
     expect(onPointerFocus).toHaveBeenCalledTimes(1);
 
+    fireEvent.focus(switchEl);
+    expect(onPointerFocus).toHaveBeenCalledTimes(2);
+
     await user.click(switchEl);
     expect(onToggle).toHaveBeenCalledTimes(1);
 
@@ -195,6 +198,48 @@ describe("ConfirmDialog", () => {
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(trigger).toHaveFocus();
     trigger.remove();
+  });
+
+  it("synchronizes focusedAction on Tab and Shift+Tab so Enter invokes the actually focused button", async () => {
+    const user = userEvent.setup();
+    const onConfirm = vi.fn();
+    const onCancel = vi.fn();
+
+    render(
+      <ConfirmDialog
+        opened={true}
+        title="Delete Favorite"
+        message='Delete "Channel One"?'
+        confirmLabel="Delete"
+        cancelLabel="Cancel"
+        danger={true}
+        onConfirm={onConfirm}
+        onCancel={onCancel}
+      />,
+    );
+
+    const cancelBtn = screen.getByRole("button", { name: "Cancel" });
+    const deleteBtn = screen.getByRole("button", { name: "Delete" });
+    expect(cancelBtn).toHaveFocus();
+    expect(cancelBtn).toHaveClass("is-focused");
+
+    await user.tab();
+    expect(deleteBtn).toHaveFocus();
+    expect(deleteBtn).toHaveClass("is-focused");
+    expect(cancelBtn).not.toHaveClass("is-focused");
+
+    await user.keyboard("{Enter}");
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+    expect(onCancel).not.toHaveBeenCalled();
+
+    await user.tab({ shift: true });
+    expect(cancelBtn).toHaveFocus();
+    expect(cancelBtn).toHaveClass("is-focused");
+    expect(deleteBtn).not.toHaveClass("is-focused");
+
+    await user.keyboard("{Enter}");
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(onConfirm).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -41,6 +41,7 @@ export function ModeToggle({
       className={`cinema-mode-toggle cinema-focusable${focused ? " is-focused" : ""}${tvMode ? " is-on" : ""}`}
       onClick={onToggle}
       onKeyDown={handleKeyDown}
+      onFocus={onPointerFocus}
       onMouseEnter={onPointerFocus}
     >
       <Tv size={16} aria-hidden="true" />

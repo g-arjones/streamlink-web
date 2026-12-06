@@ -198,7 +198,7 @@
   left: 0;
   z-index: 50;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: center;
   padding: 20px;
   background-color: rgba(5, 7, 12, 0.84);
@@ -208,6 +208,7 @@
 .cinema-modal {
   width: 100%;
   max-width: 600px;
+  margin: auto;
   padding: 24px;
   border-radius: var(--radius-lg, 16px);
   border: 1px solid var(--border-strong, rgba(255, 255, 255, 0.24));

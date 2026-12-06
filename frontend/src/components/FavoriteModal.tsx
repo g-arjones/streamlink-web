@@ -3,7 +3,11 @@ import { AlertCircle, Search } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 import { createStream, probeUrl, updateStream } from "../api/client";
 import type { StreamMetadata, StreamView } from "../api/types";
-import { isTextInputTarget, normalizeRemoteKey } from "../navigation/remoteKeys";
+import {
+  isTextInputTarget,
+  normalizeRemoteKey,
+  scrollFocusTargetIntoView,
+} from "../navigation/remoteKeys";
 import { PillSelector } from "./PillSelector";
 import {
   PIPELINE_OPTIONS,
@@ -47,6 +51,7 @@ function focusElement(el: HTMLElement | null): void {
       el.focus();
     }
   }
+  scrollFocusTargetIntoView(el);
 }
 
 /**
@@ -232,8 +237,8 @@ export function FavoriteModal({
             quality,
             pipeline,
           });
-      onSaved?.(saved);
-      onClose();
+      latestRef.current.onSaved?.(saved);
+      latestRef.current.onClose();
     } catch (err) {
       setError(getErrorMessage(err, "Failed to save favorite"));
     } finally {
@@ -253,6 +258,7 @@ export function FavoriteModal({
     activeRow,
     urlCol,
     actionsCol,
+    onSaved,
     onClose,
     handleProbe,
     submitFavorite,
@@ -264,6 +270,7 @@ export function FavoriteModal({
     activeRow,
     urlCol,
     actionsCol,
+    onSaved,
     onClose,
     handleProbe,
     submitFavorite,

@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "../api/client";
 import type { StreamView } from "../api/types";
 import { FavoriteModal } from "../components/FavoriteModal";
@@ -31,6 +31,10 @@ const existingFavorite: StreamView = {
 describe("FavoriteModal", () => {
   beforeEach(() => {
     vi.resetAllMocks();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   it("supports Standard Mode probe, auto-fill, quality reset, stale metadata clearing, create, edit, and error alert", async () => {
@@ -275,5 +279,46 @@ describe("FavoriteModal", () => {
 
     fireEvent.keyDown(urlInput, { key: "Unidentified", code: "", keyCode: 461 });
     expect(onClose).toHaveBeenCalledTimes(2);
+  });
+
+  it("scrolls focused fields into view during TV Mode D-pad row traversal", () => {
+    const scrollSpy = vi.spyOn(Element.prototype, "scrollIntoView");
+
+    render(
+      <FavoriteModal opened={true} stream={existingFavorite} onClose={vi.fn()} tvMode={true} />,
+    );
+
+    const nameInput = screen.getByLabelText(/^name$/i);
+    const pill720 = screen.getByRole("button", { name: "720p60" });
+    const directPipelinePill = screen.getByRole("button", { name: "Direct MPEG-TS" });
+    const cancelBtn = screen.getByRole("button", { name: "Cancel" });
+    const saveBtn = screen.getByRole("button", { name: "Save Changes" });
+
+    scrollSpy.mockClear();
+
+    fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
+    expect(nameInput).toHaveFocus();
+    expect(scrollSpy.mock.instances).toContain(nameInput);
+    expect(scrollSpy).toHaveBeenCalledWith({
+      behavior: "auto",
+      block: "nearest",
+      inline: "nearest",
+    });
+
+    fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
+    expect(pill720).toHaveFocus();
+    expect(scrollSpy.mock.instances).toContain(pill720);
+
+    fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
+    expect(directPipelinePill).toHaveFocus();
+    expect(scrollSpy.mock.instances).toContain(directPipelinePill);
+
+    fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
+    expect(cancelBtn).toHaveFocus();
+    expect(scrollSpy.mock.instances).toContain(cancelBtn);
+
+    fireEvent.keyDown(window, { key: "ArrowRight", code: "ArrowRight", keyCode: 39 });
+    expect(saveBtn).toHaveFocus();
+    expect(scrollSpy.mock.instances).toContain(saveBtn);
   });
 });
