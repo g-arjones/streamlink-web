@@ -28,6 +28,7 @@ from streamlink_web.streamlink_client import (
     OpenedStream,
     QualityNotAvailableError,
     StreamlinkClient,
+    StreamOfflineError,
 )
 from streamlink_web.ws import ConnectionManager
 
@@ -83,6 +84,7 @@ class _StreamEntry:
     quality: str
     pipeline: str
     is_favorite: bool = True
+    is_offline: bool = False
     last_metadata: StreamMetadata | None = None
     name_is_auto: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -147,6 +149,7 @@ class StreamManager:
                 quality=persisted.quality,
                 pipeline=persisted.pipeline,
                 is_favorite=True,
+                is_offline=persisted.is_offline,
                 last_metadata=persisted.last_metadata,
             )
             self._entries[entry.id] = entry
@@ -194,7 +197,17 @@ class StreamManager:
                 raise RuntimeError("StreamManager is shutting down")
             if self._entries.get(stream_id) is not entry:
                 raise KeyError(stream_id)
-            metadata = await self._client.probe(entry.url)
+            probed_url = entry.url
+            try:
+                metadata = await self._client.probe(probed_url)
+            except StreamOfflineError:
+                await self._mark_offline_locked(
+                    stream_id,
+                    entry,
+                    probed_url,
+                    log_persist_error=True,
+                )
+                raise
             if self._shutting_down or self._entries.get(stream_id) is not entry:
                 if self._shutting_down:
                     raise RuntimeError("StreamManager is shutting down")
@@ -268,6 +281,7 @@ class StreamManager:
             prev_quality = entry.quality
             prev_pipeline = entry.pipeline
             prev_is_favorite = entry.is_favorite
+            prev_is_offline = entry.is_offline
             prev_last_metadata = entry.last_metadata
 
             entry.name = new_name
@@ -278,6 +292,7 @@ class StreamManager:
             entry.pipeline = new_pipeline
             entry.is_favorite = new_is_favorite
             if url_changed:
+                entry.is_offline = False
                 entry.last_metadata = None
 
             if was_favorite or entry.is_favorite:
@@ -290,6 +305,7 @@ class StreamManager:
                     entry.quality = prev_quality
                     entry.pipeline = prev_pipeline
                     entry.is_favorite = prev_is_favorite
+                    entry.is_offline = prev_is_offline
                     entry.last_metadata = prev_last_metadata
                     raise
 
@@ -356,6 +372,9 @@ class StreamManager:
 
         try:
             opened = await self._open_stream_with_cancel(url, target_quality)
+        except StreamOfflineError:
+            await self._mark_offline(stream_id, entry, url)
+            raise
         except QualityNotAvailableError as exc:
             await self._refresh_metadata_on_quality_error(stream_id, entry, url, exc.metadata)
             raise
@@ -432,6 +451,54 @@ class StreamManager:
             raise RuntimeError("Stream open was cancelled")
         return opened
 
+    async def _mark_offline(
+        self,
+        stream_id: str,
+        entry: _StreamEntry,
+        expected_url: str,
+    ) -> None:
+        async with entry.lock:
+            await self._mark_offline_locked(
+                stream_id,
+                entry,
+                expected_url,
+                log_persist_error=True,
+            )
+
+    async def _mark_offline_locked(
+        self,
+        stream_id: str,
+        entry: _StreamEntry,
+        expected_url: str,
+        *,
+        log_persist_error: bool = False,
+    ) -> None:
+        if (
+            self._shutting_down
+            or self._entries.get(stream_id) is not entry
+            or entry.url != expected_url
+        ):
+            return
+        if entry.is_offline:
+            return
+        entry.is_offline = True
+        if entry.is_favorite:
+            try:
+                await self._persist()
+            except Exception:
+                entry.is_offline = False
+                if log_persist_error:
+                    logger.warning(
+                        "Failed to persist offline state for stream %s",
+                        stream_id,
+                        exc_info=True,
+                    )
+                    return
+                raise
+        if self._shutting_down or self._entries.get(stream_id) is not entry:
+            return
+        await self._broadcast_entry(entry)
+
     async def _refresh_metadata_on_quality_error(
         self,
         stream_id: str,
@@ -439,8 +506,6 @@ class StreamManager:
         opened_url: str,
         metadata: StreamMetadata | None,
     ) -> None:
-        if metadata is None:
-            return
         async with entry.lock:
             if (
                 self._shutting_down
@@ -448,14 +513,30 @@ class StreamManager:
                 or entry.url != opened_url
             ):
                 return
-            try:
-                await self._apply_and_persist_metadata(entry, metadata)
-            except Exception:
-                logger.warning(
-                    "Failed to persist metadata refresh for stream %s",
-                    stream_id,
-                    exc_info=True,
-                )
+            if metadata is not None:
+                try:
+                    await self._apply_and_persist_metadata(entry, metadata)
+                except Exception:
+                    logger.warning(
+                        "Failed to persist metadata refresh for stream %s",
+                        stream_id,
+                        exc_info=True,
+                    )
+                    return
+            elif entry.is_offline:
+                entry.is_offline = False
+                if entry.is_favorite:
+                    try:
+                        await self._persist()
+                    except Exception:
+                        entry.is_offline = True
+                        logger.warning(
+                            "Failed to persist online state for stream %s",
+                            stream_id,
+                            exc_info=True,
+                        )
+                        return
+            else:
                 return
             if self._shutting_down or self._entries.get(stream_id) is not entry:
                 return
@@ -480,15 +561,18 @@ class StreamManager:
     ) -> None:
         prev_name = entry.name
         prev_name_is_auto = entry.name_is_auto
+        prev_is_offline = entry.is_offline
         prev_last_metadata = entry.last_metadata
 
         self._apply_metadata(entry, metadata)
+        entry.is_offline = False
         if entry.is_favorite:
             try:
                 await self._persist()
             except BaseException:
                 entry.name = prev_name
                 entry.name_is_auto = prev_name_is_auto
+                entry.is_offline = prev_is_offline
                 entry.last_metadata = prev_last_metadata
                 raise
 
@@ -534,6 +618,7 @@ class StreamManager:
             is_favorite=entry.is_favorite,
             viewer_count=len(entry.active_viewers),
             player_mode=self._resolve_player_mode(entry.pipeline),
+            is_offline=entry.is_offline,
             last_metadata=entry.last_metadata,
         )
 
@@ -547,6 +632,7 @@ class StreamManager:
                         url=entry.url,
                         quality=entry.quality,
                         pipeline=entry.pipeline,
+                        is_offline=entry.is_offline,
                         last_metadata=entry.last_metadata,
                     )
                     for entry in self._entries.values()

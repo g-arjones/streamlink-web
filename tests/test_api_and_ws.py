@@ -331,8 +331,12 @@ async def test_media_semantic_http_status_codes_and_422_metadata_refresh(
         assert client.get(f"/streams/{no_plugin_id}/stream.ts").status_code == 400
         assert client.get(f"/streams/{bad_value_id}/stream.ts").status_code == 400
 
-        # 410 for StreamOfflineError
+        # 410 for StreamOfflineError + offline state persisted & broadcast over WS
         assert client.get(f"/streams/{offline_id}/stream.ts").status_code == 410
+        ev_offline = ws.receive_json()
+        assert ev_offline["type"] == "stream_updated"
+        assert ev_offline["stream"]["id"] == offline_id
+        assert ev_offline["stream"]["is_offline"] is True
 
         # 422 for QualityNotAvailableError + refreshed metadata persisted & broadcast over WS
         r_422 = client.get(f"/streams/{bad_quality_id}/stream.ts")
@@ -931,3 +935,53 @@ def test_cli_main_prints_urls_and_runs_uvicorn(
     assert calls[0]["port"] == 8123
     assert calls[0]["timeout_keep_alive"] == 30
     assert calls[0]["timeout_graceful_shutdown"] == 3
+
+
+def test_offline_state_rest_and_ws_lifecycle(tmp_path: Path) -> None:
+    url = "https://twitch.tv/offline_api_test"
+    fake_client = ApiFakeClient(
+        error_by_url={url: StreamOfflineError("Stream is offline")},
+        eof_immediately=True,
+    )
+    app = create_app(
+        config=AppConfig(data_dir=tmp_path),
+        streamlink_client=fake_client,
+    )
+
+    with TestClient(app) as client:
+        created = client.post("/api/streams", json={"name": "Offline API", "url": url})
+        assert created.status_code == 201
+        stream_id = created.json()["id"]
+        assert created.json()["is_offline"] is False
+
+        with client.websocket_connect("/ws") as ws:
+            snapshot = ws.receive_json()
+            assert snapshot["type"] == "snapshot"
+            assert snapshot["streams"][0]["is_offline"] is False
+
+            # Probe offline -> HTTP 503 and WS stream_updated with is_offline=True
+            probe_res = client.post(f"/api/streams/{stream_id}/probe")
+            assert probe_res.status_code == 503
+
+            offline_event = ws.receive_json()
+            assert offline_event["type"] == "stream_updated"
+            assert offline_event["stream"]["id"] == stream_id
+            assert offline_event["stream"]["is_offline"] is True
+
+            listed = client.get("/api/streams")
+            assert listed.status_code == 200
+            assert listed.json()[0]["is_offline"] is True
+
+            # Stream comes back online and viewer opens stream -> HTTP 200 and WS clears is_offline
+            fake_client.error_by_url.clear()
+            media_res = client.get(f"/streams/{stream_id}/stream.ts")
+            assert media_res.status_code == 200
+
+            online_event = ws.receive_json()
+            assert online_event["type"] == "stream_updated"
+            assert online_event["stream"]["id"] == stream_id
+            assert online_event["stream"]["is_offline"] is False
+
+            listed_after = client.get("/api/streams")
+            assert listed_after.status_code == 200
+            assert listed_after.json()[0]["is_offline"] is False
