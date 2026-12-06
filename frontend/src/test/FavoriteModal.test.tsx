@@ -1,0 +1,324 @@
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as api from "../api/client";
+import type { StreamView } from "../api/types";
+import { FavoriteModal } from "../components/FavoriteModal";
+
+vi.mock("../api/client");
+
+const existingFavorite: StreamView = {
+  id: "fav-1",
+  name: "Existing Channel",
+  url: "https://twitch.tv/existing",
+  quality: "720p60",
+  pipeline: "direct_ts",
+  is_favorite: true,
+  viewer_count: 0,
+  stream_url: "/streams/fav-1/stream.ts",
+  player_mode: "mpegts",
+  last_metadata: {
+    plugin: "twitch",
+    id: null,
+    author: "ExistingAuthor",
+    title: "Live Match",
+    category: "Gaming",
+    available_qualities: ["1080p60", "720p60", "best"],
+    probed_at: "2026-12-05T12:00:00Z",
+  },
+};
+
+describe("FavoriteModal", () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("supports Standard Mode probe, auto-fill, quality reset, stale metadata clearing, create, edit, and error alert", async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+    const onSaved = vi.fn();
+
+    const trigger = document.createElement("button");
+    trigger.textContent = "Add";
+    document.body.appendChild(trigger);
+    trigger.focus();
+
+    vi.mocked(api.probeUrl)
+      .mockResolvedValueOnce({
+        plugin: "twitch",
+        id: "1",
+        author: "FirstAuthor",
+        title: "First Stream Title",
+        category: "Esports",
+        available_qualities: ["1080p60", "720p60", "best"],
+        probed_at: "2026-12-05T12:00:00Z",
+      })
+      .mockResolvedValueOnce({
+        plugin: "youtube",
+        id: "2",
+        author: null,
+        title: "Second Stream Title",
+        category: "News",
+        available_qualities: ["480p", "best"],
+        probed_at: "2026-12-05T12:01:00Z",
+      });
+
+    vi.mocked(api.createStream).mockResolvedValue({
+      ...existingFavorite,
+      id: "fav-new",
+      name: "FirstAuthor",
+      url: "https://youtube.com/@second",
+      quality: "best",
+    });
+
+    const { rerender } = render(
+      <FavoriteModal opened={true} onClose={onClose} onSaved={onSaved} tvMode={false} />,
+    );
+
+    expect(screen.getByRole("dialog", { name: /add favorite/i })).toBeInTheDocument();
+
+    const urlInput = screen.getByLabelText(/stream url/i);
+    const nameInput = screen.getByLabelText(/^name$/i);
+    const qualitySelect = screen.getByRole("combobox", { name: /^quality$/i });
+    const pipelineSelect = screen.getByRole("combobox", { name: /^pipeline$/i });
+
+    expect(qualitySelect).toHaveValue("best");
+    expect(pipelineSelect).toHaveValue("direct_ts");
+
+    await user.type(urlInput, "https://twitch.tv/first");
+    await user.click(screen.getByRole("button", { name: /probe/i }));
+
+    expect(await screen.findByText("First Stream Title")).toBeInTheDocument();
+    expect(nameInput).toHaveValue("FirstAuthor");
+
+    await user.selectOptions(qualitySelect, "1080p60");
+    expect(qualitySelect).toHaveValue("1080p60");
+
+    // Editing URL clears stale probed metadata.
+    await user.clear(urlInput);
+    expect(screen.queryByText("First Stream Title")).not.toBeInTheDocument();
+
+    // Re-probing a URL without 1080p60 resets unsupported quality via resolveSupportedQuality
+    // and keeps the non-blank name intact.
+    await user.type(urlInput, "https://youtube.com/@second");
+    await user.click(screen.getByRole("button", { name: /probe/i }));
+    expect(await screen.findByText("Second Stream Title")).toBeInTheDocument();
+    expect(qualitySelect).toHaveValue("best");
+    expect(nameInput).toHaveValue("FirstAuthor");
+
+    await user.click(screen.getByRole("button", { name: /save favorite/i }));
+    await waitFor(() =>
+      expect(api.createStream).toHaveBeenCalledWith({
+        name: "FirstAuthor",
+        url: "https://youtube.com/@second",
+        quality: "best",
+        pipeline: "direct_ts",
+      }),
+    );
+    expect(onSaved).toHaveBeenCalledWith(expect.objectContaining({ id: "fav-new" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // Edit mode + inline error alert
+    vi.mocked(api.updateStream).mockRejectedValueOnce(new Error("Save failed"));
+    rerender(
+      <FavoriteModal
+        opened={true}
+        stream={existingFavorite}
+        onClose={onClose}
+        onSaved={onSaved}
+        tvMode={false}
+      />,
+    );
+
+    expect(screen.getByRole("dialog", { name: /edit favorite/i })).toBeInTheDocument();
+    expect(screen.getByLabelText(/stream url/i)).toHaveValue("https://twitch.tv/existing");
+    expect(screen.getByLabelText(/^name$/i)).toHaveValue("Existing Channel");
+    expect(screen.getByRole("combobox", { name: /^quality$/i })).toHaveValue("720p60");
+
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Save failed");
+
+    // Closing restores focus to trigger
+    rerender(
+      <FavoriteModal
+        opened={false}
+        stream={existingFavorite}
+        onClose={onClose}
+        onSaved={onSaved}
+        tvMode={false}
+      />,
+    );
+    expect(trigger).toHaveFocus();
+    trigger.remove();
+  });
+
+  it("renders inline pill selectors in TV Mode and supports ArrowUp/ArrowDown row navigation", async () => {
+    const onClose = vi.fn();
+    const onSaved = vi.fn();
+    vi.mocked(api.updateStream).mockResolvedValue({
+      ...existingFavorite,
+      quality: "1080p60",
+    });
+
+    render(
+      <FavoriteModal
+        opened={true}
+        stream={existingFavorite}
+        onClose={onClose}
+        onSaved={onSaved}
+        tvMode={true}
+      />,
+    );
+
+    expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+    expect(screen.getByRole("group", { name: /quality/i })).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: /pipeline/i })).toBeInTheDocument();
+
+    const urlInput = screen.getByLabelText(/stream url/i);
+    const nameInput = screen.getByLabelText(/^name$/i);
+    const pill1080 = screen.getByRole("button", { name: "1080p60" });
+    const pill720 = screen.getByRole("button", { name: "720p60" });
+    const cancelBtn = screen.getByRole("button", { name: "Cancel" });
+    const saveBtn = screen.getByRole("button", { name: "Save Changes" });
+
+    expect(urlInput).toHaveFocus();
+
+    // Row 0 (url) -> Row 1 (name)
+    fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
+    expect(nameInput).toHaveFocus();
+
+    // Row 1 (name) -> Row 2 (quality pills)
+    fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
+    expect(pill720).toHaveFocus();
+    expect(pill720).toHaveClass("is-focused", "is-selected");
+
+    // Move left in Quality pills and select 1080p60
+    fireEvent.keyDown(window, { key: "ArrowLeft", code: "ArrowLeft", keyCode: 37 });
+    expect(pill1080).toHaveFocus();
+    fireEvent.keyDown(window, { key: "Enter", code: "Enter", keyCode: 13 });
+    expect(pill1080).toHaveAttribute("aria-pressed", "true");
+
+    // Row 2 (quality) -> Row 3 (pipeline) -> Row 4 (actions)
+    fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
+    expect(screen.getByRole("button", { name: "Direct MPEG-TS" })).toHaveFocus();
+
+    fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
+    expect(cancelBtn).toHaveFocus();
+
+    fireEvent.keyDown(window, { key: "ArrowRight", code: "ArrowRight", keyCode: 39 });
+    expect(saveBtn).toHaveFocus();
+
+    fireEvent.keyDown(window, { key: "Enter", code: "Enter", keyCode: 13 });
+    await waitFor(() =>
+      expect(api.updateStream).toHaveBeenCalledWith("fav-1", {
+        name: "Existing Channel",
+        url: "https://twitch.tv/existing",
+        quality: "1080p60",
+        pipeline: "direct_ts",
+      }),
+    );
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not hijack text editing keys inside inputs while preserving Escape/461 close and row navigation", () => {
+    const onClose = vi.fn();
+
+    render(<FavoriteModal opened={true} onClose={onClose} tvMode={true} />);
+
+    const urlInput = screen.getByLabelText(/stream url/i);
+    const nameInput = screen.getByLabelText(/^name$/i);
+    expect(urlInput).toHaveFocus();
+
+    const editingKeys = [
+      { key: "ArrowLeft", code: "ArrowLeft", keyCode: 37 },
+      { key: "ArrowRight", code: "ArrowRight", keyCode: 39 },
+      { key: " ", code: "Space", keyCode: 32 },
+      { key: "h", code: "KeyH", keyCode: 72 },
+      { key: "f", code: "KeyF", keyCode: 70 },
+    ];
+
+    for (const init of editingKeys) {
+      const event = new KeyboardEvent("keydown", {
+        ...init,
+        bubbles: true,
+        cancelable: true,
+      });
+      urlInput.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(false);
+      expect(urlInput).toHaveFocus();
+      expect(onClose).not.toHaveBeenCalled();
+    }
+
+    // ArrowDown moves to Name input
+    fireEvent.keyDown(urlInput, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
+    expect(nameInput).toHaveFocus();
+
+    for (const init of editingKeys) {
+      const event = new KeyboardEvent("keydown", {
+        ...init,
+        bubbles: true,
+        cancelable: true,
+      });
+      nameInput.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(false);
+      expect(nameInput).toHaveFocus();
+      expect(onClose).not.toHaveBeenCalled();
+    }
+
+    // ArrowUp moves back to Stream URL input
+    fireEvent.keyDown(nameInput, { key: "ArrowUp", code: "ArrowUp", keyCode: 38 });
+    expect(urlInput).toHaveFocus();
+
+    // Escape and webOS 461 still close even while focused in input
+    fireEvent.keyDown(urlInput, { key: "Escape", code: "Escape", keyCode: 27 });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    fireEvent.keyDown(urlInput, { key: "Unidentified", code: "", keyCode: 461 });
+    expect(onClose).toHaveBeenCalledTimes(2);
+  });
+
+  it("scrolls focused fields into view during TV Mode D-pad row traversal", () => {
+    const scrollSpy = vi.spyOn(Element.prototype, "scrollIntoView");
+
+    render(
+      <FavoriteModal opened={true} stream={existingFavorite} onClose={vi.fn()} tvMode={true} />,
+    );
+
+    const nameInput = screen.getByLabelText(/^name$/i);
+    const pill720 = screen.getByRole("button", { name: "720p60" });
+    const directPipelinePill = screen.getByRole("button", { name: "Direct MPEG-TS" });
+    const cancelBtn = screen.getByRole("button", { name: "Cancel" });
+    const saveBtn = screen.getByRole("button", { name: "Save Changes" });
+
+    scrollSpy.mockClear();
+
+    fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
+    expect(nameInput).toHaveFocus();
+    expect(scrollSpy.mock.instances).toContain(nameInput);
+    expect(scrollSpy).toHaveBeenCalledWith({
+      behavior: "auto",
+      block: "nearest",
+      inline: "nearest",
+    });
+
+    fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
+    expect(pill720).toHaveFocus();
+    expect(scrollSpy.mock.instances).toContain(pill720);
+
+    fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
+    expect(directPipelinePill).toHaveFocus();
+    expect(scrollSpy.mock.instances).toContain(directPipelinePill);
+
+    fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
+    expect(cancelBtn).toHaveFocus();
+    expect(scrollSpy.mock.instances).toContain(cancelBtn);
+
+    fireEvent.keyDown(window, { key: "ArrowRight", code: "ArrowRight", keyCode: 39 });
+    expect(saveBtn).toHaveFocus();
+    expect(scrollSpy.mock.instances).toContain(saveBtn);
+  });
+});

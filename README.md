@@ -4,12 +4,13 @@ Self-hosted web interface for managing and watching live streams via [Streamlink
 
 ## Features
 
+- **TV-First Cinema Spotlight UI & Standard Mode:** Automatically launches the 10-foot **TV Mode** (Cinema Spotlight Hero, top Quick Play strip, Favorites rail, and deterministic 5-way D-pad navigation) on Smart TV User-Agents (`web0S`, `webOS`, `Tizen`, `Android TV`, etc.), or **Standard Mode** for desktop/mobile stream management—with a manual **TV Mode** toggle persisted to `localStorage`.
 - **Favorites & Persistence:** Save channels, probe available qualities, choose default quality/pipeline, and persist favorites in `state.json` for one-click **Watch** with live viewer counts.
 - **Stateless Per-Viewer Streaming:** Each viewer connection (`GET /streams/{id}/stream.ts?quality=...`) opens a dedicated upstream Streamlink session aligned to 188-byte MPEG-TS packets and tears it down immediately on viewer disconnect or server shutdown—with no Start/Stop session lifecycle.
-- **Per-Viewer Quality Switching:** Viewers start at the stream's default quality (or an explicit `?quality=` query parameter) and can switch quality directly inside the player's controls bar without interrupting other viewers or mutating saved favorites.
-- **Quick Play Handoff:** Launch ephemeral, non-persisted streams immediately from any device—synced over WebSocket to the Dashboard's Quick Play strip with one-click **Watch**, **Save as Favorite**, and **Remove**.
+- **Per-Viewer Quality Switching:** Viewers start at the stream's default quality (or an explicit `?quality=` query parameter) and can switch quality directly inside the player's inline Quality pill bar without interrupting other viewers or mutating saved favorites.
+- **Quick Play Handoff:** Launch ephemeral, non-persisted streams immediately from any device—synced over WebSocket to Standard Mode's Quick Play strip and spotlighted automatically at the top of TV Home with **Watch**, **Save as Favorite**, and **Remove**.
 - **Real-Time Sync:** Favorites, Quick Play entries, refreshed metadata, and live `viewer_count` updates stay synchronized across all connected clients over WebSocket (`/ws`).
-- **Browser & TV Player:** Plays live MPEG-TS streams in-browser via `mpegts.js` (MSE) with automatic muted-autoplay fallback, native `<video>` fallback, TV-safe control positioning, media remote shortcuts, immediate offline/unavailable-quality detection (`410`/`422`), and bounded reconnect backoff.
+- **Cinema Player OSD, Channel Strip & Chrome 68 / LG webOS 5 Support:** Custom zero-Mantine Cinema Player OSD with LG webOS top-bar safe clearance, slide-up **Quick-Switch Channel Strip** for zapping between channels over live playback, `mpegts.js` (MSE) + native `<video>` fallback, automatic muted-autoplay prompt, immediate offline/unavailable-quality detection (`410`/`422`), bounded reconnect backoff, and Chrome 68 / LG webOS 5 ES/CSS build transpilation.
 
 ## Prerequisites
 
@@ -87,12 +88,21 @@ STREAMLINK_WEB_PLUGIN_DIRS='["~/.local/share/streamlink/plugins"]' \
 uv run streamlink-web
 ```
 
-## Player Shortcuts
+## Player & Remote Shortcuts
 
-- `H` or `Esc`: Show/hide the player controls bar
+### TV Remote & D-Pad
+
+- `ArrowUp` / `ArrowDown` / `ArrowLeft` / `ArrowRight`: Navigate TV Home zones, modals, pill selectors, and Cinema Player OSD controls; in the player, `ArrowDown` opens the **Quick-Switch Channel Strip** and `ArrowUp` wakes hidden controls (or focuses **Reconnect now** when shown)
+- `Enter` / `OK` / `Select`: Activate the focused control, unmute an autoplay-muted stream, select a quality pill, or switch to the highlighted channel in the Channel Strip
+- `Back` / webOS `461` / `Esc`: Close open Quality pills or the Channel Strip, hide the visible Cinema Player OSD, and return to Home on the next press (or close dialogs/terminal overlays)
+- `MediaPlay` / `MediaPause` / `MediaPlayPause` / `MediaStop`: Transport playback control (`MediaStop` immediately returns to Home)
+- `CH+` / `CH-` (`PageUp` / `PageDown`, webOS `427` / `428`): Zap directly to the previous or next channel with wrap-around
+
+### Desktop Keyboard
+
+- `Space`: Play/pause (when focus is not on a button, slider, or input)
 - `F`: Toggle fullscreen
-- `Space`: Play/pause (when focus is not on a button or input)
-- TV remote media keys: `MediaPlay`, `MediaPause`, `MediaPlayPause`, and `MediaStop` (returns to dashboard)
+- `H`: Show/hide the Cinema Player OSD
 
 ## Testing, Linting, and Verification
 

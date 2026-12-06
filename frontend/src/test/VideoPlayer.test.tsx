@@ -1,6 +1,6 @@
-import { MantineProvider } from "@mantine/core";
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "../api/client";
 import type { StreamView } from "../api/types";
@@ -48,7 +48,7 @@ vi.mock("../api/client", async (importOriginal) => {
   };
 });
 
-import { VideoPlayer } from "../components/VideoPlayer";
+import { VideoPlayer, type VideoPlayerProps } from "../components/VideoPlayer";
 
 const runningStream: StreamView = {
   id: "s1",
@@ -71,17 +71,63 @@ const runningStream: StreamView = {
   },
 };
 
+const favoriteTwo: StreamView = {
+  id: "s2",
+  name: "Channel Two",
+  url: "https://kick.com/two",
+  quality: "720p60",
+  pipeline: "direct_ts",
+  is_favorite: true,
+  viewer_count: 2,
+  stream_url: "/streams/s2/stream.ts",
+  player_mode: "mpegts",
+  last_metadata: {
+    plugin: "kick",
+    id: null,
+    author: "ChannelTwo",
+    title: "Evening Match",
+    category: "FPS",
+    available_qualities: ["720p60", "best"],
+    probed_at: "2026-12-03T12:05:00Z",
+  },
+};
+
+const quickPlayStream: StreamView = {
+  id: "qp1",
+  name: "Quick Play Live",
+  url: "https://youtube.com/watch?v=qp1",
+  quality: "best",
+  pipeline: "direct_ts",
+  is_favorite: false,
+  viewer_count: 1,
+  stream_url: "/streams/qp1/stream.ts",
+  player_mode: "mpegts",
+  last_metadata: {
+    plugin: "youtube",
+    id: null,
+    author: "QPAuthor",
+    title: "Live Showcase",
+    category: "Events",
+    available_qualities: ["1080p", "best"],
+    probed_at: "2026-12-03T12:10:00Z",
+  },
+};
+
 function renderPlayer(
   stream: StreamView = runningStream,
   onBack = vi.fn(),
   initialQuality?: string | null,
+  extraProps: Partial<VideoPlayerProps> = {},
 ) {
   return {
     onBack,
     ...render(
-      <MantineProvider forceColorScheme="dark">
-        <VideoPlayer stream={stream} initialQuality={initialQuality} onBack={onBack} />
-      </MantineProvider>,
+      <VideoPlayer
+        stream={stream}
+        initialQuality={initialQuality}
+        onBack={onBack}
+        {...extraProps}
+      />,
     ),
   };
 }
@@ -132,64 +178,195 @@ describe("VideoPlayer", () => {
     );
   });
 
-  it("keeps controls bottom-docked (never top: 0) and hides/restores controls via Hide UI / H / Escape keys", async () => {
+  it("renders video without native controls, shows bottom-docked Cinema OSD, and keeps top scrim non-interactive", async () => {
     const user = userEvent.setup();
-    renderPlayer();
+    const { container, rerender } = renderPlayer(runningStream, vi.fn(), null, {
+      streams: [runningStream, favoriteTwo],
+      tvMode: false,
+    });
+
+    const video = container.querySelector("video") as HTMLVideoElement;
+    expect(video).not.toBeNull();
+    expect(video).not.toHaveAttribute("controls");
+
+    const topScrim = container.querySelector(".cinema-player__scrim-top") as HTMLElement | null;
+    expect(topScrim).not.toBeNull();
+    expect(within(topScrim!).queryAllByRole("button")).toHaveLength(0);
+    expect(within(topScrim!).getByText("TWITCH")).toBeInTheDocument();
+    expect(within(topScrim!).getByText("Channel One")).toBeInTheDocument();
+    expect(within(topScrim!).getByText("Grand Finals")).toBeInTheDocument();
 
     const bar = screen.getByTestId("player-controls");
     expect(bar.style.top).toBe("");
-    expect(bar.style.bottom).toBe("88px");
-    expect(bar.style.left).toBe("32px");
-    expect(bar.style.right).toBe("32px");
+    expect(bar).toHaveClass("cinema-osd-dock");
+    expect(within(bar).getByRole("button", { name: /^home$/i })).toBeVisible();
+    expect(within(bar).getByRole("button", { name: /^pause$/i })).toBeVisible();
+    expect(within(bar).getByRole("button", { name: /^mute$/i })).toBeVisible();
+    expect(within(bar).getByRole("slider", { name: /volume/i })).toBeVisible();
+    expect(within(bar).getByRole("button", { name: /^reload$/i })).toBeVisible();
+    expect(within(bar).getByRole("button", { name: /quality/i })).toHaveTextContent("1080p60");
+    expect(within(bar).getByRole("button", { name: /playback mode: mpeg-ts/i })).toBeVisible();
+    expect(within(bar).getByRole("button", { name: /^channels$/i })).toBeVisible();
+    expect(within(bar).getByRole("button", { name: /^fullscreen$/i })).toBeVisible();
 
-    await user.click(screen.getByRole("button", { name: /hide/i }));
-    const restoreBtn = screen.getByRole("button", { name: /controls/i });
-    expect(restoreBtn).toBeVisible();
-    expect(restoreBtn.style.top).toBe("");
-    expect(restoreBtn.style.bottom).toBe("88px");
-    expect(restoreBtn.style.right).toBe("32px");
-
+    // H key toggles OSD visibility; clicking video wakes/toggles OSD
     fireEvent.keyDown(document, { key: "h" });
-    expect(screen.getByRole("button", { name: /back/i })).toBeVisible();
+    expect(bar).not.toBeVisible();
+    await user.click(video);
+    expect(bar).toBeVisible();
 
-    fireEvent.keyDown(document, { key: "Escape" });
-    expect(screen.getByRole("button", { name: /controls/i })).toBeVisible();
+    // TV mode hides desktop volume slider
+    rerender(
+      <VideoPlayer
+        stream={runningStream}
+        streams={[runningStream, favoriteTwo]}
+        tvMode={true}
+        onBack={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("slider", { name: /volume/i })).not.toBeInTheDocument();
   });
 
-  it("closes Playback mode dropdown on Escape without hiding player-controls", async () => {
-    const user = userEvent.setup();
-    renderPlayer();
+  it("auto-hides OSD after 5000ms idle playback, stays pinned when paused/open/unmute/reconnecting, and wakes on D-pad", async () => {
+    vi.useFakeTimers();
+    const { unmount: unmountFirst } = renderPlayer(runningStream, vi.fn(), null, {
+      streams: [runningStream, favoriteTwo],
+      tvMode: true,
+    });
 
-    const modeSelect = screen.getByRole("textbox", { name: /playback mode/i });
-    await user.click(modeSelect);
-    expect(modeSelect).toHaveAttribute("data-expanded", "true");
+    const controls = screen.getByTestId("player-controls");
+    expect(controls).toBeVisible();
 
-    await user.keyboard("{Escape}");
+    // Still visible at 4999ms; hides at 5000ms
+    act(() => {
+      vi.advanceTimersByTime(4999);
+    });
+    expect(controls).toBeVisible();
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(controls).not.toBeVisible();
+
+    // Wakes on ArrowUp / ArrowLeft / ArrowRight / Enter focusing Main OSD Row
+    act(() => {
+      fireEvent.keyDown(window, { key: "ArrowUp", code: "ArrowUp", keyCode: 38 });
+    });
+    expect(controls).toBeVisible();
+    expect(screen.getByRole("button", { name: /^pause$/i })).toHaveFocus();
+
+    // Stays open while paused
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: /^pause$/i }));
+    });
+    act(() => {
+      vi.advanceTimersByTime(15000);
+    });
+    expect(controls).toBeVisible();
+    expect(screen.getByRole("button", { name: /^play$/i })).toBeVisible();
+
+    // Resuming playback restarts 5000ms idle timer
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: /^play$/i }));
+    });
+    act(() => {
+      vi.advanceTimersByTime(5000);
+    });
+    expect(controls).not.toBeVisible();
+
+    // Wakes directly into Channel Strip on ArrowDown when >1 stream, and stays pinned while strip open
+    act(() => {
+      fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
+    });
+    expect(controls).toBeVisible();
+    expect(screen.getByRole("region", { name: /quick-switch channels/i })).toBeVisible();
+    act(() => {
+      vi.advanceTimersByTime(15000);
+    });
+    expect(controls).toBeVisible();
+
+    // Closing strip lets 5000ms auto-hide run, and opening Quality pills also pins OSD open
+    act(() => {
+      fireEvent.keyDown(window, { key: "Escape", code: "Escape", keyCode: 27 });
+    });
+    expect(
+      screen.queryByRole("region", { name: /quick-switch channels/i }),
+    ).not.toBeInTheDocument();
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: /quality/i }));
+    });
+    act(() => {
+      vi.advanceTimersByTime(15000);
+    });
+    expect(controls).toBeVisible();
+    expect(screen.getByRole("group", { name: /stream quality/i })).toBeVisible();
+
+    // Close quality pills and hide OSD, then wake via Enter and verify reconnecting keeps OSD pinned
+    act(() => {
+      fireEvent.keyDown(window, { key: "Escape", code: "Escape", keyCode: 27 });
+    });
+    act(() => {
+      vi.advanceTimersByTime(5000);
+    });
+    expect(controls).not.toBeVisible();
+
+    act(() => {
+      fireEvent.keyDown(window, { key: "Enter", code: "Enter", keyCode: 13 });
+    });
+    expect(controls).toBeVisible();
+
+    act(() => {
+      const cbs = listeners.get("loading_complete") ?? [];
+      cbs[cbs.length - 1]();
+    });
+    act(() => {
+      vi.advanceTimersByTime(10000);
+    });
+    expect(controls).toBeVisible();
+
+    unmountFirst();
+
+    // NeedsUnmute also keeps OSD pinned open
+    const notAllowed = new DOMException("Autoplay blocked", "NotAllowedError");
+    HTMLMediaElement.prototype.play = vi
+      .fn()
+      .mockRejectedValueOnce(notAllowed)
+      .mockResolvedValue(undefined);
+    const { unmount } = renderPlayer({ ...runningStream, id: "s-unmute-pin" }, vi.fn(), null, {
+      tvMode: true,
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      screen.getByRole("button", { name: /click \/ press ok to unmute/i }),
+    ).toBeInTheDocument();
+    act(() => {
+      vi.advanceTimersByTime(10000);
+    });
     expect(screen.getByTestId("player-controls")).toBeVisible();
-    expect(modeSelect).not.toHaveAttribute("data-expanded");
-
-    // Pressing Escape again when dropdown is closed hides controls normally.
-    await user.keyboard("{Escape}");
-    expect(screen.getByRole("button", { name: /controls/i })).toBeVisible();
+    unmount();
   });
 
-  it("allows per-viewer quality switching in player-controls without mutating favorite and guards Escape on quality dropdown", async () => {
-    const user = userEvent.setup();
-    renderPlayer();
+  it("switches quality per-viewer via inline Quality pills (ArrowRight + Enter) without mutating favorite", () => {
+    renderPlayer(runningStream, vi.fn(), null, { tvMode: true });
 
-    const qualitySelect = screen.getByRole("textbox", { name: /stream quality/i });
-    expect(qualitySelect).toHaveValue("1080p60");
+    const qualityBtn = screen.getByRole("button", { name: /quality/i });
+    expect(qualityBtn).toHaveTextContent("1080p60");
 
-    await user.click(qualitySelect);
-    expect(qualitySelect).toHaveAttribute("data-expanded", "true");
+    fireEvent.click(qualityBtn);
+    const qualityGroup = screen.getByRole("group", { name: /stream quality/i });
+    expect(within(qualityGroup).getByRole("button", { name: "1080p60" })).toHaveFocus();
+    expect(within(qualityGroup).getByRole("button", { name: "720p60" })).toBeInTheDocument();
+    expect(within(qualityGroup).getByRole("button", { name: "best" })).toBeInTheDocument();
+    expect(within(qualityGroup).getByRole("button", { name: "worst" })).toBeInTheDocument();
 
-    await user.keyboard("{Escape}");
-    expect(screen.getByTestId("player-controls")).toBeVisible();
-    expect(qualitySelect).not.toHaveAttribute("data-expanded");
+    fireEvent.keyDown(window, { key: "ArrowRight", code: "ArrowRight", keyCode: 39 });
+    expect(within(qualityGroup).getByRole("button", { name: "720p60" })).toHaveFocus();
 
-    await user.click(qualitySelect);
-    await user.click(screen.getByText("720p60"));
+    fireEvent.keyDown(window, { key: "Enter", code: "Enter", keyCode: 13 });
 
+    expect(screen.queryByRole("group", { name: /stream quality/i })).not.toBeInTheDocument();
     expect(mockPlayer.destroy).toHaveBeenCalledTimes(1);
     expect(createPlayerMock).toHaveBeenCalledTimes(2);
     expect(createPlayerMock).toHaveBeenLastCalledWith(
@@ -197,6 +374,7 @@ describe("VideoPlayer", () => {
       expect.any(Object),
     );
     expect(api.updateStream).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: /quality/i })).toHaveTextContent("720p60");
   });
 
   it("does not reset playback or selectedQuality when favorite default quality or last_metadata updates over WebSocket", () => {
@@ -204,24 +382,22 @@ describe("VideoPlayer", () => {
     expect(createPlayerMock).toHaveBeenCalledTimes(1);
 
     rerender(
-      <MantineProvider forceColorScheme="dark">
-        <VideoPlayer
-          stream={{
-            ...runningStream,
-            quality: "720p60",
-            last_metadata: {
-              ...runningStream.last_metadata!,
-              available_qualities: ["720p60", "480p", "best"],
-            },
-          }}
-          onBack={vi.fn()}
-        />
-      </MantineProvider>,
+      <VideoPlayer
+        stream={{
+          ...runningStream,
+          quality: "720p60",
+          last_metadata: {
+            ...runningStream.last_metadata!,
+            available_qualities: ["720p60", "480p", "best"],
+          },
+        }}
+        onBack={vi.fn()}
+      />,
     );
 
     expect(createPlayerMock).toHaveBeenCalledTimes(1);
     expect(mockPlayer.destroy).not.toHaveBeenCalled();
-    expect(screen.getByRole("textbox", { name: /stream quality/i })).toHaveValue("1080p60");
+    expect(screen.getByRole("button", { name: /quality/i })).toHaveTextContent("1080p60");
 
     unmount();
     expect(mockPlayer.pause).toHaveBeenCalledTimes(1);
@@ -230,19 +406,189 @@ describe("VideoPlayer", () => {
     expect(mockPlayer.destroy).toHaveBeenCalledTimes(1);
   });
 
-  it("switches between MPEG-TS and Native playback modes cleanly", async () => {
+  it("switches between MPEG-TS and Native playback modes via single-click toggle cleanly", async () => {
     const user = userEvent.setup();
     const { container } = renderPlayer();
     expect(createPlayerMock).toHaveBeenCalledTimes(1);
 
-    const modeSelect = screen.getByRole("textbox", { name: /playback mode/i });
-    await user.click(modeSelect);
-    await user.click(screen.getByText("Native"));
+    const modeBtn = screen.getByRole("button", { name: /playback mode: mpeg-ts/i });
+    await user.click(modeBtn);
 
     expect(mockPlayer.destroy).toHaveBeenCalledTimes(1);
     const video = container.querySelector("video");
     expect(video).not.toBeNull();
     expect(video?.getAttribute("src")).toBe("/streams/s1/stream.ts?quality=1080p60");
+    expect(screen.getByRole("button", { name: /playback mode: native/i })).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /playback mode: native/i }));
+    expect(createPlayerMock).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("button", { name: /playback mode: mpeg-ts/i })).toBeInTheDocument();
+  });
+
+  it("opens Quick-Switch Channel Strip ordered Quick Play first then Favorites and supports CH+/CH- wrap-around", () => {
+    const onSwitchStream = vi.fn();
+    renderPlayer(quickPlayStream, vi.fn(), null, {
+      streams: [runningStream, favoriteTwo, quickPlayStream],
+      tvMode: true,
+      onSwitchStream,
+    });
+
+    // ArrowDown opens Channel Strip ordered [qp1, s1, s2]
+    fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
+    const strip = screen.getByRole("region", { name: /quick-switch channels/i });
+    const channelCards = within(strip).getAllByRole("button");
+    expect(channelCards.map((btn) => btn.textContent)).toEqual([
+      expect.stringContaining("Quick Play Live"),
+      expect.stringContaining("Channel One"),
+      expect.stringContaining("Channel Two"),
+    ]);
+    expect(channelCards[0]).toHaveTextContent(/playing/i);
+    expect(channelCards[0]).toHaveFocus();
+
+    // Selecting already-active channel closes strip without switching
+    fireEvent.keyDown(window, { key: "Enter", code: "Enter", keyCode: 13 });
+    expect(onSwitchStream).not.toHaveBeenCalled();
+    expect(
+      screen.queryByRole("region", { name: /quick-switch channels/i }),
+    ).not.toBeInTheDocument();
+
+    // Re-open strip, ArrowRight + Enter switches to s1 (Channel One)
+    fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
+    fireEvent.keyDown(window, { key: "ArrowRight", code: "ArrowRight", keyCode: 39 });
+    expect(
+      within(screen.getByRole("region", { name: /quick-switch channels/i })).getAllByRole(
+        "button",
+      )[1],
+    ).toHaveFocus();
+
+    fireEvent.keyDown(window, { key: "Enter", code: "Enter", keyCode: 13 });
+    expect(onSwitchStream).toHaveBeenCalledTimes(1);
+    expect(onSwitchStream).toHaveBeenCalledWith("s1");
+
+    // CH+ (427) wraps backward from qp1 (index 0) -> s2 (last); CH- (428) steps forward -> s1
+    fireEvent.keyDown(window, { key: "Unidentified", code: "", keyCode: 427 });
+    expect(onSwitchStream).toHaveBeenLastCalledWith("s2");
+
+    fireEvent.keyDown(window, { key: "Unidentified", code: "", keyCode: 428 });
+    expect(onSwitchStream).toHaveBeenLastCalledWith("s1");
+  });
+
+  it("unwinds Back (Escape / webOS 461) layer by layer and exits immediately on MediaStop (413)", () => {
+    const onBack = vi.fn();
+    renderPlayer(runningStream, onBack, null, {
+      streams: [runningStream, favoriteTwo],
+      tvMode: true,
+    });
+
+    const controls = screen.getByTestId("player-controls");
+
+    // 1. Quality pills open -> 461 closes quality pills (OSD stays open, onBack not called)
+    fireEvent.click(screen.getByRole("button", { name: /quality/i }));
+    expect(screen.getByRole("group", { name: /stream quality/i })).toBeVisible();
+    fireEvent.keyDown(window, { key: "Unidentified", code: "", keyCode: 461 });
+    expect(screen.queryByRole("group", { name: /stream quality/i })).not.toBeInTheDocument();
+    expect(controls).toBeVisible();
+    expect(onBack).not.toHaveBeenCalled();
+
+    // 2. Channel strip open -> 461 closes channel strip (OSD stays open, onBack not called)
+    fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
+    expect(screen.getByRole("region", { name: /quick-switch channels/i })).toBeVisible();
+    fireEvent.keyDown(window, { key: "Unidentified", code: "", keyCode: 461 });
+    expect(
+      screen.queryByRole("region", { name: /quick-switch channels/i }),
+    ).not.toBeInTheDocument();
+    expect(controls).toBeVisible();
+    expect(onBack).not.toHaveBeenCalled();
+
+    // 3. Main OSD open -> 461 hides OSD (onBack not called)
+    fireEvent.keyDown(window, { key: "Unidentified", code: "", keyCode: 461 });
+    expect(controls).not.toBeVisible();
+    expect(onBack).not.toHaveBeenCalled();
+
+    // 4. OSD hidden -> 461 calls onBack()
+    fireEvent.keyDown(window, { key: "Unidentified", code: "", keyCode: 461 });
+    expect(onBack).toHaveBeenCalledTimes(1);
+
+    // Also test Escape unwinds OSD -> onBack() and MediaStop (413) exits immediately even when strip is open
+    fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
+    expect(screen.getByRole("region", { name: /quick-switch channels/i })).toBeVisible();
+    fireEvent.keyDown(window, { key: "Unidentified", code: "", keyCode: 413 });
+    expect(onBack).toHaveBeenCalledTimes(2);
+  });
+
+  it("handles single-stream channel actions safely and switches channels cleanly with pending recovery cleared", () => {
+    vi.useFakeTimers();
+    const onSwitchStream = vi.fn();
+
+    // Single stream: Channels button omitted, ArrowDown does not open strip, CH+/CH- do nothing
+    const single = renderPlayer(runningStream, vi.fn(), null, {
+      streams: [runningStream],
+      tvMode: true,
+      onSwitchStream,
+    });
+
+    expect(screen.queryByRole("button", { name: /^channels$/i })).not.toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape", code: "Escape", keyCode: 27 });
+    expect(screen.getByTestId("player-controls")).not.toBeVisible();
+
+    fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
+    expect(screen.getByTestId("player-controls")).toBeVisible();
+    expect(
+      screen.queryByRole("region", { name: /quick-switch channels/i }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: "Unidentified", code: "", keyCode: 427 });
+    fireEvent.keyDown(window, { key: "Unidentified", code: "", keyCode: 428 });
+    expect(onSwitchStream).not.toHaveBeenCalled();
+    single.unmount();
+
+    // 2 streams while reconnect timer is pending: switching via ChannelStrip or CH+ clears pending timer
+    createPlayerMock.mockClear();
+    renderPlayer(runningStream, vi.fn(), null, {
+      streams: [runningStream, favoriteTwo],
+      tvMode: true,
+      onSwitchStream,
+    });
+    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      const cbs = listeners.get("loading_complete") ?? [];
+      cbs[cbs.length - 1]();
+    });
+    expect(screen.getByText(/reconnecting \(attempt 1 of 5\)/i)).toBeInTheDocument();
+
+    act(() => {
+      fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
+    });
+    act(() => {
+      fireEvent.keyDown(window, { key: "ArrowRight", code: "ArrowRight", keyCode: 39 });
+    });
+    act(() => {
+      fireEvent.keyDown(window, { key: "Enter", code: "Enter", keyCode: 13 });
+    });
+    expect(onSwitchStream).toHaveBeenCalledTimes(1);
+    expect(onSwitchStream).toHaveBeenCalledWith("s2");
+
+    // Pending 1000ms reconnect timer was cancelled and must not recreate stale player
+    act(() => {
+      vi.advanceTimersByTime(10000);
+    });
+    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+
+    // Also verify CH+ clears a pending timer cleanly
+    act(() => {
+      const cbs = listeners.get("loading_complete") ?? [];
+      cbs[cbs.length - 1]();
+    });
+    act(() => {
+      fireEvent.keyDown(window, { key: "Unidentified", code: "", keyCode: 427 });
+    });
+    expect(onSwitchStream).toHaveBeenCalledTimes(2);
+    expect(onSwitchStream).toHaveBeenLastCalledWith("s2");
+    act(() => {
+      vi.advanceTimersByTime(10000);
+    });
+    expect(createPlayerMock).toHaveBeenCalledTimes(1);
   });
 
   it("retries muted on NotAllowedError autoplay block and hides unmute prompt on click or volumechange", async () => {
@@ -266,13 +612,11 @@ describe("VideoPlayer", () => {
       screen.queryByRole("button", { name: /click \/ press ok to unmute/i }),
     ).not.toBeInTheDocument();
 
-    // Also test volumechange hiding when unmuted via native controls
+    // Also test volumechange hiding when unmuted externally
     const playSpy2 = vi.fn().mockRejectedValueOnce(notAllowed).mockResolvedValue(undefined);
     HTMLMediaElement.prototype.play = playSpy2;
     const { container: container2 } = render(
-      <MantineProvider forceColorScheme="dark">
-        <VideoPlayer stream={{ ...runningStream, id: "s2" }} onBack={vi.fn()} />
-      </MantineProvider>,
+      <VideoPlayer stream={{ ...runningStream, id: "s2" }} onBack={vi.fn()} />,
     );
     const video2 = container2.querySelector("video") as HTMLVideoElement;
     expect(
@@ -305,12 +649,12 @@ describe("VideoPlayer", () => {
     fireEvent.keyDown(document, { key: "MediaPlayPause" });
     expect(HTMLMediaElement.prototype.pause).toHaveBeenCalledTimes(2);
 
-    // Space inside Select input must NOT trigger play/pause
-    const modeInput = screen.getByRole("textbox", { name: /playback mode/i });
-    fireEvent.keyDown(modeInput, { key: " ", code: "Space" });
+    // Space inside an interactive button must NOT trigger play/pause
+    const homeBtn = screen.getByRole("button", { name: /^home$/i });
+    fireEvent.keyDown(homeBtn, { key: " ", code: "Space" });
     expect(HTMLMediaElement.prototype.pause).toHaveBeenCalledTimes(2);
 
-    // Space outside input/select toggles play/pause
+    // Space outside interactive elements toggles play/pause
     fireEvent.keyDown(document, { key: " ", code: "Space" });
     expect(HTMLMediaElement.prototype.pause).toHaveBeenCalledTimes(3);
 
@@ -359,7 +703,7 @@ describe("VideoPlayer", () => {
     ).not.toBeInTheDocument();
     unmount();
 
-    // When focus is on another button (e.g. Back), Enter must not hijack it;
+    // When focus is on another button (e.g. Home), Enter must not hijack it;
     // pressing Enter on the unmute button itself unmutes cleanly.
     HTMLMediaElement.prototype.play = vi
       .fn()
@@ -370,9 +714,9 @@ describe("VideoPlayer", () => {
     const unmuteBtn2 = await screen.findByRole("button", {
       name: /click \/ press ok to unmute/i,
     });
-    const backBtn = screen.getByRole("button", { name: /^back$/i });
-    backBtn.focus();
-    fireEvent.keyDown(backBtn, { key: "Enter" });
+    const homeBtn = screen.getByRole("button", { name: /^home$/i });
+    homeBtn.focus();
+    fireEvent.keyDown(homeBtn, { key: "Enter" });
     expect(video2.muted).toBe(true);
     expect(
       screen.getByRole("button", { name: /click \/ press ok to unmute/i }),
@@ -408,7 +752,6 @@ describe("VideoPlayer", () => {
     const emitLoadingComplete = () => {
       const cbs = listeners.get("loading_complete") ?? [];
       expect(cbs.length).toBeGreaterThan(0);
-      // Only fire the latest player's listener
       cbs[cbs.length - 1]();
     };
 
@@ -623,7 +966,7 @@ describe("VideoPlayer", () => {
     expect(createPlayerMock).toHaveBeenCalledTimes(4);
   });
 
-  it("stops immediately with zero retries on terminal mpegts HTTP codes (410, 422, 400, 404) and allows Retry / inline quality switch on 422", () => {
+  it("stops immediately with zero retries on terminal mpegts HTTP codes (410, 422, 400, 404) and allows Retry / inline quality pills on 422", () => {
     vi.useFakeTimers();
     const { rerender, unmount } = renderPlayer();
     expect(createPlayerMock).toHaveBeenCalledTimes(1);
@@ -688,18 +1031,16 @@ describe("VideoPlayer", () => {
     expect(createPlayerMock).toHaveBeenCalledTimes(4);
 
     rerender(
-      <MantineProvider forceColorScheme="dark">
-        <VideoPlayer
-          stream={{
-            ...runningStream,
-            last_metadata: {
-              ...runningStream.last_metadata!,
-              available_qualities: ["720p60", "480p", "best"],
-            },
-          }}
-          onBack={vi.fn()}
-        />
-      </MantineProvider>,
+      <VideoPlayer
+        stream={{
+          ...runningStream,
+          last_metadata: {
+            ...runningStream.last_metadata!,
+            available_qualities: ["720p60", "480p", "best"],
+          },
+        }}
+        onBack={vi.fn()}
+      />,
     );
 
     act(() => {
@@ -715,13 +1056,16 @@ describe("VideoPlayer", () => {
     });
     expect(createPlayerMock).toHaveBeenCalledTimes(4);
 
-    const inlineQualitySelect = screen.getByRole("textbox", { name: /stream quality/i });
-    act(() => {
-      fireEvent.click(inlineQualitySelect);
-    });
-    act(() => {
-      fireEvent.click(screen.getByText("720p60"));
-    });
+    // Inline D-pad PillSelector inside Terminal Error Overlay switches quality via ArrowLeft + Enter
+    const terminalQualityGroup = screen.getByRole("group", { name: /stream quality/i });
+    const pill1080 = within(terminalQualityGroup).getByRole("button", { name: "1080p60" });
+    const pill720 = within(terminalQualityGroup).getByRole("button", { name: "720p60" });
+    expect(pill1080).toHaveFocus();
+    fireEvent.keyDown(window, { key: "ArrowLeft", code: "ArrowLeft", keyCode: 37 });
+    fireEvent.keyDown(window, { key: "ArrowLeft", code: "ArrowLeft", keyCode: 37 });
+    fireEvent.keyDown(window, { key: "ArrowLeft", code: "ArrowLeft", keyCode: 37 });
+    expect(pill720).toHaveFocus();
+    fireEvent.keyDown(window, { key: "Enter", code: "Enter", keyCode: 13 });
     expect(createPlayerMock).toHaveBeenCalledTimes(5);
     expect(createPlayerMock).toHaveBeenLastCalledWith(
       expect.objectContaining({ url: "/streams/s1/stream.ts?quality=720p60" }),
@@ -729,6 +1073,28 @@ describe("VideoPlayer", () => {
     );
     expect(screen.queryByText(/quality unavailable/i)).not.toBeInTheDocument();
     unmount();
+  });
+
+  it("supports D-pad Back (461) and ArrowRight + Enter (Back to Home) in Terminal Error Overlay", () => {
+    const onBack = vi.fn();
+    renderPlayer(runningStream, onBack);
+
+    act(() => {
+      const errorCbs = listeners.get("error") ?? [];
+      errorCbs[errorCbs.length - 1]("NetworkError", "HttpStatusCodeInvalid", {
+        code: 410,
+        msg: "Gone",
+      });
+    });
+
+    expect(screen.getByRole("button", { name: /^retry$/i })).toHaveFocus();
+    fireEvent.keyDown(window, { key: "Unidentified", code: "", keyCode: 461 });
+    expect(onBack).toHaveBeenCalledTimes(1);
+
+    fireEvent.keyDown(window, { key: "ArrowRight", code: "ArrowRight", keyCode: 39 });
+    expect(screen.getByRole("button", { name: /back to home/i })).toHaveFocus();
+    fireEvent.keyDown(window, { key: "Enter", code: "Enter", keyCode: 13 });
+    expect(onBack).toHaveBeenCalledTimes(2);
   });
 
   it("stops immediately when mid-stream EOF reconnect returns 410 offline", () => {
@@ -1012,7 +1378,7 @@ describe("VideoPlayer", () => {
     expect(createPlayerMock).toHaveBeenCalledTimes(2);
   });
 
-  it("vertically centers the spinner/icon inside the reconnecting alert banner", () => {
+  it("vertically centers the spinner/icon inside the Cinema reconnecting banner", () => {
     vi.useFakeTimers();
     renderPlayer();
 
@@ -1022,12 +1388,125 @@ describe("VideoPlayer", () => {
     });
 
     const alert = screen.getByRole("alert");
-    const wrapper = alert.querySelector(".mantine-Alert-wrapper") as HTMLElement | null;
-    const icon = alert.querySelector(".mantine-Alert-icon") as HTMLElement | null;
-    expect(wrapper).not.toBeNull();
-    expect(icon).not.toBeNull();
-    expect(wrapper?.style.alignItems).toBe("center");
-    expect(icon?.style.marginTop).toBe("0px");
-    expect(icon?.style.justifyContent).toBe("center");
+    expect(alert).toHaveClass("cinema-reconnect-banner");
+    expect(alert.querySelector(".cinema-reconnect-banner__icon")).not.toBeNull();
+
+    const css = readFileSync("src/styles/video-player.css", "utf8");
+    expect(css).toMatch(/\.cinema-reconnect-banner\s*\{[^}]*align-items:\s*center/s);
+    expect(css).toMatch(/\.cinema-player__scrim-top\s*\{[^}]*pointer-events:\s*none/s);
+    expect(css).toMatch(/\.cinema-osd-dock\s*\{[^}]*bottom:\s*36px/s);
+  });
+
+  it("synchronizes DOM Tab/focus changes with keyboard Enter across PlayerOsd, Volume slider, ChannelStrip, and Terminal Error Overlay", async () => {
+    const user = userEvent.setup();
+    const onBack = vi.fn();
+    const onSwitchStream = vi.fn();
+    const { container, unmount } = renderPlayer(runningStream, onBack, null, {
+      streams: [runningStream, favoriteTwo],
+      tvMode: false,
+      onSwitchStream,
+    });
+    const video = container.querySelector("video") as HTMLVideoElement;
+
+    // 1. Focusing Volume slider and pressing Enter must not trigger any OSD button
+    const slider = screen.getByRole("slider", { name: /volume/i });
+    act(() => {
+      slider.focus();
+    });
+    expect(slider).toHaveFocus();
+    fireEvent.keyDown(slider, { key: "Enter", code: "Enter", keyCode: 13 });
+    expect(onBack).not.toHaveBeenCalled();
+    expect(HTMLMediaElement.prototype.pause).not.toHaveBeenCalled();
+    expect(video.muted).toBe(false);
+
+    // 2. Tabbing/focusing Mute button syncs osdFocusIndex so Enter activates Mute (not Pause)
+    const muteBtn = screen.getByRole("button", { name: /^mute$/i });
+    act(() => {
+      muteBtn.focus();
+    });
+    expect(muteBtn).toHaveClass("is-focused");
+    fireEvent.keyDown(muteBtn, { key: "Enter", code: "Enter", keyCode: 13 });
+    expect(video.muted).toBe(true);
+    expect(HTMLMediaElement.prototype.pause).not.toHaveBeenCalled();
+
+    // 3. Clicking Reload updates osdFocusIndex and triggers reconnect
+    const reloadBtn = screen.getByRole("button", { name: /^reload$/i });
+    await user.click(reloadBtn);
+    expect(reloadBtn).toHaveClass("is-focused");
+    expect(createPlayerMock).toHaveBeenCalledTimes(2);
+
+    // 4. Tabbing/focusing second card in ChannelStrip syncs focusedIndex and Enter switches stream
+    fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
+    const strip = screen.getByRole("region", { name: /quick-switch channels/i });
+    const channelTwoBtn = within(strip).getByRole("button", { name: /channel two/i });
+    act(() => {
+      channelTwoBtn.focus();
+    });
+    expect(channelTwoBtn).toHaveClass("is-focused");
+    fireEvent.keyDown(channelTwoBtn, { key: "Enter", code: "Enter", keyCode: 13 });
+    expect(onSwitchStream).toHaveBeenCalledWith("s2");
+
+    // 5. Terminal Error Overlay (422): focusing Back to Home syncs row/index, and focusing a quality pill re-activates pills
+    act(() => {
+      const errorCbs = listeners.get("error") ?? [];
+      errorCbs[errorCbs.length - 1]("NetworkError", "HttpStatusCodeInvalid", {
+        code: 422,
+        msg: "Unprocessable Content",
+      });
+    });
+
+    const backToHomeBtn = screen.getByRole("button", { name: /back to home/i });
+    act(() => {
+      backToHomeBtn.focus();
+    });
+    expect(backToHomeBtn).toHaveClass("is-focused");
+
+    const qualityGroup = screen.getByRole("group", { name: /stream quality/i });
+    const pill720 = within(qualityGroup).getByRole("button", { name: "720p60" });
+    expect(pill720).not.toHaveClass("is-focused");
+
+    act(() => {
+      pill720.focus();
+    });
+    expect(pill720).toHaveClass("is-focused");
+    expect(backToHomeBtn).not.toHaveClass("is-focused");
+
+    fireEvent.keyDown(pill720, { key: "Enter", code: "Enter", keyCode: 13 });
+    expect(createPlayerMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({ url: "/streams/s1/stream.ts?quality=720p60" }),
+      expect.any(Object),
+    );
+    unmount();
+  });
+
+  it("resets bannerFocused and restores Main OSD focus when stream auto-recovers while Reconnect now is focused", () => {
+    vi.useFakeTimers();
+    const { container } = renderPlayer();
+    const video = container.querySelector("video") as HTMLVideoElement;
+
+    act(() => {
+      const cbs = listeners.get("loading_complete") ?? [];
+      cbs[cbs.length - 1]();
+    });
+
+    const reconnectBtn = screen.getByRole("button", { name: /reconnect now/i });
+    act(() => {
+      fireEvent.keyDown(window, { key: "ArrowUp", code: "ArrowUp", keyCode: 38 });
+    });
+    expect(reconnectBtn).toHaveFocus();
+    expect(reconnectBtn).toHaveClass("is-focused");
+
+    // Auto-recovery triggers playing -> banner disappears and Main OSD Pause button regains focus
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    act(() => {
+      fireEvent(video, new Event("playing"));
+    });
+
+    expect(screen.queryByRole("button", { name: /reconnect now/i })).not.toBeInTheDocument();
+    const pauseBtn = screen.getByRole("button", { name: /^pause$/i });
+    expect(pauseBtn).toHaveFocus();
+    expect(pauseBtn).toHaveClass("is-focused");
   });
 });
