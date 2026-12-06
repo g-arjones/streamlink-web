@@ -31,6 +31,9 @@
   --text-action: 15px;
   --text-meta: 14px;
   --focus-ring-width: 2px;
+  --focus-ring-offset: 2px;
+  --focus-ring-outer: 4px;
+  --focus-ring-gap-color: #05070c;
 }
 
 [data-ui-mode="tv"] {
@@ -41,6 +44,7 @@
   --text-action: 20px;
   --text-meta: 17px;
   --focus-ring-width: 3px;
+  --focus-ring-outer: 5px;
 }
 
 @media (max-width: 1600px) {

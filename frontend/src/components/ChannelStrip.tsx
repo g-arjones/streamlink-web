@@ -6,6 +6,7 @@ import {
   scrollFocusTargetIntoView,
 } from "../navigation/remoteKeys";
 import { resolvePlatformTheme } from "../theme/platformTheme";
+import { CarouselRail } from "./CarouselRail";
 
 export interface ChannelStripProps {
   streams: readonly StreamView[];
@@ -194,7 +195,14 @@ export function ChannelStrip({
         <span className="cinema-channel-strip__hint">Left / Right to browse · OK to switch</span>
       </div>
 
-      <div className="cinema-channel-strip__rail">
+      <CarouselRail
+        className="cinema-channel-strip__carousel"
+        viewportClassName="cinema-channel-strip__rail"
+        trackClassName="cinema-channel-strip__track"
+        itemCount={orderedChannels.length}
+        edgeMargin={56}
+        endPad={14}
+      >
         {orderedChannels.map((channel, index) => {
           const theme = resolvePlatformTheme(channel);
           const isCurrent = channel.id === activeStreamId;
@@ -243,6 +251,10 @@ export function ChannelStrip({
                 <span className="cinema-channel-card__platform">{theme.label}</span>
                 {isCurrent ? (
                   <span className="cinema-channel-card__badge">● Playing</span>
+                ) : channel.is_offline ? (
+                  <span className="cinema-channel-card__badge cinema-channel-card__badge--offline">
+                    ● Offline
+                  </span>
                 ) : !channel.is_favorite ? (
                   <span className="cinema-channel-card__badge cinema-channel-card__badge--qp">
                     Quick Play
@@ -254,7 +266,7 @@ export function ChannelStrip({
             </button>
           );
         })}
-      </div>
+      </CarouselRail>
     </section>
   );
 }

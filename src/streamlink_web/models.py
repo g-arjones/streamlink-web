@@ -56,6 +56,7 @@ class PersistedStream(BaseModel):
     url: HttpUrlStr
     quality: str = "best"
     pipeline: str = "direct_ts"
+    is_offline: bool = False
     last_metadata: StreamMetadata | None = None
 
 
@@ -78,6 +79,7 @@ class StreamView(BaseModel):
     viewer_count: int
     stream_url: str = ""
     player_mode: PlayerMode
+    is_offline: bool = False
     last_metadata: StreamMetadata | None = None
 
     @model_validator(mode="after")

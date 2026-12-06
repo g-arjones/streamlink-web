@@ -836,3 +836,160 @@ async def test_open_viewer_stream_validation_url_race_and_lock_cancel_cleanup(tm
     with pytest.raises(RuntimeError, match="shutting down"):
         await mgr.open_viewer_stream(fav.id)
 
+
+@pytest.mark.asyncio
+async def test_offline_state_persists_across_restart_and_clears_on_playback_probe_or_url_change(
+    tmp_path,
+) -> None:
+    url = "https://twitch.tv/offline_fav"
+    cfg = AppConfig(data_dir=tmp_path, probe_timeout_seconds=5.0)
+    store = StateStore(tmp_path / "state.json")
+    client = FakeClient(offline_urls={url})
+    ws = RecordingWs()
+    mgr = StreamManager(cfg, store, client, create_default_registry(), ws)
+    await mgr.startup()
+
+    fav = await mgr.create_favorite(CreateStreamRequest(name="Offline Fav", url=url))
+    assert fav.is_offline is False
+    ws.events.clear()
+
+    # Probe offline -> persists is_offline=True and broadcasts stream_updated
+    with pytest.raises(StreamOfflineError):
+        await mgr.probe_stream(fav.id)
+
+    current = mgr.get_stream(fav.id)
+    assert current is not None
+    assert current.is_offline is True
+    assert any(
+        ev["type"] == "stream_updated"
+        and ev["stream"]["id"] == fav.id
+        and ev["stream"]["is_offline"] is True
+        for ev in ws.events
+    )
+    raw_state = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+    assert raw_state["streams"][0]["is_offline"] is True
+    await mgr.shutdown()
+
+    # Restart StreamManager against the same state.json -> is_offline stays True
+    ws2 = RecordingWs()
+    mgr2 = StreamManager(cfg, store, client, create_default_registry(), ws2)
+    await mgr2.startup()
+    reloaded = mgr2.get_stream(fav.id)
+    assert reloaded is not None
+    assert reloaded.is_offline is True
+
+    # Stream comes back online and opens -> clears is_offline=False, persists & broadcasts
+    client.offline_urls.clear()
+    viewer = await mgr2.open_viewer_stream(fav.id)
+    assert mgr2.get_stream(fav.id) is not None
+    assert mgr2.get_stream(fav.id).is_offline is False  # type: ignore[union-attr]
+    assert any(
+        ev["type"] == "stream_updated"
+        and ev["stream"]["id"] == fav.id
+        and ev["stream"]["is_offline"] is False
+        for ev in ws2.events
+    )
+    raw_state = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+    assert raw_state["streams"][0]["is_offline"] is False
+    await viewer.aclose()
+
+    # open_viewer_stream failing with StreamOfflineError marks offline, persists & broadcasts
+    ws2.events.clear()
+    client.offline_urls.add(url)
+    with pytest.raises(StreamOfflineError):
+        await mgr2.open_viewer_stream(fav.id)
+    assert mgr2.get_stream(fav.id).is_offline is True  # type: ignore[union-attr]
+    assert any(
+        ev["type"] == "stream_updated"
+        and ev["stream"]["id"] == fav.id
+        and ev["stream"]["is_offline"] is True
+        for ev in ws2.events
+    )
+    raw_state = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+    assert raw_state["streams"][0]["is_offline"] is True
+
+    # QualityNotAvailableError proves stream is live -> clears is_offline=False
+    client.offline_urls.clear()
+    client.open_error = QualityNotAvailableError("4k", ["1080p60", "best"], metadata=None)
+    with pytest.raises(QualityNotAvailableError):
+        await mgr2.open_viewer_stream(fav.id)
+    assert mgr2.get_stream(fav.id).is_offline is False  # type: ignore[union-attr]
+    client.open_error = None
+
+    # Re-mark offline via probe, then editing URL resets is_offline=False
+    client.offline_urls.add(url)
+    with pytest.raises(StreamOfflineError):
+        await mgr2.probe_stream(fav.id)
+    assert mgr2.get_stream(fav.id).is_offline is True  # type: ignore[union-attr]
+
+    updated = await mgr2.update_stream(
+        fav.id, UpdateStreamRequest(url="https://twitch.tv/another_channel")
+    )
+    assert updated.is_offline is False
+    raw_state = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+    assert raw_state["streams"][0]["is_offline"] is False
+
+    await mgr2.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_legacy_state_without_is_offline_loads_as_false(tmp_path) -> None:
+    state_path = tmp_path / "state.json"
+    state_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "streams": [
+                    {
+                        "id": "legacy1",
+                        "name": "Legacy Channel",
+                        "url": "https://twitch.tv/legacy",
+                        "quality": "best",
+                        "pipeline": "direct_ts",
+                        "last_metadata": None,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = AppConfig(data_dir=tmp_path)
+    mgr = StreamManager(
+        cfg, StateStore(state_path), FakeClient(), create_default_registry(), RecordingWs()
+    )
+    await mgr.startup()
+
+    loaded = mgr.get_stream("legacy1")
+    assert loaded is not None
+    assert loaded.is_offline is False
+    await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_stale_open_offline_error_does_not_mark_updated_url_offline(tmp_path) -> None:
+    old_url = "https://twitch.tv/old_offline"
+    new_url = "https://twitch.tv/new_online"
+    cfg = AppConfig(data_dir=tmp_path, probe_timeout_seconds=5.0)
+    store = StateStore(tmp_path / "state.json")
+    client = FakeClient(offline_urls={old_url})
+    mgr = StreamManager(cfg, store, client, create_default_registry(), RecordingWs())
+    await mgr.startup()
+
+    fav = await mgr.create_favorite(CreateStreamRequest(name="Race", url=old_url))
+    client.open_entered = threading.Event()
+    client.open_gate = threading.Event()
+
+    open_task = asyncio.create_task(mgr.open_viewer_stream(fav.id))
+    assert await asyncio.to_thread(client.open_entered.wait, 1.0) is True
+    await mgr.update_stream(fav.id, UpdateStreamRequest(url=new_url))
+    client.open_gate.set()
+
+    with pytest.raises(StreamOfflineError):
+        await open_task
+
+    current = mgr.get_stream(fav.id)
+    assert current is not None
+    assert current.url == new_url
+    assert current.is_offline is False
+    await mgr.shutdown()
+

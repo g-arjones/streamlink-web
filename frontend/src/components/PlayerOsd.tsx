@@ -13,7 +13,7 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, type ReactNode } from "react";
 import type { StreamView } from "../api/types";
 import { scrollFocusTargetIntoView } from "../navigation/remoteKeys";
 import { resolvePlatformTheme } from "../theme/platformTheme";
@@ -46,6 +46,7 @@ export interface PlayerOsdProps {
   isFullscreen: boolean;
   canFullscreen: boolean;
   needsUnmute: boolean;
+  banner?: ReactNode;
   bannerFocused: boolean;
   qualityPickerOpen: boolean;
   channelStripOpen: boolean;
@@ -103,6 +104,7 @@ export function PlayerOsd({
   isFullscreen,
   canFullscreen,
   needsUnmute,
+  banner,
   bannerFocused,
   qualityPickerOpen,
   channelStripOpen,
@@ -196,289 +198,293 @@ export function PlayerOsd({
         </div>
       </div>
 
-      <div
-        data-testid="player-controls"
-        className={`cinema-osd-dock${visible ? " is-visible" : " is-hidden"}`}
-        style={{
-          opacity: visible ? 1 : 0,
-          pointerEvents: visible ? "auto" : "none",
-        }}
-        aria-hidden={!visible}
-        onClick={(event) => {
-          event.stopPropagation();
-          onUserActivity();
-        }}
-      >
-        {visible && qualityPickerOpen && (
-          <div className="cinema-osd-quality">
-            <span className="cinema-osd-quality__label">Quality</span>
-            <PillSelector
-              label="Stream quality"
-              options={qualityOptions}
-              value={selectedQuality}
-              active={visible && qualityPickerOpen && !channelStripOpen}
-              onSelect={onSelectQuality}
-              onClose={onCloseQualityPicker}
-            />
-          </div>
-        )}
+      <div className="cinema-bottom-stack">
+        {banner}
 
-        <div className="cinema-osd-row">
-          <div className="cinema-osd-row__group">
-            <button
-              ref={(el) => {
-                buttonRefs.current.home = el;
-              }}
-              type="button"
-              tabIndex={visible ? 0 : -1}
-              className={`cinema-osd-btn cinema-focusable${isButtonFocused("home") ? " is-focused" : ""}`}
-              onFocus={() => {
-                onFocusedButtonIndexChange(indexOf("home"));
-                onUserActivity();
-              }}
-              onMouseEnter={() => {
-                onFocusedButtonIndexChange(indexOf("home"));
-                onUserActivity();
-              }}
-              onClick={() => {
-                onFocusedButtonIndexChange(indexOf("home"));
-                onUserActivity();
-                onBack();
-              }}
-            >
-              <Home size={18} aria-hidden="true" />
-              <span>Home</span>
-            </button>
+        <div
+          data-testid="player-controls"
+          className={`cinema-osd-dock${visible ? " is-visible" : " is-hidden"}`}
+          style={{
+            opacity: visible ? 1 : 0,
+            pointerEvents: visible ? "auto" : "none",
+          }}
+          aria-hidden={!visible}
+          onClick={(event) => {
+            event.stopPropagation();
+            onUserActivity();
+          }}
+        >
+          {visible && qualityPickerOpen && (
+            <div className="cinema-osd-quality">
+              <span className="cinema-osd-quality__label">Quality</span>
+              <PillSelector
+                label="Stream quality"
+                options={qualityOptions}
+                value={selectedQuality}
+                active={visible && qualityPickerOpen && !channelStripOpen}
+                onSelect={onSelectQuality}
+                onClose={onCloseQualityPicker}
+              />
+            </div>
+          )}
 
-            <button
-              ref={(el) => {
-                buttonRefs.current.play_pause = el;
-              }}
-              type="button"
-              tabIndex={visible ? 0 : -1}
-              className={`cinema-osd-btn cinema-focusable${isButtonFocused("play_pause") ? " is-focused" : ""}`}
-              onFocus={() => {
-                onFocusedButtonIndexChange(indexOf("play_pause"));
-                onUserActivity();
-              }}
-              onMouseEnter={() => {
-                onFocusedButtonIndexChange(indexOf("play_pause"));
-                onUserActivity();
-              }}
-              onClick={() => {
-                onFocusedButtonIndexChange(indexOf("play_pause"));
-                onUserActivity();
-                onTogglePlayPause();
-              }}
-            >
-              {isPaused ? (
-                <Play size={18} aria-hidden="true" />
-              ) : (
-                <Pause size={18} aria-hidden="true" />
-              )}
-              <span>{isPaused ? "Play" : "Pause"}</span>
-            </button>
-
-            <button
-              ref={(el) => {
-                buttonRefs.current.mute = el;
-              }}
-              type="button"
-              tabIndex={visible ? 0 : -1}
-              className={`cinema-osd-btn cinema-focusable${isButtonFocused("mute") ? " is-focused" : ""}`}
-              onFocus={() => {
-                onFocusedButtonIndexChange(indexOf("mute"));
-                onUserActivity();
-              }}
-              onMouseEnter={() => {
-                onFocusedButtonIndexChange(indexOf("mute"));
-                onUserActivity();
-              }}
-              onClick={() => {
-                onFocusedButtonIndexChange(indexOf("mute"));
-                onUserActivity();
-                onToggleMute();
-              }}
-            >
-              {isMuted ? (
-                <VolumeX size={18} aria-hidden="true" />
-              ) : (
-                <Volume2 size={18} aria-hidden="true" />
-              )}
-              <span>{isMuted ? "Unmute" : "Mute"}</span>
-            </button>
-
-            {!tvMode && (
-              <label className="cinema-osd-volume">
-                <span className="sr-only">Volume</span>
-                <input
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.05}
-                  tabIndex={visible ? 0 : -1}
-                  aria-label="Volume"
-                  value={isMuted ? 0 : volume}
-                  className="cinema-osd-volume__slider"
-                  onFocus={() => onUserActivity()}
-                  onChange={(event) => {
-                    onUserActivity();
-                    onVolumeChange(Number(event.target.value));
-                  }}
-                />
-              </label>
-            )}
-
-            <button
-              ref={(el) => {
-                buttonRefs.current.reload = el;
-              }}
-              type="button"
-              tabIndex={visible ? 0 : -1}
-              className={`cinema-osd-btn cinema-focusable${isButtonFocused("reload") ? " is-focused" : ""}`}
-              onFocus={() => {
-                onFocusedButtonIndexChange(indexOf("reload"));
-                onUserActivity();
-              }}
-              onMouseEnter={() => {
-                onFocusedButtonIndexChange(indexOf("reload"));
-                onUserActivity();
-              }}
-              onClick={() => {
-                onFocusedButtonIndexChange(indexOf("reload"));
-                onUserActivity();
-                onReload();
-              }}
-            >
-              <RotateCw size={18} aria-hidden="true" />
-              <span>Reload</span>
-            </button>
-          </div>
-
-          <div className="cinema-osd-row__group">
-            <button
-              ref={(el) => {
-                buttonRefs.current.quality = el;
-              }}
-              type="button"
-              tabIndex={visible ? 0 : -1}
-              aria-expanded={qualityPickerOpen}
-              className={`cinema-osd-btn cinema-focusable${qualityPickerOpen ? " is-active" : ""}${isButtonFocused("quality") ? " is-focused" : ""}`}
-              onFocus={() => {
-                onFocusedButtonIndexChange(indexOf("quality"));
-                onUserActivity();
-              }}
-              onMouseEnter={() => {
-                onFocusedButtonIndexChange(indexOf("quality"));
-                onUserActivity();
-              }}
-              onClick={() => {
-                onFocusedButtonIndexChange(indexOf("quality"));
-                onUserActivity();
-                onToggleQualityPicker();
-              }}
-            >
-              <SlidersHorizontal size={18} aria-hidden="true" />
-              <span>Quality: {selectedQuality}</span>
-            </button>
-
-            <button
-              ref={(el) => {
-                buttonRefs.current.mode = el;
-              }}
-              type="button"
-              tabIndex={visible ? 0 : -1}
-              aria-label={`Playback mode: ${mode === "mpegts" ? "MPEG-TS" : "Native"}`}
-              className={`cinema-osd-btn cinema-focusable${isButtonFocused("mode") ? " is-focused" : ""}`}
-              onFocus={() => {
-                onFocusedButtonIndexChange(indexOf("mode"));
-                onUserActivity();
-              }}
-              onMouseEnter={() => {
-                onFocusedButtonIndexChange(indexOf("mode"));
-                onUserActivity();
-              }}
-              onClick={() => {
-                onFocusedButtonIndexChange(indexOf("mode"));
-                onUserActivity();
-                onToggleMode();
-              }}
-            >
-              <Radio size={18} aria-hidden="true" />
-              <span>{mode === "mpegts" ? "MPEG-TS" : "Native"}</span>
-            </button>
-
-            {canSwitchChannels && (
+          <div className="cinema-osd-row">
+            <div className="cinema-osd-row__group">
               <button
                 ref={(el) => {
-                  buttonRefs.current.channels = el;
+                  buttonRefs.current.home = el;
                 }}
                 type="button"
                 tabIndex={visible ? 0 : -1}
-                aria-expanded={channelStripOpen}
-                className={`cinema-osd-btn cinema-focusable${channelStripOpen ? " is-active" : ""}${isButtonFocused("channels") ? " is-focused" : ""}`}
+                className={`cinema-osd-btn cinema-focusable${isButtonFocused("home") ? " is-focused" : ""}`}
                 onFocus={() => {
-                  onFocusedButtonIndexChange(indexOf("channels"));
+                  onFocusedButtonIndexChange(indexOf("home"));
                   onUserActivity();
                 }}
                 onMouseEnter={() => {
-                  onFocusedButtonIndexChange(indexOf("channels"));
+                  onFocusedButtonIndexChange(indexOf("home"));
                   onUserActivity();
                 }}
                 onClick={() => {
-                  onFocusedButtonIndexChange(indexOf("channels"));
+                  onFocusedButtonIndexChange(indexOf("home"));
                   onUserActivity();
-                  onToggleChannelStrip();
+                  onBack();
                 }}
               >
-                <Tv size={18} aria-hidden="true" />
-                <span>Channels</span>
+                <Home size={18} aria-hidden="true" />
+                <span>Home</span>
               </button>
-            )}
 
-            {canFullscreen && (
               <button
                 ref={(el) => {
-                  buttonRefs.current.fullscreen = el;
+                  buttonRefs.current.play_pause = el;
                 }}
                 type="button"
                 tabIndex={visible ? 0 : -1}
-                className={`cinema-osd-btn cinema-focusable${isButtonFocused("fullscreen") ? " is-focused" : ""}`}
+                className={`cinema-osd-btn cinema-focusable${isButtonFocused("play_pause") ? " is-focused" : ""}`}
                 onFocus={() => {
-                  onFocusedButtonIndexChange(indexOf("fullscreen"));
+                  onFocusedButtonIndexChange(indexOf("play_pause"));
                   onUserActivity();
                 }}
                 onMouseEnter={() => {
-                  onFocusedButtonIndexChange(indexOf("fullscreen"));
+                  onFocusedButtonIndexChange(indexOf("play_pause"));
                   onUserActivity();
                 }}
                 onClick={() => {
-                  onFocusedButtonIndexChange(indexOf("fullscreen"));
+                  onFocusedButtonIndexChange(indexOf("play_pause"));
                   onUserActivity();
-                  onToggleFullscreen();
+                  onTogglePlayPause();
                 }}
               >
-                {isFullscreen ? (
-                  <Minimize size={18} aria-hidden="true" />
+                {isPaused ? (
+                  <Play size={18} aria-hidden="true" />
                 ) : (
-                  <Maximize size={18} aria-hidden="true" />
+                  <Pause size={18} aria-hidden="true" />
                 )}
-                <span>{isFullscreen ? "Exit Fullscreen" : "Fullscreen"}</span>
+                <span>{isPaused ? "Play" : "Pause"}</span>
               </button>
-            )}
-          </div>
-        </div>
 
-        {visible && channelStripOpen && canSwitchChannels && (
-          <ChannelStrip
-            streams={channels}
-            activeStreamId={stream.id}
-            active={visible && channelStripOpen}
-            onSelectChannel={onSelectChannel}
-            onClose={onCloseChannelStrip}
-            onUserActivity={onUserActivity}
-          />
-        )}
+              <button
+                ref={(el) => {
+                  buttonRefs.current.mute = el;
+                }}
+                type="button"
+                tabIndex={visible ? 0 : -1}
+                className={`cinema-osd-btn cinema-focusable${isButtonFocused("mute") ? " is-focused" : ""}`}
+                onFocus={() => {
+                  onFocusedButtonIndexChange(indexOf("mute"));
+                  onUserActivity();
+                }}
+                onMouseEnter={() => {
+                  onFocusedButtonIndexChange(indexOf("mute"));
+                  onUserActivity();
+                }}
+                onClick={() => {
+                  onFocusedButtonIndexChange(indexOf("mute"));
+                  onUserActivity();
+                  onToggleMute();
+                }}
+              >
+                {isMuted ? (
+                  <VolumeX size={18} aria-hidden="true" />
+                ) : (
+                  <Volume2 size={18} aria-hidden="true" />
+                )}
+                <span>{isMuted ? "Unmute" : "Mute"}</span>
+              </button>
+
+              {!tvMode && (
+                <label className="cinema-osd-volume">
+                  <span className="sr-only">Volume</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    tabIndex={visible ? 0 : -1}
+                    aria-label="Volume"
+                    value={isMuted ? 0 : volume}
+                    className="cinema-osd-volume__slider"
+                    onFocus={() => onUserActivity()}
+                    onChange={(event) => {
+                      onUserActivity();
+                      onVolumeChange(Number(event.target.value));
+                    }}
+                  />
+                </label>
+              )}
+
+              <button
+                ref={(el) => {
+                  buttonRefs.current.reload = el;
+                }}
+                type="button"
+                tabIndex={visible ? 0 : -1}
+                className={`cinema-osd-btn cinema-focusable${isButtonFocused("reload") ? " is-focused" : ""}`}
+                onFocus={() => {
+                  onFocusedButtonIndexChange(indexOf("reload"));
+                  onUserActivity();
+                }}
+                onMouseEnter={() => {
+                  onFocusedButtonIndexChange(indexOf("reload"));
+                  onUserActivity();
+                }}
+                onClick={() => {
+                  onFocusedButtonIndexChange(indexOf("reload"));
+                  onUserActivity();
+                  onReload();
+                }}
+              >
+                <RotateCw size={18} aria-hidden="true" />
+                <span>Reload</span>
+              </button>
+            </div>
+
+            <div className="cinema-osd-row__group">
+              <button
+                ref={(el) => {
+                  buttonRefs.current.quality = el;
+                }}
+                type="button"
+                tabIndex={visible ? 0 : -1}
+                aria-expanded={qualityPickerOpen}
+                className={`cinema-osd-btn cinema-focusable${qualityPickerOpen ? " is-active" : ""}${isButtonFocused("quality") ? " is-focused" : ""}`}
+                onFocus={() => {
+                  onFocusedButtonIndexChange(indexOf("quality"));
+                  onUserActivity();
+                }}
+                onMouseEnter={() => {
+                  onFocusedButtonIndexChange(indexOf("quality"));
+                  onUserActivity();
+                }}
+                onClick={() => {
+                  onFocusedButtonIndexChange(indexOf("quality"));
+                  onUserActivity();
+                  onToggleQualityPicker();
+                }}
+              >
+                <SlidersHorizontal size={18} aria-hidden="true" />
+                <span>Quality: {selectedQuality}</span>
+              </button>
+
+              <button
+                ref={(el) => {
+                  buttonRefs.current.mode = el;
+                }}
+                type="button"
+                tabIndex={visible ? 0 : -1}
+                aria-label={`Playback mode: ${mode === "mpegts" ? "MPEG-TS" : "Native"}`}
+                className={`cinema-osd-btn cinema-focusable${isButtonFocused("mode") ? " is-focused" : ""}`}
+                onFocus={() => {
+                  onFocusedButtonIndexChange(indexOf("mode"));
+                  onUserActivity();
+                }}
+                onMouseEnter={() => {
+                  onFocusedButtonIndexChange(indexOf("mode"));
+                  onUserActivity();
+                }}
+                onClick={() => {
+                  onFocusedButtonIndexChange(indexOf("mode"));
+                  onUserActivity();
+                  onToggleMode();
+                }}
+              >
+                <Radio size={18} aria-hidden="true" />
+                <span>{mode === "mpegts" ? "MPEG-TS" : "Native"}</span>
+              </button>
+
+              {canSwitchChannels && (
+                <button
+                  ref={(el) => {
+                    buttonRefs.current.channels = el;
+                  }}
+                  type="button"
+                  tabIndex={visible ? 0 : -1}
+                  aria-expanded={channelStripOpen}
+                  className={`cinema-osd-btn cinema-focusable${channelStripOpen ? " is-active" : ""}${isButtonFocused("channels") ? " is-focused" : ""}`}
+                  onFocus={() => {
+                    onFocusedButtonIndexChange(indexOf("channels"));
+                    onUserActivity();
+                  }}
+                  onMouseEnter={() => {
+                    onFocusedButtonIndexChange(indexOf("channels"));
+                    onUserActivity();
+                  }}
+                  onClick={() => {
+                    onFocusedButtonIndexChange(indexOf("channels"));
+                    onUserActivity();
+                    onToggleChannelStrip();
+                  }}
+                >
+                  <Tv size={18} aria-hidden="true" />
+                  <span>Channels</span>
+                </button>
+              )}
+
+              {canFullscreen && (
+                <button
+                  ref={(el) => {
+                    buttonRefs.current.fullscreen = el;
+                  }}
+                  type="button"
+                  tabIndex={visible ? 0 : -1}
+                  className={`cinema-osd-btn cinema-focusable${isButtonFocused("fullscreen") ? " is-focused" : ""}`}
+                  onFocus={() => {
+                    onFocusedButtonIndexChange(indexOf("fullscreen"));
+                    onUserActivity();
+                  }}
+                  onMouseEnter={() => {
+                    onFocusedButtonIndexChange(indexOf("fullscreen"));
+                    onUserActivity();
+                  }}
+                  onClick={() => {
+                    onFocusedButtonIndexChange(indexOf("fullscreen"));
+                    onUserActivity();
+                    onToggleFullscreen();
+                  }}
+                >
+                  {isFullscreen ? (
+                    <Minimize size={18} aria-hidden="true" />
+                  ) : (
+                    <Maximize size={18} aria-hidden="true" />
+                  )}
+                  <span>{isFullscreen ? "Exit Fullscreen" : "Fullscreen"}</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {visible && channelStripOpen && canSwitchChannels && (
+            <ChannelStrip
+              streams={channels}
+              activeStreamId={stream.id}
+              active={visible && channelStripOpen}
+              onSelectChannel={onSelectChannel}
+              onClose={onCloseChannelStrip}
+              onUserActivity={onUserActivity}
+            />
+          )}
+        </div>
       </div>
     </>
   );

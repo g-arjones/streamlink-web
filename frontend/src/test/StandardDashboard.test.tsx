@@ -17,6 +17,7 @@ const favWatching: StreamView = {
   viewer_count: 2,
   stream_url: "/streams/f1/stream.ts",
   player_mode: "mpegts",
+  is_offline: false,
   last_metadata: {
     plugin: "twitch",
     id: null,
@@ -38,6 +39,7 @@ const favIdle: StreamView = {
   viewer_count: 0,
   stream_url: "/streams/f2/stream.ts",
   player_mode: "mpegts",
+  is_offline: false,
   last_metadata: {
     plugin: "kick",
     id: null,
@@ -339,5 +341,32 @@ describe("StandardDashboard", () => {
     await user.click(screen.getByRole("button", { name: /refresh metadata for channel one/i }));
     const favSection = screen.getByRole("region", { name: /favorites/i });
     expect(await within(favSection).findByRole("alert")).toHaveTextContent("Probe timed out");
+  });
+
+  it("persists offline alert banner on offline cards and clears it when stream comes back online", () => {
+    const offlineCard: StreamView = { ...favIdle, is_offline: true };
+    const { rerender } = renderStandardDashboard({ streams: [offlineCard, favWatching] });
+
+    const articles = screen.getAllByRole("article");
+    const offlineArticle = articles.find((el) => el.textContent?.includes("Channel Two"));
+    const onlineArticle = articles.find((el) => el.textContent?.includes("Channel One"));
+    expect(offlineArticle).toBeDefined();
+    expect(onlineArticle).toBeDefined();
+
+    expect(within(offlineArticle!).getByRole("alert")).toHaveTextContent("Stream is offline");
+    expect(within(onlineArticle!).queryByRole("alert")).not.toBeInTheDocument();
+
+    rerender(
+      <StandardDashboard
+        streams={[{ ...favIdle, is_offline: false }, favWatching]}
+        connected={true}
+        lanUrls={[]}
+        tvMode={false}
+        onToggleTvMode={vi.fn()}
+        onWatch={vi.fn()}
+      />,
+    );
+
+    expect(within(offlineArticle!).queryByRole("alert")).not.toBeInTheDocument();
   });
 });

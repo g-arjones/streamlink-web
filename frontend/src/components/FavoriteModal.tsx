@@ -8,6 +8,7 @@ import {
   normalizeRemoteKey,
   scrollFocusTargetIntoView,
 } from "../navigation/remoteKeys";
+import { useModalBackHistory } from "../navigation/useModalBackHistory";
 import { PillSelector } from "./PillSelector";
 import {
   PIPELINE_OPTIONS,
@@ -93,6 +94,12 @@ export function FavoriteModal({
   const saveButtonRef = useRef<HTMLButtonElement | null>(null);
   const previousActiveRef = useRef<HTMLElement | null>(null);
   const wasOpenedRef = useRef(false);
+
+  const { notifyHardwareBackKeyClose } = useModalBackHistory({
+    opened,
+    canClose: !saving,
+    onClose,
+  });
 
   const qualityOptions = useMemo(
     () => buildQualityOptions(probedMetadata?.available_qualities, quality),
@@ -307,6 +314,10 @@ export function FavoriteModal({
       if (action === "back") {
         event.preventDefault();
         if (!isSaving) {
+          const isEscape = event.key === "Escape" || event.key === "Esc" || event.keyCode === 27;
+          if (!isEscape) {
+            notifyHardwareBackKeyClose();
+          }
           closeCallback();
         }
         return;
@@ -371,7 +382,7 @@ export function FavoriteModal({
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [opened]);
+  }, [opened, notifyHardwareBackKeyClose]);
 
   if (!opened) {
     return null;

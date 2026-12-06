@@ -17,6 +17,7 @@ const existingFavorite: StreamView = {
   viewer_count: 0,
   stream_url: "/streams/fav-1/stream.ts",
   player_mode: "mpegts",
+  is_offline: false,
   last_metadata: {
     plugin: "twitch",
     id: null,
@@ -320,5 +321,19 @@ describe("FavoriteModal", () => {
     fireEvent.keyDown(window, { key: "ArrowRight", code: "ArrowRight", keyCode: 39 });
     expect(saveBtn).toHaveFocus();
     expect(scrollSpy.mock.instances).toContain(saveBtn);
+  });
+
+  it("closes on browser/TV remote Back popstate without navigating away from the current URL", () => {
+    const onClose = vi.fn();
+    window.history.replaceState(null, "", "/");
+
+    render(<FavoriteModal opened={true} onClose={onClose} tvMode={true} />);
+    expect(window.history.state).toEqual(
+      expect.objectContaining({ __cinemaModal: expect.any(String) }),
+    );
+
+    window.dispatchEvent(new PopStateEvent("popstate", { state: null }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(window.location.pathname).toBe("/");
   });
 });

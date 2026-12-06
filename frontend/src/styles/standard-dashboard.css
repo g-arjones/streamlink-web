@@ -17,7 +17,7 @@
 }
 
 .std-dashboard__inner > * + * {
-  margin-top: 24px;
+  margin-top: 28px;
 }
 
 /* Header */
@@ -116,8 +116,9 @@
 
 /* Quick Play Bar */
 .std-qp-bar {
+  --focus-ring-gap-color: #0e121c;
   position: relative;
-  padding: 18px 20px;
+  padding: 20px 22px;
   border-radius: var(--radius-lg, 16px);
   border: 1px solid rgba(56, 189, 248, 0.34);
   background-color: rgba(14, 18, 28, 0.92);
@@ -130,7 +131,7 @@
 }
 
 .std-qp-bar > * + * {
-  margin-top: 12px;
+  margin-top: 14px;
 }
 
 .std-qp-bar__header {
@@ -223,7 +224,7 @@
 
 /* Section headings */
 .std-section > * + * {
-  margin-top: 14px;
+  margin-top: 16px;
 }
 
 .std-section__header {
@@ -270,6 +271,7 @@
 }
 
 .std-qp-item {
+  --focus-ring-gap-color: #0e121c;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -339,7 +341,7 @@
 .std-favorites-grid {
   display: grid;
   grid-template-columns: 1fr;
-  grid-gap: 20px;
+  grid-gap: 24px;
 }
 
 @media (min-width: 640px) {
@@ -366,12 +368,13 @@
 
 /* StreamCard */
 .std-card {
+  --focus-ring-gap-color: #0e121c;
   position: relative;
   overflow: hidden;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  padding: 18px;
+  padding: 22px;
   border-radius: var(--radius-md, 12px);
   border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.12));
   background-color: rgba(14, 18, 28, 0.92);
@@ -393,11 +396,11 @@
 }
 
 .std-card__body {
-  padding-top: 4px;
+  padding-top: 6px;
 }
 
 .std-card__body > * + * {
-  margin-top: 8px;
+  margin-top: 10px;
 }
 
 .std-card__head {
@@ -419,7 +422,9 @@
 }
 
 .std-card__title {
-  margin: 0;
+  margin-right: 0;
+  margin-bottom: 0;
+  margin-left: 0;
   font-size: 18px;
   font-weight: 700;
   line-height: 1.25;
@@ -430,9 +435,11 @@
 }
 
 .std-card__subtitle {
-  margin: 0;
+  margin-right: 0;
+  margin-bottom: 0;
+  margin-left: 0;
   font-size: 14px;
-  line-height: 1.4;
+  line-height: 1.45;
   color: var(--text-secondary, rgba(244, 247, 251, 0.72));
   overflow: hidden;
   text-overflow: ellipsis;
@@ -447,7 +454,10 @@
 }
 
 .std-card__meta-line {
-  margin: 0;
+  margin-top: 6px;
+  margin-right: 0;
+  margin-bottom: 0;
+  margin-left: 0;
   font-size: 12px;
   color: var(--text-muted, rgba(244, 247, 251, 0.48));
   overflow: hidden;
@@ -459,11 +469,12 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  margin-top: 14px;
   margin-bottom: -6px;
 }
 
 .std-card__badges > * {
-  margin-right: 8px;
+  margin-right: 10px;
   margin-bottom: 6px;
 }
 
@@ -483,11 +494,13 @@
 }
 
 .std-card__footer {
-  margin-top: 16px;
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
 }
 
 .std-card__footer > * + * {
-  margin-top: 10px;
+  margin-top: 12px;
 }
 
 .std-card__row {
@@ -496,7 +509,7 @@
 }
 
 .std-card__row > * + * {
-  margin-left: 8px;
+  margin-left: 10px;
 }
 
 .std-card__select {

@@ -27,11 +27,12 @@ import type { StreamView } from "../api/types";
 import { normalizeRemoteKey, scrollFocusTargetIntoView } from "../navigation/remoteKeys";
 import { useZoneFocus, type ZoneConfig } from "../navigation/useZoneFocus";
 import { resolvePlatformTheme } from "../theme/platformTheme";
+import { CarouselRail } from "./CarouselRail";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { FavoriteModal } from "./FavoriteModal";
 import { ModeToggle } from "./ModeToggle";
 import { PillSelector } from "./PillSelector";
-import { buildQualityOptions, getErrorMessage } from "./streamHelpers";
+import { buildQualityOptions, getErrorMessage, getProbeErrorMessage } from "./streamHelpers";
 
 export interface TvHomeProps {
   streams: StreamView[];
@@ -175,7 +176,13 @@ export function TvHome({
   }, [spotlightedStreamId, directSpotlight, favorites, quickPlayStreams]);
 
   const spotlightedStream = directSpotlight ?? deletedFallback?.stream ?? null;
-  spotlightedStreamIdRef.current = spotlightedStream ? spotlightedStream.id : null;
+  const effectiveSpotlightId = spotlightedStream ? spotlightedStream.id : null;
+  const effectiveSpotlightOffline = spotlightedStream?.is_offline ?? false;
+  spotlightedStreamIdRef.current = effectiveSpotlightId;
+  const prevSpotlightOfflineRef = useRef<{ id: string | null; isOffline: boolean }>({
+    id: effectiveSpotlightId,
+    isOffline: effectiveSpotlightOffline,
+  });
 
   const activeDeleteTarget = useMemo(() => {
     if (!deleteTarget) {
@@ -272,6 +279,7 @@ export function TvHome({
 
   const runStreamMutation = useCallback(
     async (
+      targetStreamId: string,
       action: Exclude<BusyAction, null>,
       fallbackError: string,
       task: () => Promise<unknown>,
@@ -284,7 +292,13 @@ export function TvHome({
       try {
         await task();
       } catch (err) {
-        setActionError(getErrorMessage(err, fallbackError));
+        if (spotlightedStreamIdRef.current === targetStreamId) {
+          setActionError(
+            action === "probe"
+              ? getProbeErrorMessage(err, fallbackError)
+              : getErrorMessage(err, fallbackError),
+          );
+        }
       } finally {
         setBusyAction(null);
       }
@@ -313,7 +327,7 @@ export function TvHome({
       }
       if (stream.is_favorite) {
         if (index === 2) {
-          void runStreamMutation("probe", "Failed to refresh stream metadata", () =>
+          void runStreamMutation(stream.id, "probe", "Failed to refresh stream metadata", () =>
             probeStream(stream.id),
           );
           return;
@@ -332,13 +346,13 @@ export function TvHome({
       }
 
       if (index === 2) {
-        void runStreamMutation("promote", "Failed to save stream as favorite", () =>
+        void runStreamMutation(stream.id, "promote", "Failed to save stream as favorite", () =>
           updateStream(stream.id, { is_favorite: true }),
         );
         return;
       }
       if (index === 3) {
-        void runStreamMutation("remove", "Failed to remove quick-play stream", () =>
+        void runStreamMutation(stream.id, "remove", "Failed to remove quick-play stream", () =>
           deleteStream(stream.id),
         );
       }
@@ -581,19 +595,38 @@ export function TvHome({
     modalOverlayOpenRef.current = modalOverlayOpen;
   }, [modalOverlayOpen]);
 
-  // Close inline Quality pills whenever the spotlighted stream changes or clears.
+  // Close inline Quality pills and clear transient errors whenever the spotlighted stream changes or clears.
   useEffect(() => {
     setQualityPickerOpen(false);
+    setActionError(null);
   }, [spotlightedStreamId]);
 
-  // Recover DOM focus if a keyed stream card at the current (zone, index) was swapped out.
+  // Clear stale local probe/action errors when the spotlighted stream transitions back online over WebSocket.
+  useEffect(() => {
+    const prev = prevSpotlightOfflineRef.current;
+    prevSpotlightOfflineRef.current = {
+      id: effectiveSpotlightId,
+      isOffline: effectiveSpotlightOffline,
+    };
+    if (
+      effectiveSpotlightId !== null &&
+      prev.id === effectiveSpotlightId &&
+      prev.isOffline &&
+      !effectiveSpotlightOffline
+    ) {
+      setActionError(null);
+    }
+  }, [effectiveSpotlightId, effectiveSpotlightOffline]);
+
+  // Recover DOM focus if a keyed stream card at the current (zone, index) was swapped out
+  // or a focused hero action button re-enables after completing a busy mutation.
   useEffect(() => {
     if (!isZoneFocusEnabled) {
       return;
     }
     const el = localElementsRef.current.get(`${activeZone}\0${activeIndex}`) ?? null;
     focusDomElement(el);
-  }, [isZoneFocusEnabled, activeZone, activeIndex, streams]);
+  }, [isZoneFocusEnabled, activeZone, activeIndex, streams, busyAction]);
 
   // Close inline quality pills on ArrowUp/ArrowDown and return focus to Quality button.
   useEffect(() => {
@@ -674,6 +707,9 @@ export function TvHome({
     onMouseEnter: () => focusHeroButton(index),
   });
 
+  const displayedError =
+    actionError ?? (spotlightedStream?.is_offline ? "Stream is offline" : null);
+
   return (
     <div
       className={`tv-home${quickPlayStreams.length > 0 ? " tv-home--has-quickplay" : ""}`}
@@ -728,7 +764,14 @@ export function TvHome({
             </h2>
             <span className="tv-section-count">{quickPlayStreams.length}</span>
           </div>
-          <div className="tv-qp-list">
+          <CarouselRail
+            className="tv-qp-carousel"
+            viewportClassName="tv-qp-list"
+            trackClassName="tv-qp-list__track"
+            itemCount={quickPlayStreams.length}
+            edgeMargin={56}
+            endPad={16}
+          >
             {quickPlayStreams.map((stream, index) => {
               const qpTheme = resolvePlatformTheme(stream);
               const focused = isFocused("quick-play-rail", index);
@@ -769,7 +812,7 @@ export function TvHome({
                 </button>
               );
             })}
-          </div>
+          </CarouselRail>
         </section>
       )}
 
@@ -830,6 +873,7 @@ export function TvHome({
                   <button
                     {...heroFocusProps(2)}
                     type="button"
+                    disabled={busyAction === "probe"}
                     aria-busy={busyAction === "probe"}
                     className={`cinema-btn cinema-btn--secondary cinema-focusable${isFocused("hero-actions", 2) ? " is-focused" : ""}`}
                     onClick={() => {
@@ -913,8 +957,11 @@ export function TvHome({
                     setQualityPickerOpen(false);
                     setFocus("hero-actions", 1);
                     if (nextQuality !== spotlightedStream.quality) {
-                      void runStreamMutation("quality", "Failed to update quality", () =>
-                        updateStream(spotlightedStream.id, { quality: nextQuality }),
+                      void runStreamMutation(
+                        spotlightedStream.id,
+                        "quality",
+                        "Failed to update quality",
+                        () => updateStream(spotlightedStream.id, { quality: nextQuality }),
                       );
                     }
                   }}
@@ -951,10 +998,10 @@ export function TvHome({
         )}
       </section>
 
-      {actionError && (
+      {displayedError && (
         <div role="alert" className="cinema-alert cinema-alert--error tv-home__error">
           <AlertCircle size={18} aria-hidden="true" />
-          <span>{actionError}</span>
+          <span>{displayedError}</span>
         </div>
       )}
 
@@ -966,7 +1013,14 @@ export function TvHome({
           <span className="tv-section-count">{favorites.length}</span>
         </div>
 
-        <div className="tv-rail">
+        <CarouselRail
+          className="tv-rail-carousel"
+          viewportClassName="tv-rail"
+          trackClassName="tv-rail__track"
+          itemCount={favorites.length + 1}
+          edgeMargin={64}
+          endPad={18}
+        >
           {favorites.map((stream, index) => {
             const cardTheme = resolvePlatformTheme(stream);
             const focused = isFocused("favorites-rail", index);
@@ -990,20 +1044,20 @@ export function TvHome({
                 }}
                 onMouseEnter={() => focusRailItem("favorites-rail", index, stream.id)}
               >
-                <div>
-                  <div className="tv-card__stripe" aria-hidden="true" />
-                  <div className="tv-card__top">
+                <span className="tv-card__body">
+                  <span className="tv-card__stripe" aria-hidden="true" />
+                  <span className="tv-card__top">
                     <span className="tv-card__platform">{cardTheme.label}</span>
                     <span className="tv-card__quality">{stream.quality}</span>
-                  </div>
-                  <div className="tv-card__name">{stream.name}</div>
-                </div>
-                <div className="tv-card__footer">
+                  </span>
+                  <span className="tv-card__name">{stream.name}</span>
+                </span>
+                <span className="tv-card__footer">
                   <span className={`tv-card__viewers${stream.viewer_count > 0 ? " is-live" : ""}`}>
                     <Users size={14} aria-hidden="true" />
                     <span>{stream.viewer_count} watching</span>
                   </span>
-                </div>
+                </span>
               </button>
             );
           })}
@@ -1028,7 +1082,7 @@ export function TvHome({
             </span>
             <span className="tv-card--add__label">+ Add Favorite</span>
           </button>
-        </div>
+        </CarouselRail>
       </section>
 
       <FavoriteModal
@@ -1076,7 +1130,7 @@ export function TvHome({
             return;
           }
           void (async () => {
-            await runStreamMutation("delete", "Failed to delete favorite", () =>
+            await runStreamMutation(target.id, "delete", "Failed to delete favorite", () =>
               deleteStream(target.id),
             );
             setDeleteTarget(null);

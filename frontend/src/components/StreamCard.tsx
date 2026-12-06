@@ -1,11 +1,11 @@
 import "../styles/primitives.css";
 import "../styles/standard-dashboard.css";
 import { AlertCircle, Pencil, RefreshCw, Trash2, Tv, Users } from "lucide-react";
-import { useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { deleteStream, probeStream, updateStream } from "../api/client";
 import type { StreamView } from "../api/types";
 import { resolvePlatformTheme } from "../theme/platformTheme";
-import { buildQualityOptions, getErrorMessage } from "./streamHelpers";
+import { buildQualityOptions, getErrorMessage, getProbeErrorMessage } from "./streamHelpers";
 
 type BusyAction = "probe" | "quality" | "delete" | null;
 
@@ -18,6 +18,14 @@ export interface StreamCardProps {
 export function StreamCard({ stream, onWatch, onEdit }: StreamCardProps) {
   const [busyAction, setBusyAction] = useState<BusyAction>(null);
   const [error, setError] = useState<string | null>(null);
+  const prevOfflineRef = useRef(stream.is_offline);
+
+  useEffect(() => {
+    if (prevOfflineRef.current && !stream.is_offline) {
+      setError(null);
+    }
+    prevOfflineRef.current = stream.is_offline;
+  }, [stream.is_offline]);
 
   const theme = resolvePlatformTheme(stream);
   const qualityOptions = buildQualityOptions(
@@ -43,7 +51,11 @@ export function StreamCard({ stream, onWatch, onEdit }: StreamCardProps) {
     try {
       await task();
     } catch (err) {
-      setError(getErrorMessage(err, `Failed to ${action} stream`));
+      setError(
+        action === "probe"
+          ? getProbeErrorMessage(err, "Failed to probe stream")
+          : getErrorMessage(err, `Failed to ${action} stream`),
+      );
     } finally {
       setBusyAction(null);
     }
@@ -55,6 +67,8 @@ export function StreamCard({ stream, onWatch, onEdit }: StreamCardProps) {
     }
     void runAction("quality", () => updateStream(stream.id, { quality: nextQuality }));
   }
+
+  const displayedError = error ?? (stream.is_offline ? "Stream is offline" : null);
 
   return (
     <article className="std-card" data-platform={theme.key} style={cardStyle}>
@@ -83,10 +97,10 @@ export function StreamCard({ stream, onWatch, onEdit }: StreamCardProps) {
           <span className="cinema-badge cinema-badge--accent">{stream.player_mode}</span>
         </div>
 
-        {error && (
+        {displayedError && (
           <div role="alert" className="cinema-alert cinema-alert--error">
             <AlertCircle size={16} aria-hidden="true" />
-            <span>{error}</span>
+            <span>{displayedError}</span>
           </div>
         )}
       </div>

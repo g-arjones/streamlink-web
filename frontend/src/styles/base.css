@@ -43,8 +43,10 @@ button {
 }
 
 :focus {
-  outline: var(--focus-ring-width, 3px) solid var(--focus-ring-color, var(--qp-accent, #38bdf8));
-  outline-offset: 2px;
+  outline: none;
+  box-shadow:
+    0 0 0 var(--focus-ring-offset, 2px) var(--focus-ring-gap-color, var(--bg-obsidian, #05070c)),
+    0 0 0 var(--focus-ring-outer, 5px) var(--focus-ring-color, var(--qp-accent, #38bdf8));
 }
 
 .cinema-focusable {
@@ -55,8 +57,10 @@ button {
 
 .cinema-focusable:focus,
 .cinema-focusable.is-focused {
-  outline: var(--focus-ring-width, 3px) solid var(--focus-ring-color, var(--qp-accent, #38bdf8));
-  outline-offset: 2px;
+  outline: none;
+  box-shadow:
+    0 0 0 var(--focus-ring-offset, 2px) var(--focus-ring-gap-color, var(--bg-obsidian, #05070c)),
+    0 0 0 var(--focus-ring-outer, 5px) var(--focus-ring-color, var(--qp-accent, #38bdf8));
 }
 
 [data-ui-mode="tv"] .cinema-focusable.is-focused {
@@ -93,6 +97,7 @@ button {
 }
 
 .cinema-status-card {
+  --focus-ring-gap-color: #0e121c;
   width: 100%;
   max-width: 480px;
   padding: 32px 28px;
@@ -108,6 +113,10 @@ button {
 
 .cinema-status-card > * + * {
   margin-top: 14px;
+}
+
+.cinema-status-card > :first-child {
+  margin-top: 0;
 }
 
 .cinema-status-card__icon {
@@ -131,7 +140,9 @@ button {
 }
 
 .cinema-status-card__title {
-  margin: 0;
+  margin-right: 0;
+  margin-bottom: 0;
+  margin-left: 0;
   font-size: 24px;
   font-weight: 800;
   color: var(--text-primary, #f4f7fb);
@@ -142,7 +153,9 @@ button {
 }
 
 .cinema-status-card__text {
-  margin: 0;
+  margin-right: 0;
+  margin-bottom: 0;
+  margin-left: 0;
   font-size: var(--text-meta, 14px);
   line-height: 1.45;
   color: var(--text-secondary, rgba(244, 247, 251, 0.72));

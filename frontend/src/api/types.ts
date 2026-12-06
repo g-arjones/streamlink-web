@@ -20,6 +20,7 @@ export interface StreamView {
   viewer_count: number;
   stream_url: string;
   player_mode: PlayerMode;
+  is_offline: boolean;
   last_metadata: StreamMetadata | null;
 }
 

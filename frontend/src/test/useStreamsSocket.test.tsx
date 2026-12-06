@@ -29,6 +29,7 @@ const sampleStream: StreamView = {
   viewer_count: 1,
   stream_url: "/streams/s1/stream.ts",
   player_mode: "mpegts",
+  is_offline: false,
   last_metadata: null,
 };
 
