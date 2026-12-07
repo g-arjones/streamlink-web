@@ -19,7 +19,9 @@ class AppConfig(BaseSettings):
     default_pipeline: str = "direct_ts"
     default_quality: str = "best"
     probe_timeout_seconds: float = 15.0
-    streamlink_options: dict[str, str | int | float | bool] = Field(default_factory=dict)
+    streamlink_options: dict[str, str | int | float | bool | list[str] | dict[str, str]] = Field(
+        default_factory=dict
+    )
     plugin_dirs: list[Path] = Field(default_factory=list)
 
 
