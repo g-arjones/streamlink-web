@@ -484,6 +484,7 @@
   overflow-y: hidden;
   scrollbar-width: none;
   -ms-overflow-style: none;
+  will-change: scroll-position;
 }
 
 .cinema-carousel__viewport::-webkit-scrollbar {

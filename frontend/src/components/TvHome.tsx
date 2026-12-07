@@ -14,6 +14,7 @@ import {
   Zap,
 } from "lucide-react";
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -21,17 +22,19 @@ import {
   useState,
   type CSSProperties,
   type JSX,
+  type Ref,
 } from "react";
 import { deleteStream, probeStream, updateStream } from "../api/client";
 import type { StreamView } from "../api/types";
 import { normalizeRemoteKey, scrollFocusTargetIntoView } from "../navigation/remoteKeys";
 import { useZoneFocus, type ZoneConfig } from "../navigation/useZoneFocus";
-import { resolvePlatformTheme } from "../theme/platformTheme";
+import { resolvePlatformTheme, type PlatformTheme } from "../theme/platformTheme";
 import { CarouselRail } from "./CarouselRail";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { FavoriteModal } from "./FavoriteModal";
 import { ModeToggle } from "./ModeToggle";
 import { PillSelector } from "./PillSelector";
+import { TvSpotlightBackdrop } from "./TvSpotlightBackdrop";
 import { buildQualityOptions, getErrorMessage, getProbeErrorMessage } from "./streamHelpers";
 
 export interface TvHomeProps {
@@ -105,6 +108,115 @@ function resolveAdjacentAfterDelete(
   return { stream: null, zone: "favorites-rail", index: 0 };
 }
 
+interface ThemedStreamCard {
+  stream: StreamView;
+  theme: PlatformTheme;
+  cardStyle: CSSProperties;
+}
+
+interface TvQuickPlayCardProps {
+  stream: StreamView;
+  theme: PlatformTheme;
+  cardStyle: CSSProperties;
+  index: number;
+  focused: boolean;
+  buttonRef: Ref<HTMLButtonElement>;
+  onWatch: (streamId: string) => void;
+  onCardFocus: (index: number, streamId: string) => void;
+  onCardHover: (index: number, streamId: string) => void;
+}
+
+const TvQuickPlayCard = memo(function TvQuickPlayCard({
+  stream,
+  theme,
+  cardStyle,
+  index,
+  focused,
+  buttonRef,
+  onWatch,
+  onCardFocus,
+  onCardHover,
+}: TvQuickPlayCardProps): JSX.Element {
+  return (
+    <button
+      ref={buttonRef}
+      type="button"
+      style={cardStyle}
+      className={`tv-qp-card cinema-focusable${focused ? " is-focused" : ""}`}
+      onClick={() => onWatch(stream.id)}
+      onFocus={() => onCardFocus(index, stream.id)}
+      onMouseEnter={() => onCardHover(index, stream.id)}
+    >
+      <span className="tv-qp-card__main">
+        <span className="tv-qp-card__name">{stream.name}</span>
+        <span className="tv-qp-card__meta">
+          <span>{theme.label}</span>
+          <span>·</span>
+          <span>{stream.quality}</span>
+          {stream.viewer_count > 0 && (
+            <>
+              <span>·</span>
+              <span>{stream.viewer_count} watching</span>
+            </>
+          )}
+        </span>
+      </span>
+      <Play size={18} aria-hidden="true" />
+    </button>
+  );
+});
+
+interface TvFavoriteCardProps {
+  stream: StreamView;
+  theme: PlatformTheme;
+  cardStyle: CSSProperties;
+  index: number;
+  focused: boolean;
+  buttonRef: Ref<HTMLButtonElement>;
+  onWatch: (streamId: string) => void;
+  onCardFocus: (index: number, streamId: string) => void;
+  onCardHover: (index: number, streamId: string) => void;
+}
+
+const TvFavoriteCard = memo(function TvFavoriteCard({
+  stream,
+  theme,
+  cardStyle,
+  index,
+  focused,
+  buttonRef,
+  onWatch,
+  onCardFocus,
+  onCardHover,
+}: TvFavoriteCardProps): JSX.Element {
+  return (
+    <button
+      ref={buttonRef}
+      type="button"
+      style={cardStyle}
+      className={`tv-card cinema-focusable${focused ? " is-focused" : ""}`}
+      onClick={() => onWatch(stream.id)}
+      onFocus={() => onCardFocus(index, stream.id)}
+      onMouseEnter={() => onCardHover(index, stream.id)}
+    >
+      <span className="tv-card__body">
+        <span className="tv-card__stripe" aria-hidden="true" />
+        <span className="tv-card__top">
+          <span className="tv-card__platform">{theme.label}</span>
+          <span className="tv-card__quality">{stream.quality}</span>
+        </span>
+        <span className="tv-card__name">{stream.name}</span>
+      </span>
+      <span className="tv-card__footer">
+        <span className={`tv-card__viewers${stream.viewer_count > 0 ? " is-live" : ""}`}>
+          <Users size={14} aria-hidden="true" />
+          <span>{stream.viewer_count} watching</span>
+        </span>
+      </span>
+    </button>
+  );
+});
+
 /**
  * Living-room 10-foot Cinema Spotlight home screen using the Option B vertical D-pad layout.
  */
@@ -121,6 +233,41 @@ export function TvHome({
   const quickPlayStreams = useMemo(
     () => streams.filter((stream) => !stream.is_favorite),
     [streams],
+  );
+  const favoriteCards = useMemo<ThemedStreamCard[]>(
+    () =>
+      favorites.map((stream) => {
+        const cardTheme = resolvePlatformTheme(stream);
+        return {
+          stream,
+          theme: cardTheme,
+          cardStyle: {
+            "--card-accent": cardTheme.accent,
+            "--card-glow": cardTheme.glowTint,
+            "--card-tint": cardTheme.cardTint,
+          } as CSSProperties,
+        };
+      }),
+    [favorites],
+  );
+  const quickPlayCards = useMemo<ThemedStreamCard[]>(
+    () =>
+      quickPlayStreams.map((stream) => {
+        const qpTheme = resolvePlatformTheme(stream);
+        return {
+          stream,
+          theme: qpTheme,
+          cardStyle: {
+            "--card-accent": qpTheme.accent,
+            "--card-glow": qpTheme.glowTint,
+          } as CSSProperties,
+        };
+      }),
+    [quickPlayStreams],
+  );
+  const allStreamThemes = useMemo(
+    () => [...quickPlayCards.map((card) => card.theme), ...favoriteCards.map((card) => card.theme)],
+    [quickPlayCards, favoriteCards],
   );
 
   const [spotlightedStreamId, setSpotlightedStreamId] = useState<string | null>(() => {
@@ -140,8 +287,11 @@ export function TvHome({
   const [busyAction, setBusyAction] = useState<BusyAction>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [clockText, setClockText] = useState<string>(() => formatClock24(new Date()));
+  const transientUiRef = useRef({ qualityPickerOpen, actionError });
+  transientUiRef.current = { qualityPickerOpen, actionError };
 
   const localElementsRef = useRef<Map<string, HTMLElement>>(new Map());
+  const bindCallbacksRef = useRef<Map<string, (el: HTMLElement | null) => void>>(new Map());
   const seenQuickPlayIdsRef = useRef<Set<string>>(new Set(quickPlayStreams.map((s) => s.id)));
   const hasSeenNonEmptyStreamsRef = useRef<boolean>(streams.length > 0);
   const prevStreamsRef = useRef<StreamView[]>(streams);
@@ -408,12 +558,32 @@ export function TvHome({
     const { favorites: currentFavs, quickPlayStreams: currentQp } = latestCallbacksRef.current;
     if (zoneId === "quick-play-rail") {
       const target = currentQp[index];
-      setSpotlightedStreamId(target ? target.id : null);
+      const nextId = target ? target.id : null;
+      if (nextId !== spotlightedStreamIdRef.current) {
+        spotlightedStreamIdRef.current = nextId;
+        setSpotlightedStreamId(nextId);
+        if (transientUiRef.current.qualityPickerOpen) {
+          setQualityPickerOpen(false);
+        }
+        if (transientUiRef.current.actionError !== null) {
+          setActionError(null);
+        }
+      }
       return;
     }
     if (zoneId === "favorites-rail") {
       const target = index < currentFavs.length ? currentFavs[index] : null;
-      setSpotlightedStreamId(target ? target.id : null);
+      const nextId = target ? target.id : null;
+      if (nextId !== spotlightedStreamIdRef.current) {
+        spotlightedStreamIdRef.current = nextId;
+        setSpotlightedStreamId(nextId);
+        if (transientUiRef.current.qualityPickerOpen) {
+          setQualityPickerOpen(false);
+        }
+        if (transientUiRef.current.actionError !== null) {
+          setActionError(null);
+        }
+      }
       return;
     }
     if (zoneId === "hero-actions") {
@@ -447,11 +617,62 @@ export function TvHome({
 
   const focusRailItem = useCallback(
     (zoneId: "quick-play-rail" | "favorites-rail", index: number, streamId: string | null) => {
-      setQualityPickerOpen(false);
+      if (transientUiRef.current.qualityPickerOpen) {
+        setQualityPickerOpen(false);
+      }
+      if (
+        focusedZoneStateRef.current.zoneId === zoneId &&
+        focusedZoneStateRef.current.index === index &&
+        spotlightedStreamIdRef.current === streamId
+      ) {
+        return;
+      }
       setFocus(zoneId, index);
       setSpotlightedStreamId(streamId);
     },
     [setFocus],
+  );
+
+  const handleQuickPlayCardFocus = useCallback(
+    (index: number, streamId: string) => {
+      if (
+        modalOverlayOpenRef.current ||
+        (focusedZoneStateRef.current.zoneId === "quick-play-rail" &&
+          focusedZoneStateRef.current.index === index)
+      ) {
+        return;
+      }
+      focusRailItem("quick-play-rail", index, streamId);
+    },
+    [focusRailItem],
+  );
+
+  const handleQuickPlayCardHover = useCallback(
+    (index: number, streamId: string) => {
+      focusRailItem("quick-play-rail", index, streamId);
+    },
+    [focusRailItem],
+  );
+
+  const handleFavoriteCardFocus = useCallback(
+    (index: number, streamId: string) => {
+      if (
+        modalOverlayOpenRef.current ||
+        (focusedZoneStateRef.current.zoneId === "favorites-rail" &&
+          focusedZoneStateRef.current.index === index)
+      ) {
+        return;
+      }
+      focusRailItem("favorites-rail", index, streamId);
+    },
+    [focusRailItem],
+  );
+
+  const handleFavoriteCardHover = useCallback(
+    (index: number, streamId: string) => {
+      focusRailItem("favorites-rail", index, streamId);
+    },
+    [focusRailItem],
   );
 
   const focusHeroButton = useCallback(
@@ -467,16 +688,21 @@ export function TvHome({
 
   const bindElement = useCallback(
     (zoneId: string, index: number) => {
-      const zoneRegister = registerElement(zoneId, index);
-      return (el: HTMLElement | null) => {
-        zoneRegister(el);
-        const key = `${zoneId}\0${index}`;
-        if (el) {
-          localElementsRef.current.set(key, el);
-        } else {
-          localElementsRef.current.delete(key);
-        }
-      };
+      const key = `${zoneId}\0${index}`;
+      let callback = bindCallbacksRef.current.get(key);
+      if (!callback) {
+        const zoneRegister = registerElement(zoneId, index);
+        callback = (el: HTMLElement | null) => {
+          zoneRegister(el);
+          if (el) {
+            localElementsRef.current.set(key, el);
+          } else {
+            localElementsRef.current.delete(key);
+          }
+        };
+        bindCallbacksRef.current.set(key, callback);
+      }
+      return callback;
     },
     [registerElement],
   );
@@ -597,8 +823,12 @@ export function TvHome({
 
   // Close inline Quality pills and clear transient errors whenever the spotlighted stream changes or clears.
   useEffect(() => {
-    setQualityPickerOpen(false);
-    setActionError(null);
+    if (transientUiRef.current.qualityPickerOpen) {
+      setQualityPickerOpen(false);
+    }
+    if (transientUiRef.current.actionError !== null) {
+      setActionError(null);
+    }
   }, [spotlightedStreamId]);
 
   // Clear stale local probe/action errors when the spotlighted stream transitions back online over WebSocket.
@@ -655,15 +885,21 @@ export function TvHome({
     [spotlightedStream],
   );
 
-  const rootStyle = useMemo(
+  const accentColor = theme?.accent ?? "#38bdf8";
+  const contrastColor = theme?.accentContrast ?? "#05070c";
+
+  const brandDotStyle = useMemo(() => ({ backgroundColor: accentColor }), [accentColor]);
+  const platformBadgeStyle = useMemo(
+    () => ({ backgroundColor: accentColor, color: contrastColor }),
+    [accentColor, contrastColor],
+  );
+  const watchBtnStyle = useMemo(
     () =>
       ({
-        "--spotlight-accent": theme?.accent ?? "#38bdf8",
-        "--spotlight-contrast": theme?.accentContrast ?? "#05070c",
-        "--spotlight-glow": theme?.glowTint ?? "rgba(56, 189, 248, 0.2)",
-        "--spotlight-card-tint": theme?.cardTint ?? "rgba(56, 189, 248, 0.08)",
+        "--spotlight-accent": accentColor,
+        "--spotlight-contrast": contrastColor,
       }) as CSSProperties,
-    [theme],
+    [accentColor, contrastColor],
   );
 
   const spotlightQualityOptions = useMemo(
@@ -714,16 +950,13 @@ export function TvHome({
     <div
       className={`tv-home${quickPlayStreams.length > 0 ? " tv-home--has-quickplay" : ""}`}
       data-platform={theme ? theme.key : "empty"}
-      style={rootStyle}
     >
-      <div className="tv-home__glow" aria-hidden="true">
-        {theme && <span className="tv-home__watermark">{theme.watermark}</span>}
-      </div>
+      <TvSpotlightBackdrop themes={allStreamThemes} activeTheme={theme} />
 
       <header className="tv-topbar">
         <div className="tv-topbar__left">
           <span className="tv-brand">
-            <span className="tv-brand__dot" aria-hidden="true" />
+            <span className="tv-brand__dot" style={brandDotStyle} aria-hidden="true" />
             <span>streamlink-web</span>
           </span>
           <span className={`tv-conn-pill ${connected ? "is-connected" : "is-disconnected"}`}>
@@ -743,10 +976,17 @@ export function TvHome({
             focused={isFocused("top-bar", 0)}
             buttonRef={bindElement("top-bar", 0)}
             onPointerFocus={() => {
-              if (!modalOverlayOpenRef.current) {
-                setQualityPickerOpen(false);
-                setFocus("top-bar", 0);
+              if (modalOverlayOpenRef.current) {
+                return;
               }
+              setQualityPickerOpen(false);
+              if (
+                focusedZoneStateRef.current.zoneId === "top-bar" &&
+                focusedZoneStateRef.current.index === 0
+              ) {
+                return;
+              }
+              setFocus("top-bar", 0);
             }}
           />
           <time className="tv-clock" aria-label="Local time">
@@ -768,50 +1008,24 @@ export function TvHome({
             className="tv-qp-carousel"
             viewportClassName="tv-qp-list"
             trackClassName="tv-qp-list__track"
-            itemCount={quickPlayStreams.length}
+            itemCount={quickPlayCards.length}
             edgeMargin={56}
             endPad={16}
           >
-            {quickPlayStreams.map((stream, index) => {
-              const qpTheme = resolvePlatformTheme(stream);
-              const focused = isFocused("quick-play-rail", index);
-              const cardStyle = {
-                "--card-accent": qpTheme.accent,
-                "--card-glow": qpTheme.glowTint,
-              } as CSSProperties;
-              return (
-                <button
-                  key={stream.id}
-                  ref={bindElement("quick-play-rail", index)}
-                  type="button"
-                  style={cardStyle}
-                  className={`tv-qp-card cinema-focusable${focused ? " is-focused" : ""}`}
-                  onClick={() => onWatch(stream.id)}
-                  onFocus={() => {
-                    if (!modalOverlayOpenRef.current) {
-                      focusRailItem("quick-play-rail", index, stream.id);
-                    }
-                  }}
-                  onMouseEnter={() => focusRailItem("quick-play-rail", index, stream.id)}
-                >
-                  <span className="tv-qp-card__main">
-                    <span className="tv-qp-card__name">{stream.name}</span>
-                    <span className="tv-qp-card__meta">
-                      <span>{qpTheme.label}</span>
-                      <span>·</span>
-                      <span>{stream.quality}</span>
-                      {stream.viewer_count > 0 && (
-                        <>
-                          <span>·</span>
-                          <span>{stream.viewer_count} watching</span>
-                        </>
-                      )}
-                    </span>
-                  </span>
-                  <Play size={18} aria-hidden="true" />
-                </button>
-              );
-            })}
+            {quickPlayCards.map(({ stream, theme: qpTheme, cardStyle }, index) => (
+              <TvQuickPlayCard
+                key={stream.id}
+                stream={stream}
+                theme={qpTheme}
+                cardStyle={cardStyle}
+                index={index}
+                focused={isFocused("quick-play-rail", index)}
+                buttonRef={bindElement("quick-play-rail", index)}
+                onWatch={onWatch}
+                onCardFocus={handleQuickPlayCardFocus}
+                onCardHover={handleQuickPlayCardHover}
+              />
+            ))}
           </CarouselRail>
         </section>
       )}
@@ -820,7 +1034,9 @@ export function TvHome({
         {spotlightedStream && theme ? (
           <>
             <div className="tv-hero__meta">
-              <span className="tv-platform-badge">{theme.label}</span>
+              <span className="tv-platform-badge" style={platformBadgeStyle}>
+                {theme.label}
+              </span>
               {!spotlightedStream.is_favorite && (
                 <span className="tv-hero-pill tv-hero-pill--qp">Quick Play</span>
               )}
@@ -843,6 +1059,7 @@ export function TvHome({
               <button
                 {...heroFocusProps(0)}
                 type="button"
+                style={watchBtnStyle}
                 className={`cinema-btn tv-hero__watch-btn cinema-focusable${isFocused("hero-actions", 0) ? " is-focused" : ""}`}
                 onClick={() => {
                   focusHeroButton(0);
@@ -1021,46 +1238,20 @@ export function TvHome({
           edgeMargin={64}
           endPad={18}
         >
-          {favorites.map((stream, index) => {
-            const cardTheme = resolvePlatformTheme(stream);
-            const focused = isFocused("favorites-rail", index);
-            const cardStyle = {
-              "--card-accent": cardTheme.accent,
-              "--card-glow": cardTheme.glowTint,
-              "--card-tint": cardTheme.cardTint,
-            } as CSSProperties;
-            return (
-              <button
-                key={stream.id}
-                ref={bindElement("favorites-rail", index)}
-                type="button"
-                style={cardStyle}
-                className={`tv-card cinema-focusable${focused ? " is-focused" : ""}`}
-                onClick={() => onWatch(stream.id)}
-                onFocus={() => {
-                  if (!modalOverlayOpenRef.current) {
-                    focusRailItem("favorites-rail", index, stream.id);
-                  }
-                }}
-                onMouseEnter={() => focusRailItem("favorites-rail", index, stream.id)}
-              >
-                <span className="tv-card__body">
-                  <span className="tv-card__stripe" aria-hidden="true" />
-                  <span className="tv-card__top">
-                    <span className="tv-card__platform">{cardTheme.label}</span>
-                    <span className="tv-card__quality">{stream.quality}</span>
-                  </span>
-                  <span className="tv-card__name">{stream.name}</span>
-                </span>
-                <span className="tv-card__footer">
-                  <span className={`tv-card__viewers${stream.viewer_count > 0 ? " is-live" : ""}`}>
-                    <Users size={14} aria-hidden="true" />
-                    <span>{stream.viewer_count} watching</span>
-                  </span>
-                </span>
-              </button>
-            );
-          })}
+          {favoriteCards.map(({ stream, theme: cardTheme, cardStyle }, index) => (
+            <TvFavoriteCard
+              key={stream.id}
+              stream={stream}
+              theme={cardTheme}
+              cardStyle={cardStyle}
+              index={index}
+              focused={isFocused("favorites-rail", index)}
+              buttonRef={bindElement("favorites-rail", index)}
+              onWatch={onWatch}
+              onCardFocus={handleFavoriteCardFocus}
+              onCardHover={handleFavoriteCardHover}
+            />
+          ))}
 
           <button
             ref={bindElement("favorites-rail", favorites.length)}
@@ -1071,9 +1262,14 @@ export function TvHome({
               openAddModal();
             }}
             onFocus={() => {
-              if (!modalOverlayOpenRef.current) {
-                focusRailItem("favorites-rail", favorites.length, null);
+              if (
+                modalOverlayOpenRef.current ||
+                (focusedZoneStateRef.current.zoneId === "favorites-rail" &&
+                  focusedZoneStateRef.current.index === favorites.length)
+              ) {
+                return;
               }
+              focusRailItem("favorites-rail", favorites.length, null);
             }}
             onMouseEnter={() => focusRailItem("favorites-rail", favorites.length, null)}
           >

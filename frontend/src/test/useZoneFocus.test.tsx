@@ -1,4 +1,5 @@
 import { fireEvent, render, screen } from "@testing-library/react";
+import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { useZoneFocus, type ZoneConfig } from "../navigation/useZoneFocus";
 
@@ -330,5 +331,71 @@ describe("useZoneFocus", () => {
     rerender(<ZoneFocusHarness zones={[{ id: "rail", count: 2 }]} initialZone="rail" />);
     expect(screen.getByTestId("active-state")).toHaveTextContent("rail:0");
     expect(document.activeElement).toBe(screen.getByTestId("rail-0"));
+  });
+
+  it("returns stable ref callbacks from registerElement across re-renders", () => {
+    const observedRefs: Array<(el: HTMLElement | null) => void> = [];
+
+    function RefStabilityHarness() {
+      const { activeIndex, registerElement } = useZoneFocus({
+        zones: [{ id: "rail", count: 2 }],
+        initialZone: "rail",
+      });
+      const firstRef = registerElement("rail", 0);
+      observedRefs.push(firstRef);
+      return (
+        <div>
+          <button type="button" ref={firstRef}>
+            Item 0 ({activeIndex})
+          </button>
+          <button type="button" ref={registerElement("rail", 1)}>
+            Item 1
+          </button>
+        </div>
+      );
+    }
+
+    render(<RefStabilityHarness />);
+    fireEvent.keyDown(window, { key: "ArrowRight" });
+
+    expect(observedRefs.length).toBeGreaterThanOrEqual(2);
+    expect(observedRefs[1]).toBe(observedRefs[0]);
+  });
+
+  it("batches synchronous onFocusChange state updates into a single render per keypress", () => {
+    let renderCount = 0;
+
+    function BatchedSpotlightHarness() {
+      renderCount += 1;
+      const [selectedIndex, setSelectedIndex] = useState(0);
+      const { activeIndex, registerElement } = useZoneFocus({
+        zones: [{ id: "rail", count: 3 }],
+        initialZone: "rail",
+        onFocusChange: (_zoneId, index) => {
+          setSelectedIndex(index);
+        },
+      });
+
+      return (
+        <div>
+          <div data-testid="synced-state">
+            {activeIndex}:{selectedIndex}
+          </div>
+          {[0, 1, 2].map((idx) => (
+            <button key={idx} type="button" ref={registerElement("rail", idx)}>
+              Card {idx}
+            </button>
+          ))}
+        </div>
+      );
+    }
+
+    render(<BatchedSpotlightHarness />);
+    const rendersBeforeKey = renderCount;
+
+    fireEvent.keyDown(window, { key: "ArrowRight" });
+
+    expect(screen.getByTestId("synced-state")).toHaveTextContent("1:1");
+    expect(renderCount - rendersBeforeKey).toBe(1);
   });
 });
