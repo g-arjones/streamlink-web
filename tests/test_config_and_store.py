@@ -71,6 +71,26 @@ def test_load_config_plugin_dirs_from_file_and_env(tmp_path, monkeypatch):
     assert cfg_env.plugin_dirs == [dir_b]
 
 
+def test_load_config_streamlink_options_accepts_scalars_lists_and_dicts(tmp_path, monkeypatch):
+    file_opts = {
+        "kick-low-latency": True,
+        "hls-live-edge": "1",
+        "twitch-supported-codecs": ["h264", "h265"],
+        "twitch-api-header": {"Authorization": "OAuth token"},
+    }
+    (tmp_path / "config.json").write_text(json.dumps({"streamlink_options": file_opts}))
+    cfg_file = load_config(data_dir=tmp_path)
+    assert cfg_file.streamlink_options == file_opts
+
+    env_opts = {
+        "http-headers": {"User-Agent": "CustomAgent"},
+        "hls-audio-select": ["en", "de"],
+    }
+    monkeypatch.setenv("STREAMLINK_WEB_STREAMLINK_OPTIONS", json.dumps(env_opts))
+    cfg_env = load_config(data_dir=tmp_path)
+    assert cfg_env.streamlink_options == env_opts
+
+
 @pytest.mark.parametrize(
     "bad_url",
     ["file:///etc/passwd", "javascript:alert(1)", "   ", "ftp://host/s", "https://"],
