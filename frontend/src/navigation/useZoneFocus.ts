@@ -149,8 +149,8 @@ export function useZoneFocus(options: UseZoneFocusOptions): UseZoneFocusResult {
 
   const memoryRef = useRef<Map<string, number>>(new Map([[active.zoneId, active.index]]));
   const elementsRef = useRef<Map<string, HTMLElement>>(new Map());
+  const refCallbacksRef = useRef<Map<string, (el: HTMLElement | null) => void>>(new Map());
   const activeRef = useRef<FocusPosition>(active);
-  const prevNotifiedRef = useRef<FocusPosition>(active);
   const latestRef = useRef({
     zones,
     initialZone,
@@ -177,6 +177,7 @@ export function useZoneFocus(options: UseZoneFocusOptions): UseZoneFocusResult {
     const next = { zoneId, index };
     activeRef.current = next;
     setActive(next);
+    latestRef.current.onFocusChange?.(zoneId, index);
   }, []);
 
   const getZoneMemory = useCallback((zoneId: string): number => {
@@ -200,17 +201,21 @@ export function useZoneFocus(options: UseZoneFocusOptions): UseZoneFocusResult {
     [commitFocus],
   );
 
-  const registerElement = useCallback(
-    (zoneId: string, index: number) => (el: HTMLElement | null) => {
-      const key = elementKey(zoneId, index);
-      if (el) {
-        elementsRef.current.set(key, el);
-      } else {
-        elementsRef.current.delete(key);
-      }
-    },
-    [],
-  );
+  const registerElement = useCallback((zoneId: string, index: number) => {
+    const key = elementKey(zoneId, index);
+    let callback = refCallbacksRef.current.get(key);
+    if (!callback) {
+      callback = (el: HTMLElement | null) => {
+        if (el) {
+          elementsRef.current.set(key, el);
+        } else {
+          elementsRef.current.delete(key);
+        }
+      };
+      refCallbacksRef.current.set(key, callback);
+    }
+    return callback;
+  }, []);
 
   const isFocused = useCallback(
     (zoneId: string, index: number) => active.zoneId === zoneId && active.index === index,
@@ -258,15 +263,6 @@ export function useZoneFocus(options: UseZoneFocusOptions): UseZoneFocusResult {
     }
     scrollFocusTargetIntoView(el);
   }, [active.zoneId, active.index, hasActiveZoneItems, enabled]);
-
-  // Notify listener once per actual focus position change.
-  useEffect(() => {
-    const prev = prevNotifiedRef.current;
-    if (prev.zoneId !== active.zoneId || prev.index !== active.index) {
-      prevNotifiedRef.current = active;
-      latestRef.current.onFocusChange?.(active.zoneId, active.index);
-    }
-  }, [active]);
 
   // Attach a single global keydown listener while focus navigation is enabled.
   useEffect(() => {

@@ -34,6 +34,8 @@ export function CarouselRail({
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const trackRef = useRef<HTMLDivElement | null>(null);
   const [overflow, setOverflow] = useState<OverflowState>({ left: false, right: false });
+  const overflowRef = useRef<OverflowState>(overflow);
+  overflowRef.current = overflow;
 
   const updateOverflow = useCallback(() => {
     const viewport = viewportRef.current;
@@ -44,11 +46,12 @@ export function CarouselRail({
     const nextLeft = maxScroll > 2 && viewport.scrollLeft > 2;
     const nextRight = maxScroll > 2 && viewport.scrollLeft < maxScroll - 2;
 
-    setOverflow((prev) =>
-      prev.left === nextLeft && prev.right === nextRight
-        ? prev
-        : { left: nextLeft, right: nextRight },
-    );
+    if (overflowRef.current.left === nextLeft && overflowRef.current.right === nextRight) {
+      return;
+    }
+    const next = { left: nextLeft, right: nextRight };
+    overflowRef.current = next;
+    setOverflow(next);
   }, []);
 
   useEffect(() => {

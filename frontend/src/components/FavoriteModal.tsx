@@ -164,12 +164,11 @@ export function FavoriteModal({
 
   // Clamp pill indices if available qualities change after probe.
   useEffect(() => {
+    if (!opened) {
+      return;
+    }
     setQualityPillIndex((prev) => clampIndex(prev, qualityOptions.length));
-  }, [qualityOptions.length]);
-
-  useEffect(() => {
-    setPipelinePillIndex((prev) => clampIndex(prev, PIPELINE_OPTIONS.length));
-  }, []);
+  }, [opened, qualityOptions.length]);
 
   // Keep DOM focus aligned with active TV row/column.
   useEffect(() => {

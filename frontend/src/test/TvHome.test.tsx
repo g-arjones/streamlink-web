@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { Profiler } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "../api/client";
 import type { StreamView } from "../api/types";
@@ -1177,5 +1178,103 @@ describe("TvHome", () => {
     const qpViewport = container.querySelector('.tv-qp-list[data-carousel-rail="true"]');
     expect(qpViewport).not.toBeNull();
     expect(qpViewport?.querySelector(".cinema-carousel__track.tv-qp-list__track")).not.toBeNull();
+  });
+
+  it("updates rail focus and hero spotlight in a single commit without mutating root spotlight CSS variables", () => {
+    const snapshots: Array<{ phase: string; heading: string | null; focused: string | null }> = [];
+
+    const { container } = render(
+      <Profiler
+        id="tv-home"
+        onRender={(_id, phase) => {
+          snapshots.push({
+            phase,
+            heading: document.querySelector(".tv-hero__title")?.textContent ?? null,
+            focused:
+              document.querySelector(".tv-card.is-focused .tv-card__name")?.textContent ?? null,
+          });
+        }}
+      >
+        <TvHome
+          streams={[favKick, favTwitch]}
+          connected={true}
+          lanUrls={[]}
+          tvMode={true}
+          onToggleTvMode={vi.fn()}
+          onWatch={vi.fn()}
+        />
+      </Profiler>,
+    );
+
+    const root = container.querySelector<HTMLElement>(".tv-home")!;
+    expect(root.style.getPropertyValue("--spotlight-accent")).toBe("");
+    expect(root.style.getPropertyValue("--spotlight-glow")).toBe("");
+    expect(root.style.getPropertyValue("--spotlight-contrast")).toBe("");
+    expect(root.style.getPropertyValue("--spotlight-card-tint")).toBe("");
+
+    const brandDot = container.querySelector<HTMLElement>(".tv-brand__dot")!;
+    const platformBadge = container.querySelector<HTMLElement>(".tv-platform-badge")!;
+    const watchBtn = container.querySelector<HTMLElement>(".tv-hero__watch-btn")!;
+
+    expect(
+      container.querySelector<HTMLElement>(".tv-home__glow-layer.is-active")?.dataset.glowTint,
+    ).toContain("83, 252, 24");
+    expect(brandDot.style.backgroundColor).toBe("rgb(83, 252, 24)");
+    expect(platformBadge.style.backgroundColor).toBe("rgb(83, 252, 24)");
+    expect(watchBtn.style.getPropertyValue("--spotlight-accent")).toBe("#53fc18");
+
+    const commitsBefore = snapshots.length;
+    fireEvent.keyDown(window, { key: "ArrowRight", code: "ArrowRight", keyCode: 39 });
+
+    expect(snapshots.slice(commitsBefore)).toEqual([
+      { phase: "update", heading: "Gaules (Twitch)", focused: "Gaules (Twitch)" },
+    ]);
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Gaules (Twitch)");
+    expect(
+      container.querySelector<HTMLElement>(".tv-home__glow-layer.is-active")?.dataset.glowTint,
+    ).toContain("145, 70, 255");
+    expect(brandDot.style.backgroundColor).toBe("rgb(145, 70, 255)");
+    expect(platformBadge.style.backgroundColor).toBe("rgb(145, 70, 255)");
+    expect(watchBtn.style.getPropertyValue("--spotlight-accent")).toBe("#9146ff");
+  });
+
+  it("renders the YouTube play-triangle watermark as an inline SVG instead of Unicode text", () => {
+    const favYouTube: StreamView = {
+      ...favKick,
+      id: "f-yt",
+      name: "Gaules (YouTube)",
+      url: "https://www.youtube.com/live/abc",
+      last_metadata: {
+        ...favKick.last_metadata!,
+        plugin: "youtube",
+      },
+    };
+
+    const { container } = render(
+      <TvHome
+        streams={[favYouTube, favKick]}
+        connected={true}
+        lanUrls={[]}
+        tvMode={true}
+        onToggleTvMode={vi.fn()}
+        onWatch={vi.fn()}
+      />,
+    );
+
+    const activeYouTubeWatermark = container.querySelector<HTMLElement>(
+      ".tv-home__watermark.is-active",
+    )!;
+    expect(activeYouTubeWatermark).not.toBeNull();
+    expect(activeYouTubeWatermark.textContent).toBe("");
+    expect(activeYouTubeWatermark.querySelector("svg.tv-home__watermark-icon")).not.toBeNull();
+
+    // Non-triangle watermarks still render their letter text
+    fireEvent.keyDown(window, { key: "ArrowRight", code: "ArrowRight", keyCode: 39 });
+    const activeKickWatermark = container.querySelector<HTMLElement>(
+      ".tv-home__watermark.is-active",
+    )!;
+    expect(activeKickWatermark).not.toBeNull();
+    expect(activeKickWatermark.textContent).toBe("K");
+    expect(activeKickWatermark.querySelector("svg")).toBeNull();
   });
 });
