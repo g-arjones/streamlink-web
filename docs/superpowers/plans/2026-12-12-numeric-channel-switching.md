@@ -77,7 +77,7 @@ expect(screen.getByRole("status")).toHaveTextContent("move 2 channels");
 
 **Interfaces:** `remoteDigit(event: Pick<KeyboardEvent, "key" | "code" | "keyCode">): string | null`. Mount `ChannelTuner` with `streams: readonly StreamView[]`, `previousId?: string | null` and `onTune: (id: string) => void`. Use Task 2 ordering.
 
-- [ ] Exercise digit fallbacks, repeat, focus loss, Back, OK, 0, invalid suffixes, edit isolation and CH direction. Use fake timers and replace the lineup mid-entry.
+- [ ] Exercise digit fallbacks, repeat, focus loss, Back, OK, 0, invalid suffixes, edit isolation, OSD quality-picker suspension, terminal error overlays (including offline 410, unavailable quality 422, and mid-entry offline transitions) and CH direction. Use fake timers and replace the lineup mid-entry.
 
 ```ts
 // With 1 and 100 available, enter 1, then replace its owner.
@@ -88,7 +88,7 @@ expect(window.location.pathname).toBe("/watch/replacement");
 ```
 
 - [ ] Run `npm --prefix frontend test -- src/test/App.test.tsx src/test/VideoPlayer.test.tsx`. Expect the old app to stay on Home for numeric input.
-- [ ] Capture pending OK and Back ahead of D-pad handlers. Reset timers on interruption and unmount. Resolve against the latest streams, remember the last two distinct IDs and preserve existing fullscreen, retry cleanup and route semantics. Advance on CH+ and reverse on CH−.
+- [ ] Capture pending OK and Back ahead of D-pad handlers. Reset timers on user focus changes, interruption and unmount, without dropping pending digits when `PlayerOsd` unmounts into a terminal error overlay. Keep `ChannelTuner` and CH+/CH− active on terminal error overlays while suspending tuning for Home modals and the Home/OSD quality pickers. Resolve against the latest streams, remember the last two distinct IDs and preserve existing fullscreen, retry cleanup and route semantics. Advance on CH+ and reverse on CH−.
 - [ ] Repeat the tests and run `npm --prefix frontend test -- src/test/chrome68Css.test.ts`. Expect clean passes.
 - [ ] Commit tuner, navigation, integration, styles and tests.
 

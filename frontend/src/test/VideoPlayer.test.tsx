@@ -1116,7 +1116,106 @@ describe("VideoPlayer", () => {
     expect(createPlayerMock).toHaveBeenCalledTimes(4);
   });
 
-  it.each([410, 422])("suspends pending and new tuning in the HTTP %i recovery dialog", (code) => {
+  it.each([410, 422])(
+    "allows numeric switching, recall (0), and CH+/CH- on the HTTP %i terminal error screen",
+    (code) => {
+      vi.useFakeTimers();
+      const onBack = vi.fn();
+      const onSwitchStream = vi.fn();
+      const shortChannel: StreamView = {
+        ...favoriteTwo,
+        id: "short",
+        name: "Short",
+        channel_number: 1,
+      };
+      renderPlayer(runningStream, onBack, null, {
+        tvMode: true,
+        streams: [runningStream, favoriteTwo, shortChannel],
+        previousId: "s2",
+        onSwitchStream,
+      });
+
+      act(() => {
+        const handlers = listeners.get("error") ?? [];
+        handlers[handlers.length - 1]("NetworkError", "HttpStatusCodeInvalid", { code });
+      });
+      expect(screen.getByRole("dialog")).toBeVisible();
+      expect(createPlayerMock).toHaveBeenCalledTimes(1);
+
+      // 0 recalls the previous stream immediately
+      fireEvent.keyDown(window, { key: "0" });
+      expect(onSwitchStream).toHaveBeenLastCalledWith("s2");
+
+      // Unambiguous channel number switches immediately
+      onSwitchStream.mockClear();
+      for (const key of "200") fireEvent.keyDown(window, { key });
+      expect(onSwitchStream).toHaveBeenLastCalledWith("s2");
+
+      // Ambiguous digit + Back cancels entry without leaving the player
+      onSwitchStream.mockClear();
+      fireEvent.keyDown(window, { key: "1" });
+      expect(screen.getByRole("status")).toHaveTextContent("CH 1");
+      fireEvent.keyDown(window, { key: "Unidentified", code: "", keyCode: 461 });
+      expect(screen.queryByRole("status")).not.toBeInTheDocument();
+      expect(onBack).not.toHaveBeenCalled();
+
+      // Ambiguous digit + OK switches channel without activating Retry or quality pills
+      fireEvent.keyDown(window, { key: "1" });
+      expect(screen.getByRole("status")).toHaveTextContent("CH 1");
+      fireEvent.keyDown(window, { key: "Enter", code: "Enter", keyCode: 13 });
+      expect(onSwitchStream).toHaveBeenLastCalledWith("short");
+      expect(createPlayerMock).toHaveBeenCalledTimes(1);
+
+      // CH+ / CH- zap across orderedChannels [short (1), runningStream (100), favoriteTwo (200)]
+      onSwitchStream.mockClear();
+      fireEvent.keyDown(window, { key: "Unidentified", code: "", keyCode: 427 });
+      expect(onSwitchStream).toHaveBeenLastCalledWith("s2");
+      fireEvent.keyDown(window, { key: "Unidentified", code: "", keyCode: 428 });
+      expect(onSwitchStream).toHaveBeenLastCalledWith("short");
+    },
+  );
+
+  it("preserves pending numeric entry when a channel goes offline mid-entry and still cancels on focus move", () => {
+    vi.useFakeTimers();
+    const onSwitchStream = vi.fn();
+    const shortChannel: StreamView = {
+      ...favoriteTwo,
+      id: "short",
+      name: "Short",
+      channel_number: 1,
+    };
+    renderPlayer(favoriteTwo, vi.fn(), null, {
+      tvMode: true,
+      streams: [favoriteTwo, runningStream, shortChannel],
+      onSwitchStream,
+    });
+
+    // Start typing "100" while OSD is visible before HTTP 410 arrives
+    fireEvent.keyDown(window, { key: "1" });
+    expect(screen.getByRole("status")).toHaveTextContent("CH 1");
+    act(() => {
+      const handlers = listeners.get("error") ?? [];
+      handlers[handlers.length - 1]("NetworkError", "HttpStatusCodeInvalid", { code: 410 });
+    });
+    expect(screen.getByText(/stream is offline/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^retry$/i })).toHaveFocus();
+
+    // Finishing "0", "0" still tunes to CH 100 instead of silently dropping
+    fireEvent.keyDown(window, { key: "0" });
+    fireEvent.keyDown(window, { key: "0" });
+    expect(onSwitchStream).toHaveBeenCalledWith("s1");
+
+    // Moving focus between Retry and Back to Home still cancels a pending ambiguous entry
+    onSwitchStream.mockClear();
+    fireEvent.keyDown(window, { key: "1" });
+    expect(screen.getByRole("status")).toHaveTextContent("CH 1");
+    fireEvent.mouseEnter(screen.getByRole("button", { name: /back to home/i }));
+    act(() => vi.advanceTimersByTime(1500));
+    expect(onSwitchStream).not.toHaveBeenCalled();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
+  it("suspends pending and new numeric tuning while the OSD quality picker is open", () => {
     vi.useFakeTimers();
     const onSwitchStream = vi.fn();
     renderPlayer(runningStream, vi.fn(), null, {
@@ -1124,19 +1223,24 @@ describe("VideoPlayer", () => {
       streams: [runningStream, { ...favoriteTwo, channel_number: 1 }],
       onSwitchStream,
     });
+
     fireEvent.keyDown(window, { key: "1" });
     expect(screen.getByRole("status")).toHaveTextContent("CH 1");
-    act(() => {
-      const handlers = listeners.get("error") ?? [];
-      handlers[handlers.length - 1]("NetworkError", "HttpStatusCodeInvalid", { code });
-    });
-    expect(screen.getByRole("dialog")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: /quality/i }));
+    expect(screen.getByRole("group", { name: /stream quality/i })).toBeVisible();
     act(() => vi.advanceTimersByTime(1500));
     expect(onSwitchStream).not.toHaveBeenCalled();
+
     fireEvent.keyDown(window, { key: "1" });
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
     act(() => vi.advanceTimersByTime(1500));
     expect(onSwitchStream).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(window, { key: "Escape", code: "Escape", keyCode: 27 });
+    fireEvent.keyDown(window, { key: "1" });
+    expect(screen.getByRole("status")).toHaveTextContent("CH 1");
+    act(() => vi.advanceTimersByTime(1500));
+    expect(onSwitchStream).toHaveBeenCalledWith("s2");
   });
 
   it("stops immediately with zero retries on terminal mpegts HTTP codes (410, 422, 400, 404) and allows Retry / inline quality pills on 422", () => {

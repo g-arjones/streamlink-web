@@ -443,6 +443,60 @@ describe("App routing and state wiring", () => {
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 
+  it("allows numeric switching, 0 recall, and CH+ after switching to an offline channel", async () => {
+    setUserAgent(WEBOS_UA);
+    vi.mocked(socketHook.useStreamsSocket).mockReturnValue({
+      streams: [runningStream, secondStream],
+      initialized: true,
+      connected: true,
+      error: null,
+      upsertStream: vi.fn(),
+    });
+    renderApp();
+    await act(async () => {});
+
+    const triggerOfflineOnLatestPlayer = () => {
+      const latestPlayer =
+        createPlayerMock.mock.results[createPlayerMock.mock.results.length - 1]?.value;
+      const errorCall = latestPlayer.on.mock.calls.find((call: unknown[]) => call[0] === "error");
+      expect(errorCall).toBeDefined();
+      act(() => {
+        (errorCall[1] as (...args: unknown[]) => void)("NetworkError", "HttpStatusCodeInvalid", {
+          code: 410,
+          msg: "Gone",
+        });
+      });
+    };
+
+    // Tune to CH 100 (online), then switch to CH 200 (offline -> 410)
+    for (const key of "100") fireEvent.keyDown(window, { key });
+    expect(window.location.pathname).toBe("/watch/s1");
+    for (const key of "200") fireEvent.keyDown(window, { key });
+    expect(window.location.pathname).toBe("/watch/s2");
+    triggerOfflineOnLatestPlayer();
+    expect(screen.getByText(/stream is offline/i)).toBeInTheDocument();
+
+    // Press 0 to go back to CH 100
+    fireEvent.keyDown(window, { key: "0" });
+    expect(window.location.pathname).toBe("/watch/s1");
+
+    // Switch back to offline CH 200 and tune to CH 100 by number
+    for (const key of "200") fireEvent.keyDown(window, { key });
+    expect(window.location.pathname).toBe("/watch/s2");
+    triggerOfflineOnLatestPlayer();
+    expect(screen.getByText(/stream is offline/i)).toBeInTheDocument();
+    for (const key of "100") fireEvent.keyDown(window, { key });
+    expect(window.location.pathname).toBe("/watch/s1");
+
+    // Switch back to offline CH 200 and zap away with CH+
+    for (const key of "200") fireEvent.keyDown(window, { key });
+    expect(window.location.pathname).toBe("/watch/s2");
+    triggerOfflineOnLatestPlayer();
+    expect(screen.getByText(/stream is offline/i)).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Unidentified", code: "", keyCode: 427 });
+    expect(window.location.pathname).toBe("/watch/s1");
+  });
+
   it("switches channels inside VideoPlayer via replaceState so Back returns to home", async () => {
     const user = userEvent.setup();
     vi.mocked(socketHook.useStreamsSocket).mockReturnValue({

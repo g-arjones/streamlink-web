@@ -21,16 +21,20 @@ export function ChannelTuner(props: ChannelTunerProps) {
     let timer: number | undefined;
     let focusTimer: number | undefined;
     let entryFocus: Element | null = null;
+    let blurPending = false;
     function clear() {
       window.clearTimeout(timer);
       window.clearTimeout(focusTimer);
       entryFocus = null;
+      blurPending = false;
       digits = "";
       setDisplay(null);
     }
 
     function commit() {
-      if (document.activeElement !== entryFocus) return clear();
+      if (blurPending && entryFocus?.isConnected && document.activeElement !== entryFocus) {
+        return clear();
+      }
       const { streams, previousId, onTune } = latest.current;
       const entered = digits;
       clear();
@@ -66,7 +70,7 @@ export function ChannelTuner(props: ChannelTunerProps) {
         event.preventDefault();
         if (event.repeat) return;
         window.clearTimeout(timer);
-        if (!digits) entryFocus = document.activeElement;
+        if (!digits || !entryFocus?.isConnected) entryFocus = document.activeElement;
         digits += digit;
         const hasMore = latest.current.streams.some(
           (s) =>
@@ -96,10 +100,15 @@ export function ChannelTuner(props: ChannelTunerProps) {
     function onBlur(event: FocusEvent) {
       if (event.target === event.currentTarget) return clear();
       if (!digits) return;
+      const target = event.target instanceof Element ? event.target : null;
+      if (target && !target.isConnected) return;
+      blurPending = true;
       // A live reorder may move focus through several cards before restoring
       // the same element. Compare once the focus transition has settled.
       window.clearTimeout(focusTimer);
       focusTimer = window.setTimeout(() => {
+        blurPending = false;
+        if (target && !target.isConnected) return;
         if (document.activeElement !== entryFocus) clear();
       }, 0);
     }

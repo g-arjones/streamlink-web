@@ -1120,6 +1120,23 @@ export function VideoPlayer({
         return;
       }
 
+      // CH+ / CH- (427 / 428 / PageUp / PageDown) zap channels with wrap-around,
+      // including from offline and other terminal error screens.
+      if (action === "channel_up") {
+        if (s.canSwitchChannels) {
+          event.preventDefault();
+          s.stepChannel("next");
+        }
+        return;
+      }
+      if (action === "channel_down") {
+        if (s.canSwitchChannels) {
+          event.preventDefault();
+          s.stepChannel("prev");
+        }
+        return;
+      }
+
       // Terminal Error Overlay keyboard & D-pad navigation.
       const currentTerminalError = terminalErrorRef.current;
       if (currentTerminalError !== null) {
@@ -1262,22 +1279,6 @@ export function VideoPlayer({
           }
           return next;
         });
-        return;
-      }
-
-      // CH+ / CH- (427 / 428 / PageUp / PageDown) zap channels with wrap-around.
-      if (action === "channel_up") {
-        if (s.canSwitchChannels) {
-          event.preventDefault();
-          s.stepChannel("next");
-        }
-        return;
-      }
-      if (action === "channel_down") {
-        if (s.canSwitchChannels) {
-          event.preventDefault();
-          s.stepChannel("prev");
-        }
         return;
       }
 
@@ -1521,7 +1522,7 @@ export function VideoPlayer({
       onMouseMove={handlePointerMove}
       onClick={handleVideoCanvasClick}
     >
-      {tvMode && onSwitchStream && terminalError === null && !qualityPickerOpen && (
+      {tvMode && onSwitchStream && !qualityPickerOpen && (
         <ChannelTuner streams={orderedChannels} previousId={previousId} onTune={switchToStream} />
       )}
       <video ref={videoRef} playsInline className="cinema-player__video" />
