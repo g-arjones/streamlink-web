@@ -338,6 +338,30 @@ describe("App routing and state wiring", () => {
     expect(window.location.pathname).toBe("/watch/replacement");
   });
 
+  it("cancels an ambiguous channel when focus moves without a pointer click", async () => {
+    vi.useFakeTimers();
+    setUserAgent(WEBOS_UA);
+    vi.mocked(socketHook.useStreamsSocket).mockReturnValue({
+      streams: [runningStream, { ...secondStream, channel_number: 1 }],
+      initialized: true,
+      connected: true,
+      error: null,
+      upsertStream: vi.fn(),
+    });
+    renderApp();
+    await act(async () => {});
+    const rail = screen.getByRole("region", { name: "Favorites" });
+    const destination = within(rail).getByRole("button", { name: /Channel One/ });
+    expect(within(rail).getByRole("button", { name: /Channel Two/ })).toHaveFocus();
+    fireEvent.keyDown(window, { key: "1" });
+    expect(screen.getByRole("status")).toHaveTextContent("CH 1");
+    fireEvent.mouseEnter(destination);
+    expect(destination).toHaveFocus();
+    act(() => vi.advanceTimersByTime(1500));
+    expect(window.location.pathname).toBe("/");
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
   it("cancels tuning on blur and keeps numeric entry inside the TV editor", async () => {
     vi.useFakeTimers();
     setUserAgent(WEBOS_UA);

@@ -1116,6 +1116,29 @@ describe("VideoPlayer", () => {
     expect(createPlayerMock).toHaveBeenCalledTimes(4);
   });
 
+  it.each([410, 422])("suspends pending and new tuning in the HTTP %i recovery dialog", (code) => {
+    vi.useFakeTimers();
+    const onSwitchStream = vi.fn();
+    renderPlayer(runningStream, vi.fn(), null, {
+      tvMode: true,
+      streams: [runningStream, { ...favoriteTwo, channel_number: 1 }],
+      onSwitchStream,
+    });
+    fireEvent.keyDown(window, { key: "1" });
+    expect(screen.getByRole("status")).toHaveTextContent("CH 1");
+    act(() => {
+      const handlers = listeners.get("error") ?? [];
+      handlers[handlers.length - 1]("NetworkError", "HttpStatusCodeInvalid", { code });
+    });
+    expect(screen.getByRole("dialog")).toBeVisible();
+    act(() => vi.advanceTimersByTime(1500));
+    expect(onSwitchStream).not.toHaveBeenCalled();
+    fireEvent.keyDown(window, { key: "1" });
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    act(() => vi.advanceTimersByTime(1500));
+    expect(onSwitchStream).not.toHaveBeenCalled();
+  });
+
   it("stops immediately with zero retries on terminal mpegts HTTP codes (410, 422, 400, 404) and allows Retry / inline quality pills on 422", () => {
     vi.useFakeTimers();
     const { rerender, unmount } = renderPlayer();

@@ -1521,7 +1521,7 @@ export function VideoPlayer({
       onMouseMove={handlePointerMove}
       onClick={handleVideoCanvasClick}
     >
-      {tvMode && onSwitchStream && !qualityPickerOpen && (
+      {tvMode && onSwitchStream && terminalError === null && !qualityPickerOpen && (
         <ChannelTuner streams={orderedChannels} previousId={previousId} onTune={switchToStream} />
       )}
       <video ref={videoRef} playsInline className="cinema-player__video" />
