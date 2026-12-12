@@ -702,3 +702,193 @@ async def test_hls_manager_anonymous_client_tracking_and_release() -> None:
     finally:
         await mgr.shutdown()
 
+
+@pytest.mark.asyncio
+async def test_hls_manager_close_stream_before_startup_task_starts_wakes_waiter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ffmpeg = _require_ffmpeg()
+    sample = _generate_mpegts_sample(ffmpeg, include_video=True, duration_seconds=6)
+
+    viewers: list[_FakeViewerSession] = []
+    open_calls = 0
+    close_task: asyncio.Task[None] | None = None
+    startup_monitor_entries = 0
+
+    real_run_startup_monitor = HlsRemuxManager._run_startup_monitor
+
+    async def spy_run_startup_monitor(self: HlsRemuxManager, session) -> None:
+        nonlocal startup_monitor_entries
+        startup_monitor_entries += 1
+        await real_run_startup_monitor(self, session)
+
+    monkeypatch.setattr(HlsRemuxManager, "_run_startup_monitor", spy_run_startup_monitor)
+
+    async def open_viewer(stream_id: str, quality: str | None) -> _FakeViewerSession:
+        nonlocal open_calls, close_task
+        open_calls += 1
+        if open_calls == 1:
+            # Schedule close_stream before _create_session creates startup_task so
+            # close_stream runs and cancels startup_task before its first step.
+            close_task = asyncio.create_task(mgr.close_stream(stream_id))
+            fd: io.RawIOBase | io.BytesIO = _BlockingEmptyReader()
+        else:
+            fd = _TrackingBytesIO(sample)
+        opened = OpenedStream(
+            fd,  # type: ignore[arg-type]
+            StreamMetadata(plugin="test", available_qualities=["best"]),
+            quality or "best",
+        )
+        viewer = _FakeViewerSession(opened=opened)
+        viewers.append(viewer)
+        return viewer
+
+    mgr = HlsRemuxManager(
+        open_viewer,
+        ffmpeg_path=ffmpeg,
+        startup_timeout_seconds=10.0,
+    )
+    try:
+        playlist = await asyncio.wait_for(
+            mgr.get_playlist("s1", "best", client_id="c1"),
+            timeout=5.0,
+        )
+        assert close_task is not None
+        await close_task
+
+        assert playlist is not None
+        assert "#EXT-X-START:" in playlist
+        assert open_calls == 2
+        assert startup_monitor_entries == 1
+        assert viewers[0].closed is True
+        assert viewers[1].closed is False
+    finally:
+        await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_hls_manager_shutdown_before_startup_task_starts_raises_promptly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ffmpeg = _require_ffmpeg()
+
+    viewers: list[_FakeViewerSession] = []
+    open_calls = 0
+    shutdown_task: asyncio.Task[None] | None = None
+    startup_monitor_entries = 0
+
+    real_run_startup_monitor = HlsRemuxManager._run_startup_monitor
+
+    async def spy_run_startup_monitor(self: HlsRemuxManager, session) -> None:
+        nonlocal startup_monitor_entries
+        startup_monitor_entries += 1
+        await real_run_startup_monitor(self, session)
+
+    monkeypatch.setattr(HlsRemuxManager, "_run_startup_monitor", spy_run_startup_monitor)
+
+    async def open_viewer(stream_id: str, quality: str | None) -> _FakeViewerSession:
+        nonlocal open_calls, shutdown_task
+        open_calls += 1
+        shutdown_task = asyncio.create_task(mgr.shutdown())
+        opened = OpenedStream(
+            _BlockingEmptyReader(),  # type: ignore[arg-type]
+            StreamMetadata(plugin="test", available_qualities=["best"]),
+            quality or "best",
+        )
+        viewer = _FakeViewerSession(opened=opened)
+        viewers.append(viewer)
+        return viewer
+
+    mgr = HlsRemuxManager(
+        open_viewer,
+        ffmpeg_path=ffmpeg,
+        startup_timeout_seconds=10.0,
+    )
+    try:
+        with pytest.raises(RuntimeError, match="HlsRemuxManager is shutting down"):
+            await asyncio.wait_for(
+                mgr.get_playlist("s1", "best", client_id="c1"),
+                timeout=3.0,
+            )
+        assert shutdown_task is not None
+        await shutdown_task
+
+        assert open_calls == 1
+        assert startup_monitor_entries == 0
+        assert viewers[0].closed is True
+        assert mgr._key_locks == {}
+    finally:
+        await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_hls_manager_shutdown_while_waiting_does_not_repopulate_key_locks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ffmpeg = _require_ffmpeg()
+
+    viewers: list[_FakeViewerSession] = []
+    once_calls = 0
+    real_get_playlist_once = HlsRemuxManager._get_playlist_once
+
+    async def spy_get_playlist_once(self: HlsRemuxManager, **kwargs):
+        nonlocal once_calls
+        once_calls += 1
+        return await real_get_playlist_once(self, **kwargs)
+
+    monkeypatch.setattr(HlsRemuxManager, "_get_playlist_once", spy_get_playlist_once)
+
+    async def open_viewer(stream_id: str, quality: str | None) -> _FakeViewerSession:
+        opened = OpenedStream(
+            _BlockingEmptyReader(),  # type: ignore[arg-type]
+            StreamMetadata(plugin="test", available_qualities=["best"]),
+            quality or "best",
+        )
+        viewer = _FakeViewerSession(opened=opened)
+        viewers.append(viewer)
+        return viewer
+
+    entered_wait_loop = asyncio.Event()
+    release_is_disconnected = asyncio.Event()
+    disconnected_calls = 0
+
+    async def is_disconnected() -> bool:
+        nonlocal disconnected_calls
+        disconnected_calls += 1
+        if disconnected_calls == 2:
+            entered_wait_loop.set()
+            await release_is_disconnected.wait()
+        return False
+
+    mgr = HlsRemuxManager(
+        open_viewer,
+        ffmpeg_path=ffmpeg,
+        startup_timeout_seconds=10.0,
+    )
+    try:
+        playlist_task = asyncio.create_task(
+            mgr.get_playlist(
+                "s1",
+                "best",
+                client_id="c1",
+                is_disconnected=is_disconnected,
+            )
+        )
+        await asyncio.wait_for(entered_wait_loop.wait(), timeout=3.0)
+
+        await asyncio.wait_for(mgr.shutdown(), timeout=3.0)
+        assert mgr._key_locks == {}
+
+        release_is_disconnected.set()
+        with pytest.raises(RuntimeError, match="HlsRemuxManager is shutting down"):
+            await asyncio.wait_for(playlist_task, timeout=3.0)
+
+        assert mgr._key_locks == {}
+        assert once_calls == 1
+        assert len(viewers) == 1
+        assert viewers[0].closed is True
+    finally:
+        release_is_disconnected.set()
+        await mgr.shutdown()
+
+

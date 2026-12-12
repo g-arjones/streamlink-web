@@ -319,7 +319,11 @@ class HlsRemuxManager:
                 self._decrement_pending(key)
                 pending_registered = False
 
-            while not session.ready_event.is_set():
+            while (
+                not session.ready_event.is_set()
+                and not session.closed
+                and not self._shutting_down
+            ):
                 if is_disconnected is not None and await is_disconnected():
                     session.startup_waiters -= 1
                     waiter_registered = False
@@ -333,7 +337,12 @@ class HlsRemuxManager:
                 except TimeoutError:
                     continue
 
+            if self._shutting_down:
+                raise RuntimeError("HlsRemuxManager is shutting down")
+
             if session.startup_error is not None:
+                if session.close_task is not None and not session.close_task.done():
+                    await asyncio.shield(session.close_task)
                 raise type(session.startup_error)(str(session.startup_error))
 
             if session.closed:
@@ -696,6 +705,7 @@ class HlsRemuxManager:
 
     async def _close_session_impl(self, session: HlsSession) -> None:
         session.closed = True
+        session.ready_event.set()
         session.stop_event.set()
         if session.startup_task is not None and not session.startup_task.done():
             current = asyncio.current_task()
