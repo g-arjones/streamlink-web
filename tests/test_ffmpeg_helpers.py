@@ -76,19 +76,26 @@ def test_feed_opened_to_stdin_aligns_packets_and_closes_opened() -> None:
         ],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
     )
     stop_event = threading.Event()
-    feed_opened_to_stdin(opened, proc, stop_event, chunk_size=256, label="test")
+    try:
+        feed_opened_to_stdin(opened, proc, stop_event, chunk_size=256, label="test")
 
-    assert proc.stdin is not None
-    assert proc.stdin.closed
-    assert reader.closed_flag
+        assert proc.stdin is not None
+        assert proc.stdin.closed
+        assert reader.closed_flag
 
-    stdout_data, _ = proc.communicate(timeout=2.0)
-    assert stdout_data == pkt1 + pkt2 + pkt3
-    assert len(stdout_data) % 188 == 0
-    assert stdout_data[0] == 0x47
+        assert proc.stdout is not None
+        stdout_data = proc.stdout.read()
+        assert proc.wait(timeout=2.0) == 0
+        assert stdout_data == pkt1 + pkt2 + pkt3
+        assert len(stdout_data) % 188 == 0
+        assert stdout_data[0] == 0x47
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
+        terminate_and_reap_process(proc, terminate_timeout=0.5, kill_timeout=1.0)
 
 
 def test_terminate_and_reap_process_reaps_stubborn_process() -> None:
@@ -176,7 +183,7 @@ def test_feed_opened_to_stdin_stops_on_stop_event_mid_stream() -> None:
         ],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
     )
 
     stop_event = threading.Event()
@@ -187,19 +194,28 @@ def test_feed_opened_to_stdin_stops_on_stop_event_mid_stream() -> None:
     )
     feeder.start()
 
-    assert second_read_entered.wait(timeout=2.0)
-    stop_event.set()
-    allow_second_read.set()
-    feeder.join(timeout=2.0)
-    assert not feeder.is_alive()
+    try:
+        assert second_read_entered.wait(timeout=2.0)
+        stop_event.set()
+        allow_second_read.set()
+        feeder.join(timeout=2.0)
+        assert not feeder.is_alive()
 
-    assert proc.stdin is not None
-    assert proc.stdin.closed
-    assert reader.closed_flag
-    assert read_calls == 2
+        assert proc.stdin is not None
+        assert proc.stdin.closed
+        assert reader.closed_flag
+        assert read_calls == 2
 
-    stdout_data, _ = proc.communicate(timeout=2.0)
-    assert stdout_data == first_chunk
+        assert proc.stdout is not None
+        stdout_data = proc.stdout.read()
+        assert proc.wait(timeout=2.0) == 0
+        assert stdout_data == first_chunk
+    finally:
+        stop_event.set()
+        allow_second_read.set()
+        if proc.stdout is not None:
+            proc.stdout.close()
+        terminate_and_reap_process(proc, terminate_timeout=0.5, kill_timeout=1.0)
 
 
 def test_feed_opened_to_stdin_stops_cleanly_on_broken_pipe() -> None:
