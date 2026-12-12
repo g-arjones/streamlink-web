@@ -282,18 +282,9 @@ class StreamManager:
                 raise RuntimeError("StreamManager is shutting down")
             async with self._persist_lock:
                 channels = self._plan_channels(entry, req.channel_number)
-                entry.channel_number = channels[entry.id]
-                if len(channels) > 1:
-                    # Publish the incoming owner together with the shifted entries.
-                    await self._save_locked(channels, entry)
-                    self._entries[entry.id] = entry
-                else:
-                    self._entries[entry.id] = entry
-                    try:
-                        await self._save_locked(channels)
-                    except BaseException:
-                        self._entries.pop(entry.id, None)
-                        raise
+                # Publish the new entry and any shifts together after a successful save.
+                await self._save_locked(channels, entry)
+                self._entries[entry.id] = entry
 
             return await self._broadcast_entry(entry, snapshot=len(channels) > 1)
 
@@ -386,13 +377,11 @@ class StreamManager:
                 raise KeyError(stream_id)
 
             async with self._persist_lock:
-                self._entries.pop(stream_id)
                 if entry.is_favorite:
-                    try:
-                        await self._save_locked({})
-                    except BaseException:
-                        self._entries[stream_id] = entry
-                        raise
+                    await self._save_locked(
+                        {}, replace(entry, is_favorite=False, channel_number=None)
+                    )
+                self._entries.pop(stream_id)
             viewers = list(entry.active_viewers)
 
             if self._on_stream_invalidated is not None:

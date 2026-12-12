@@ -643,42 +643,51 @@ async def test_create_favorite_rolls_back_on_persist_failure_and_serializes_dele
                 raise OSError("disk full")
             await super().save(state)
 
+    class GatedWs(RecordingWs):
+        def __init__(self) -> None:
+            super().__init__()
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def broadcast(self, payload: dict) -> None:
+            self.started.set()
+            await self.release.wait()
+            await super().broadcast(payload)
+
     cfg = AppConfig(data_dir=tmp_path)
     store = FailingStore(tmp_path / "state.json")
     client = FakeClient(blocking_io=True)
-    ws = RecordingWs()
+    ws = GatedWs()
     mgr = StreamManager(cfg, store, client, create_default_registry(), ws)
     await mgr.startup()
 
-    # Rollback on persist error removes entry and emits no WS events
+    # A reconnect during a failed write must see the last committed snapshot.
     fail_task = asyncio.create_task(
         mgr.create_favorite(CreateStreamRequest(name="FailSave", url="https://twitch.tv/fail"))
     )
     await store.save_started.wait()
-    assert len(mgr.list_streams()) == 1
+    during_failure = mgr.list_streams()
     store.allow_save.set()
     with pytest.raises(OSError, match="disk full"):
         await fail_task
+    assert during_failure == []
     assert mgr.list_streams() == []
     assert ws.events == []
 
-    # Concurrent delete_stream while create_favorite is persisting cannot invert WS event order
+    # The first time a client can learn the new ID is after the save. Hold
+    # delivery there and race deletion against the in-flight creation event.
     store.fail_save = False
-    store.save_started.clear()
-    store.allow_save.clear()
-
     create_task = asyncio.create_task(
         mgr.create_favorite(CreateStreamRequest(name="RaceSave", url="https://twitch.tv/race"))
     )
-    await store.save_started.wait()
-
+    await asyncio.wait_for(ws.started.wait(), timeout=2)
     views = mgr.list_streams()
     assert len(views) == 1
     sid = views[0].id
     delete_task = asyncio.create_task(mgr.delete_stream(sid))
-    await asyncio.sleep(0.01)
-
-    store.allow_save.set()
+    await asyncio.sleep(0)
+    assert mgr.get_stream(sid) == views[0]
+    ws.release.set()
     created, _ = await asyncio.gather(create_task, delete_task)
     assert created.id == sid
     assert mgr.get_stream(sid) is None
@@ -1135,4 +1144,30 @@ async def test_colliding_channel_create_publishes_only_after_save(tmp_path, monk
     assert during == [[200, 201]]
     assert [s.channel_number for s in mgr.list_streams()] == [200, 201, 202]
     assert ws.events[-1]["streams"][0]["id"] == created.id
+    await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_failed_channel_delete_keeps_the_last_committed_snapshot(tmp_path, monkeypatch):
+    store = StateStore(tmp_path / "state.json")
+    ws = RecordingWs()
+    mgr = StreamManager(
+        AppConfig(data_dir=tmp_path), store, FakeClient(), create_default_registry(), ws
+    )
+    await mgr.startup()
+    stream = await mgr.create_favorite(CreateStreamRequest(url="https://twitch.tv/news"))
+    before = list(ws.events)
+    during = []
+
+    async def fail_save(state):
+        await asyncio.sleep(0)
+        during.extend(mgr.list_streams())
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store, "save", fail_save)
+    with pytest.raises(OSError, match="disk full"):
+        await mgr.delete_stream(stream.id)
+    assert during == [stream]
+    assert mgr.list_streams() == [stream]
+    assert ws.events == before
     await mgr.shutdown()
