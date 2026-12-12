@@ -1,7 +1,5 @@
 import { ApiError } from "../api/client";
 
-export const PIPELINE_OPTIONS = [{ value: "direct_ts", label: "Direct MPEG-TS" }];
-
 export function buildQualityOptions(
   availableQualities?: readonly string[],
   currentQuality?: string,

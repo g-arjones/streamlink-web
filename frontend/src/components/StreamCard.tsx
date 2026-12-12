@@ -94,7 +94,6 @@ export function StreamCard({ stream, onWatch, onEdit }: StreamCardProps) {
             <Users size={12} aria-hidden="true" />
             <span>{stream.viewer_count} watching</span>
           </span>
-          <span className="cinema-badge cinema-badge--accent">{stream.player_mode}</span>
         </div>
 
         {displayedError && (

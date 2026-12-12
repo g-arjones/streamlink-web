@@ -10,12 +10,7 @@ import {
 } from "../navigation/remoteKeys";
 import { useModalBackHistory } from "../navigation/useModalBackHistory";
 import { PillSelector } from "./PillSelector";
-import {
-  PIPELINE_OPTIONS,
-  buildQualityOptions,
-  getErrorMessage,
-  resolveSupportedQuality,
-} from "./streamHelpers";
+import { buildQualityOptions, getErrorMessage, resolveSupportedQuality } from "./streamHelpers";
 
 export interface FavoriteModalProps {
   opened: boolean;
@@ -25,9 +20,9 @@ export interface FavoriteModalProps {
   tvMode?: boolean;
 }
 
-type ModalRow = "url" | "name" | "quality" | "pipeline" | "actions";
+type ModalRow = "url" | "name" | "quality" | "actions";
 
-const TV_ROW_ORDER: readonly ModalRow[] = ["url", "name", "quality", "pipeline", "actions"];
+const TV_ROW_ORDER: readonly ModalRow[] = ["url", "name", "quality", "actions"];
 
 function clampIndex(index: number, count: number): number {
   if (count <= 0) {
@@ -70,12 +65,10 @@ export function FavoriteModal({
   const urlInputId = useId();
   const nameInputId = useId();
   const qualitySelectId = useId();
-  const pipelineSelectId = useId();
 
   const [url, setUrl] = useState("");
   const [name, setName] = useState("");
   const [quality, setQuality] = useState("best");
-  const [pipeline, setPipeline] = useState("direct_ts");
   const [probedMetadata, setProbedMetadata] = useState<StreamMetadata | null>(null);
   const [probing, setProbing] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -85,7 +78,6 @@ export function FavoriteModal({
   const [urlCol, setUrlCol] = useState<0 | 1>(0);
   const [actionsCol, setActionsCol] = useState<0 | 1>(0);
   const [qualityPillIndex, setQualityPillIndex] = useState(0);
-  const [pipelinePillIndex, setPipelinePillIndex] = useState(0);
 
   const urlInputRef = useRef<HTMLInputElement | null>(null);
   const probeButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -112,22 +104,18 @@ export function FavoriteModal({
       return;
     }
     const nextQuality = stream?.quality ?? "best";
-    const nextPipeline = stream?.pipeline ?? "direct_ts";
     const nextMeta = stream?.last_metadata ?? null;
     const nextQualityOptions = buildQualityOptions(nextMeta?.available_qualities, nextQuality);
-    const nextPipelineValues = PIPELINE_OPTIONS.map((option) => option.value);
 
     setUrl(stream?.url ?? "");
     setName(stream?.name ?? "");
     setQuality(nextQuality);
-    setPipeline(nextPipeline);
     setProbedMetadata(nextMeta);
     setError(null);
     setActiveRow("url");
     setUrlCol(0);
     setActionsCol(0);
     setQualityPillIndex(findSelectedIndex(nextQualityOptions, nextQuality));
-    setPipelinePillIndex(findSelectedIndex(nextPipelineValues, nextPipeline));
   }, [opened, stream]);
 
   // Save/restore document.activeElement across open/close.
@@ -235,13 +223,11 @@ export function FavoriteModal({
             name: trimmedName || null,
             url: trimmedUrl,
             quality,
-            pipeline,
           })
         : await createStream({
             name: trimmedName || null,
             url: trimmedUrl,
             quality,
-            pipeline,
           });
       latestRef.current.onSaved?.(saved);
       latestRef.current.onClose();
@@ -483,86 +469,43 @@ export function FavoriteModal({
             </div>
 
             {tvMode ? (
-              <>
-                <div className="cinema-field">
-                  <span className="cinema-field__label">Quality</span>
-                  <PillSelector
-                    label="Quality"
-                    options={qualityOptions}
-                    value={quality}
-                    onSelect={(nextQuality) => {
-                      setActiveRow("quality");
-                      setQuality(nextQuality);
-                    }}
-                    focusedIndex={qualityPillIndex}
-                    onFocusIndex={(index) => {
-                      setActiveRow("quality");
-                      setQualityPillIndex(index);
-                    }}
-                    active={tvMode && activeRow === "quality"}
-                    disabled={saving}
-                  />
-                </div>
-
-                <div className="cinema-field">
-                  <span className="cinema-field__label">Pipeline</span>
-                  <PillSelector
-                    label="Pipeline"
-                    options={PIPELINE_OPTIONS}
-                    value={pipeline}
-                    onSelect={(nextPipeline) => {
-                      setActiveRow("pipeline");
-                      setPipeline(nextPipeline);
-                    }}
-                    focusedIndex={pipelinePillIndex}
-                    onFocusIndex={(index) => {
-                      setActiveRow("pipeline");
-                      setPipelinePillIndex(index);
-                    }}
-                    active={tvMode && activeRow === "pipeline"}
-                    disabled={saving}
-                  />
-                </div>
-              </>
+              <div className="cinema-field">
+                <span className="cinema-field__label">Quality</span>
+                <PillSelector
+                  label="Quality"
+                  options={qualityOptions}
+                  value={quality}
+                  onSelect={(nextQuality) => {
+                    setActiveRow("quality");
+                    setQuality(nextQuality);
+                  }}
+                  focusedIndex={qualityPillIndex}
+                  onFocusIndex={(index) => {
+                    setActiveRow("quality");
+                    setQualityPillIndex(index);
+                  }}
+                  active={tvMode && activeRow === "quality"}
+                  disabled={saving}
+                />
+              </div>
             ) : (
-              <div className="cinema-grid-2">
-                <div className="cinema-field">
-                  <label htmlFor={qualitySelectId} className="cinema-field__label">
-                    Quality
-                  </label>
-                  <select
-                    id={qualitySelectId}
-                    value={quality}
-                    onChange={(event) => setQuality(event.currentTarget.value)}
-                    disabled={saving}
-                    className="cinema-select cinema-focusable"
-                  >
-                    {qualityOptions.map((option) => (
-                      <option key={option} value={option}>
-                        {option}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="cinema-field">
-                  <label htmlFor={pipelineSelectId} className="cinema-field__label">
-                    Pipeline
-                  </label>
-                  <select
-                    id={pipelineSelectId}
-                    value={pipeline}
-                    onChange={(event) => setPipeline(event.currentTarget.value)}
-                    disabled={saving}
-                    className="cinema-select cinema-focusable"
-                  >
-                    {PIPELINE_OPTIONS.map((option) => (
-                      <option key={option.value} value={option.value}>
-                        {option.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+              <div className="cinema-field">
+                <label htmlFor={qualitySelectId} className="cinema-field__label">
+                  Quality
+                </label>
+                <select
+                  id={qualitySelectId}
+                  value={quality}
+                  onChange={(event) => setQuality(event.currentTarget.value)}
+                  disabled={saving}
+                  className="cinema-select cinema-focusable"
+                >
+                  {qualityOptions.map((option) => (
+                    <option key={option} value={option}>
+                      {option}
+                    </option>
+                  ))}
+                </select>
               </div>
             )}
 

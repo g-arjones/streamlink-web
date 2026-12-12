@@ -28,6 +28,7 @@ const sampleStream: StreamView = {
   is_favorite: true,
   viewer_count: 1,
   stream_url: "/streams/s1/stream.ts",
+  hls_url: "/streams/s1/index.m3u8",
   player_mode: "mpegts",
   is_offline: false,
   last_metadata: null,
@@ -143,6 +144,7 @@ describe("useStreamsSocket", () => {
       is_favorite: false,
       viewer_count: 0,
       stream_url: "/streams/qp1/stream.ts",
+      hls_url: "/streams/qp1/index.m3u8",
     };
 
     // Add a new stream via upsertStream

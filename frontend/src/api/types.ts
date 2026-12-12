@@ -19,7 +19,7 @@ export interface StreamView {
   is_favorite: boolean;
   viewer_count: number;
   stream_url: string;
-  hls_url?: string;
+  hls_url: string;
   player_mode: PlayerMode;
   is_offline: boolean;
   last_metadata: StreamMetadata | null;
