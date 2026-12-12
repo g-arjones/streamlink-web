@@ -671,34 +671,145 @@ describe("VideoPlayer", () => {
     const { container } = renderPlayer(runningStream, onBack);
     const video = container.querySelector("video") as HTMLVideoElement;
 
+    const originalRequestFullscreen = Object.getOwnPropertyDescriptor(
+      document.documentElement,
+      "requestFullscreen",
+    );
     const requestFullscreen = vi.fn().mockResolvedValue(undefined);
-    const wrapper = video.parentElement as HTMLElement;
-    wrapper.requestFullscreen = requestFullscreen;
+    Object.defineProperty(document.documentElement, "requestFullscreen", {
+      configurable: true,
+      writable: true,
+      value: requestFullscreen,
+    });
 
-    fireEvent.keyDown(document, { keyCode: 415 });
-    expect(HTMLMediaElement.prototype.play).toHaveBeenCalled();
+    try {
+      fireEvent.keyDown(document, { keyCode: 415 });
+      expect(HTMLMediaElement.prototype.play).toHaveBeenCalled();
 
-    fireEvent.keyDown(document, { keyCode: 19 });
-    expect(HTMLMediaElement.prototype.pause).toHaveBeenCalledTimes(1);
+      fireEvent.keyDown(document, { keyCode: 19 });
+      expect(HTMLMediaElement.prototype.pause).toHaveBeenCalledTimes(1);
 
-    Object.defineProperty(video, "paused", { configurable: true, value: false });
-    fireEvent.keyDown(document, { key: "MediaPlayPause" });
-    expect(HTMLMediaElement.prototype.pause).toHaveBeenCalledTimes(2);
+      Object.defineProperty(video, "paused", { configurable: true, value: false });
+      fireEvent.keyDown(document, { key: "MediaPlayPause" });
+      expect(HTMLMediaElement.prototype.pause).toHaveBeenCalledTimes(2);
 
-    // Space inside an interactive button must NOT trigger play/pause
-    const homeBtn = screen.getByRole("button", { name: /^home$/i });
-    fireEvent.keyDown(homeBtn, { key: " ", code: "Space" });
-    expect(HTMLMediaElement.prototype.pause).toHaveBeenCalledTimes(2);
+      // Space inside an interactive button must NOT trigger play/pause
+      const homeBtn = screen.getByRole("button", { name: /^home$/i });
+      fireEvent.keyDown(homeBtn, { key: " ", code: "Space" });
+      expect(HTMLMediaElement.prototype.pause).toHaveBeenCalledTimes(2);
 
-    // Space outside interactive elements toggles play/pause
-    fireEvent.keyDown(document, { key: " ", code: "Space" });
-    expect(HTMLMediaElement.prototype.pause).toHaveBeenCalledTimes(3);
+      // Space outside interactive elements toggles play/pause
+      fireEvent.keyDown(document, { key: " ", code: "Space" });
+      expect(HTMLMediaElement.prototype.pause).toHaveBeenCalledTimes(3);
 
-    fireEvent.keyDown(document, { key: "f" });
-    expect(requestFullscreen).toHaveBeenCalledTimes(1);
+      fireEvent.keyDown(document, { key: "f" });
+      expect(requestFullscreen).toHaveBeenCalledTimes(1);
 
-    fireEvent.keyDown(document, { keyCode: 413 });
-    expect(onBack).toHaveBeenCalledTimes(1);
+      fireEvent.keyDown(document, { keyCode: 413 });
+      expect(onBack).toHaveBeenCalledTimes(1);
+    } finally {
+      if (originalRequestFullscreen) {
+        Object.defineProperty(
+          document.documentElement,
+          "requestFullscreen",
+          originalRequestFullscreen,
+        );
+      } else {
+        delete (document.documentElement as unknown as Record<string, unknown>).requestFullscreen;
+      }
+    }
+  });
+
+  it("initializes Exit Fullscreen state when mounted already fullscreen and preserves TV mode fullscreenEnabled gating", async () => {
+    const user = userEvent.setup();
+    const originalFullscreenElement = Object.getOwnPropertyDescriptor(
+      document,
+      "fullscreenElement",
+    );
+    const originalFullscreenEnabled = Object.getOwnPropertyDescriptor(
+      document,
+      "fullscreenEnabled",
+    );
+    const originalExitFullscreen = Object.getOwnPropertyDescriptor(document, "exitFullscreen");
+    const exitFullscreen = vi.fn().mockResolvedValue(undefined);
+
+    try {
+      Object.defineProperty(document, "fullscreenElement", {
+        configurable: true,
+        value: document.documentElement,
+      });
+      Object.defineProperty(document, "fullscreenEnabled", {
+        configurable: true,
+        value: true,
+      });
+      Object.defineProperty(document, "exitFullscreen", {
+        configurable: true,
+        writable: true,
+        value: exitFullscreen,
+      });
+
+      const { rerender } = render(
+        <VideoPlayer
+          stream={runningStream}
+          streams={[runningStream]}
+          tvMode={true}
+          onBack={vi.fn()}
+        />,
+      );
+
+      const exitBtn = screen.getByRole("button", { name: /^exit fullscreen$/i });
+      expect(exitBtn).toBeVisible();
+      await user.click(exitBtn);
+      expect(exitFullscreen).toHaveBeenCalledTimes(1);
+
+      Object.defineProperty(document, "fullscreenEnabled", {
+        configurable: true,
+        value: false,
+      });
+      Object.defineProperty(document, "fullscreenElement", {
+        configurable: true,
+        value: null,
+      });
+      act(() => {
+        document.dispatchEvent(new Event("fullscreenchange"));
+      });
+
+      rerender(
+        <VideoPlayer
+          stream={runningStream}
+          streams={[runningStream]}
+          tvMode={true}
+          onBack={vi.fn()}
+        />,
+      );
+      expect(screen.queryByRole("button", { name: /fullscreen/i })).not.toBeInTheDocument();
+
+      rerender(
+        <VideoPlayer
+          stream={runningStream}
+          streams={[runningStream]}
+          tvMode={false}
+          onBack={vi.fn()}
+        />,
+      );
+      expect(screen.getByRole("button", { name: /^fullscreen$/i })).toBeVisible();
+    } finally {
+      if (originalFullscreenElement) {
+        Object.defineProperty(document, "fullscreenElement", originalFullscreenElement);
+      } else {
+        delete (document as unknown as Record<string, unknown>).fullscreenElement;
+      }
+      if (originalFullscreenEnabled) {
+        Object.defineProperty(document, "fullscreenEnabled", originalFullscreenEnabled);
+      } else {
+        delete (document as unknown as Record<string, unknown>).fullscreenEnabled;
+      }
+      if (originalExitFullscreen) {
+        Object.defineProperty(document, "exitFullscreen", originalExitFullscreen);
+      } else {
+        delete (document as unknown as Record<string, unknown>).exitFullscreen;
+      }
+    }
   });
 
   it("displays live speed stats from mpegts STATISTICS_INFO", () => {

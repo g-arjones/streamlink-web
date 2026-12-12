@@ -470,4 +470,123 @@ describe("App routing and state wiring", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("preserves app-level fullscreen across channel switches and VideoPlayer <-> TvHome navigation", async () => {
+    const user = userEvent.setup();
+    setUserAgent(WEBOS_UA);
+    vi.mocked(socketHook.useStreamsSocket).mockReturnValue({
+      streams: [runningStream, secondStream],
+      connected: true,
+      initialized: true,
+      error: null,
+      upsertStream: vi.fn(),
+    });
+
+    const originalFullscreenElement = Object.getOwnPropertyDescriptor(
+      document,
+      "fullscreenElement",
+    );
+    const originalFullscreenEnabled = Object.getOwnPropertyDescriptor(
+      document,
+      "fullscreenEnabled",
+    );
+    const originalRequestFullscreen = Object.getOwnPropertyDescriptor(
+      document.documentElement,
+      "requestFullscreen",
+    );
+    const originalExitFullscreen = Object.getOwnPropertyDescriptor(document, "exitFullscreen");
+
+    let currentFullscreenElement: Element | null = null;
+    Object.defineProperty(document, "fullscreenElement", {
+      configurable: true,
+      get: () => currentFullscreenElement,
+    });
+    Object.defineProperty(document, "fullscreenEnabled", {
+      configurable: true,
+      value: true,
+    });
+
+    const requestFullscreen = vi.fn().mockImplementation(async () => {
+      currentFullscreenElement = document.documentElement;
+      document.dispatchEvent(new Event("fullscreenchange"));
+    });
+    const exitFullscreen = vi.fn().mockImplementation(async () => {
+      currentFullscreenElement = null;
+      document.dispatchEvent(new Event("fullscreenchange"));
+    });
+
+    Object.defineProperty(document.documentElement, "requestFullscreen", {
+      configurable: true,
+      writable: true,
+      value: requestFullscreen,
+    });
+    Object.defineProperty(document, "exitFullscreen", {
+      configurable: true,
+      writable: true,
+      value: exitFullscreen,
+    });
+
+    try {
+      renderApp();
+      await waitFor(() => expect(api.getHealth).toHaveBeenCalledTimes(1));
+
+      await user.click(screen.getByRole("button", { name: /watch now/i }));
+      expect(window.location.pathname).toBe("/watch/s1");
+
+      await user.click(screen.getByRole("button", { name: /^fullscreen$/i }));
+      expect(requestFullscreen).toHaveBeenCalledTimes(1);
+      expect(document.fullscreenElement).toBe(document.documentElement);
+      expect(screen.getByRole("button", { name: /^exit fullscreen$/i })).toBeInTheDocument();
+
+      // Switch channel (remounts VideoPlayer via key={watchedStream.id})
+      fireEvent.keyDown(window, { key: "PageDown", code: "PageDown", keyCode: 34 });
+      expect(window.location.pathname).toBe("/watch/s2");
+      expect(exitFullscreen).not.toHaveBeenCalled();
+      expect(document.fullscreenElement).toBe(document.documentElement);
+      expect(screen.getByRole("button", { name: /^exit fullscreen$/i })).toBeInTheDocument();
+
+      // Navigate back to TvHome
+      await user.click(screen.getByRole("button", { name: /^home$/i }));
+      expect(window.location.pathname).toBe("/");
+      expect(screen.getByRole("region", { name: /spotlight/i })).toBeInTheDocument();
+      expect(exitFullscreen).not.toHaveBeenCalled();
+      expect(document.fullscreenElement).toBe(document.documentElement);
+
+      // Re-open stream and exit fullscreen from VideoPlayer
+      await user.click(screen.getByRole("button", { name: /watch now/i }));
+      expect(window.location.pathname).toBe("/watch/s1");
+      const exitBtn = screen.getByRole("button", { name: /^exit fullscreen$/i });
+      expect(exitBtn).toBeInTheDocument();
+
+      await user.click(exitBtn);
+      expect(exitFullscreen).toHaveBeenCalledTimes(1);
+      expect(document.fullscreenElement).toBeNull();
+      expect(screen.getByRole("button", { name: /^fullscreen$/i })).toBeInTheDocument();
+    } finally {
+      if (originalFullscreenElement) {
+        Object.defineProperty(document, "fullscreenElement", originalFullscreenElement);
+      } else {
+        delete (document as unknown as Record<string, unknown>).fullscreenElement;
+      }
+      if (originalFullscreenEnabled) {
+        Object.defineProperty(document, "fullscreenEnabled", originalFullscreenEnabled);
+      } else {
+        delete (document as unknown as Record<string, unknown>).fullscreenEnabled;
+      }
+      if (originalRequestFullscreen) {
+        Object.defineProperty(
+          document.documentElement,
+          "requestFullscreen",
+          originalRequestFullscreen,
+        );
+      } else {
+        delete (document.documentElement as unknown as Record<string, unknown>).requestFullscreen;
+      }
+      if (originalExitFullscreen) {
+        Object.defineProperty(document, "exitFullscreen", originalExitFullscreen);
+      } else {
+        delete (document as unknown as Record<string, unknown>).exitFullscreen;
+      }
+    }
+  });
 });
