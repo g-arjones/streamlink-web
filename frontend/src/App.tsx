@@ -8,6 +8,7 @@ import { StandardDashboard } from "./components/StandardDashboard";
 import { ToastContainer, type ToastItem } from "./components/Toast";
 import { TvHome } from "./components/TvHome";
 import { VideoPlayer } from "./components/VideoPlayer";
+import { enterAppFullscreen } from "./mode/useFullscreen";
 import { useTvMode } from "./mode/useTvMode";
 import { normalizeRemoteKey } from "./navigation/remoteKeys";
 
@@ -112,6 +113,14 @@ export function App() {
     setWatchStreamId(streamId);
     setWatchQuality(null);
   }, []);
+
+  const handleTvWatch = useCallback(
+    (streamId: string) => {
+      void enterAppFullscreen();
+      handleWatch(streamId);
+    },
+    [handleWatch],
+  );
 
   const handleSwitchStream = useCallback((nextId: string) => {
     const targetPath = `/watch/${encodeURIComponent(nextId)}`;
@@ -221,7 +230,7 @@ export function App() {
           lanUrls={lanUrls}
           tvMode={tvMode}
           onToggleTvMode={toggleTvMode}
-          onWatch={handleWatch}
+          onWatch={handleTvWatch}
           onNotify={notify}
         />
       ) : (

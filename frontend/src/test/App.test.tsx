@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "../api/client";
@@ -471,17 +471,7 @@ describe("App routing and state wiring", () => {
     }
   });
 
-  it("preserves app-level fullscreen across channel switches and VideoPlayer <-> TvHome navigation", async () => {
-    const user = userEvent.setup();
-    setUserAgent(WEBOS_UA);
-    vi.mocked(socketHook.useStreamsSocket).mockReturnValue({
-      streams: [runningStream, secondStream],
-      connected: true,
-      initialized: true,
-      error: null,
-      upsertStream: vi.fn(),
-    });
-
+  function mockDocumentFullscreen() {
     const originalFullscreenElement = Object.getOwnPropertyDescriptor(
       document,
       "fullscreenElement",
@@ -497,15 +487,6 @@ describe("App routing and state wiring", () => {
     const originalExitFullscreen = Object.getOwnPropertyDescriptor(document, "exitFullscreen");
 
     let currentFullscreenElement: Element | null = null;
-    Object.defineProperty(document, "fullscreenElement", {
-      configurable: true,
-      get: () => currentFullscreenElement,
-    });
-    Object.defineProperty(document, "fullscreenEnabled", {
-      configurable: true,
-      value: true,
-    });
-
     const requestFullscreen = vi.fn().mockImplementation(async () => {
       currentFullscreenElement = document.documentElement;
       document.dispatchEvent(new Event("fullscreenchange"));
@@ -515,6 +496,14 @@ describe("App routing and state wiring", () => {
       document.dispatchEvent(new Event("fullscreenchange"));
     });
 
+    Object.defineProperty(document, "fullscreenElement", {
+      configurable: true,
+      get: () => currentFullscreenElement,
+    });
+    Object.defineProperty(document, "fullscreenEnabled", {
+      configurable: true,
+      value: true,
+    });
     Object.defineProperty(document.documentElement, "requestFullscreen", {
       configurable: true,
       writable: true,
@@ -526,43 +515,7 @@ describe("App routing and state wiring", () => {
       value: exitFullscreen,
     });
 
-    try {
-      renderApp();
-      await waitFor(() => expect(api.getHealth).toHaveBeenCalledTimes(1));
-
-      await user.click(screen.getByRole("button", { name: /watch now/i }));
-      expect(window.location.pathname).toBe("/watch/s1");
-
-      await user.click(screen.getByRole("button", { name: /^fullscreen$/i }));
-      expect(requestFullscreen).toHaveBeenCalledTimes(1);
-      expect(document.fullscreenElement).toBe(document.documentElement);
-      expect(screen.getByRole("button", { name: /^exit fullscreen$/i })).toBeInTheDocument();
-
-      // Switch channel (remounts VideoPlayer via key={watchedStream.id})
-      fireEvent.keyDown(window, { key: "PageDown", code: "PageDown", keyCode: 34 });
-      expect(window.location.pathname).toBe("/watch/s2");
-      expect(exitFullscreen).not.toHaveBeenCalled();
-      expect(document.fullscreenElement).toBe(document.documentElement);
-      expect(screen.getByRole("button", { name: /^exit fullscreen$/i })).toBeInTheDocument();
-
-      // Navigate back to TvHome
-      await user.click(screen.getByRole("button", { name: /^home$/i }));
-      expect(window.location.pathname).toBe("/");
-      expect(screen.getByRole("region", { name: /spotlight/i })).toBeInTheDocument();
-      expect(exitFullscreen).not.toHaveBeenCalled();
-      expect(document.fullscreenElement).toBe(document.documentElement);
-
-      // Re-open stream and exit fullscreen from VideoPlayer
-      await user.click(screen.getByRole("button", { name: /watch now/i }));
-      expect(window.location.pathname).toBe("/watch/s1");
-      const exitBtn = screen.getByRole("button", { name: /^exit fullscreen$/i });
-      expect(exitBtn).toBeInTheDocument();
-
-      await user.click(exitBtn);
-      expect(exitFullscreen).toHaveBeenCalledTimes(1);
-      expect(document.fullscreenElement).toBeNull();
-      expect(screen.getByRole("button", { name: /^fullscreen$/i })).toBeInTheDocument();
-    } finally {
+    const restore = () => {
       if (originalFullscreenElement) {
         Object.defineProperty(document, "fullscreenElement", originalFullscreenElement);
       } else {
@@ -587,6 +540,160 @@ describe("App routing and state wiring", () => {
       } else {
         delete (document as unknown as Record<string, unknown>).exitFullscreen;
       }
+    };
+
+    return { requestFullscreen, exitFullscreen, restore };
+  }
+
+  it("preserves app-level fullscreen across channel switches and VideoPlayer <-> TvHome navigation", async () => {
+    const user = userEvent.setup();
+    setUserAgent(WEBOS_UA);
+    vi.mocked(socketHook.useStreamsSocket).mockReturnValue({
+      streams: [runningStream, secondStream],
+      connected: true,
+      initialized: true,
+      error: null,
+      upsertStream: vi.fn(),
+    });
+
+    const { requestFullscreen, exitFullscreen, restore } = mockDocumentFullscreen();
+
+    try {
+      renderApp();
+      await waitFor(() => expect(api.getHealth).toHaveBeenCalledTimes(1));
+
+      await user.click(screen.getByRole("button", { name: /watch now/i }));
+      expect(window.location.pathname).toBe("/watch/s1");
+      expect(requestFullscreen).toHaveBeenCalledTimes(1);
+      expect(document.fullscreenElement).toBe(document.documentElement);
+      expect(screen.getByRole("button", { name: /^exit fullscreen$/i })).toBeInTheDocument();
+
+      // Switch channel (remounts VideoPlayer via key={watchedStream.id})
+      fireEvent.keyDown(window, { key: "PageDown", code: "PageDown", keyCode: 34 });
+      expect(window.location.pathname).toBe("/watch/s2");
+      expect(exitFullscreen).not.toHaveBeenCalled();
+      expect(requestFullscreen).toHaveBeenCalledTimes(1);
+      expect(document.fullscreenElement).toBe(document.documentElement);
+      expect(screen.getByRole("button", { name: /^exit fullscreen$/i })).toBeInTheDocument();
+
+      // Navigate back to TvHome
+      await user.click(screen.getByRole("button", { name: /^home$/i }));
+      expect(window.location.pathname).toBe("/");
+      expect(screen.getByRole("region", { name: /spotlight/i })).toBeInTheDocument();
+      expect(exitFullscreen).not.toHaveBeenCalled();
+      expect(document.fullscreenElement).toBe(document.documentElement);
+
+      // Re-opening a stream while already fullscreen keeps fullscreen without re-requesting or exiting
+      await user.click(screen.getByRole("button", { name: /watch now/i }));
+      expect(window.location.pathname).toBe("/watch/s1");
+      expect(requestFullscreen).toHaveBeenCalledTimes(1);
+      expect(exitFullscreen).not.toHaveBeenCalled();
+      const exitBtn = screen.getByRole("button", { name: /^exit fullscreen$/i });
+      expect(exitBtn).toBeInTheDocument();
+
+      // Exit fullscreen, return home, and open a channel again -> enters fullscreen again
+      await user.click(exitBtn);
+      expect(exitFullscreen).toHaveBeenCalledTimes(1);
+      expect(document.fullscreenElement).toBeNull();
+      expect(screen.getByRole("button", { name: /^fullscreen$/i })).toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: /^home$/i }));
+      await user.click(screen.getByRole("button", { name: /watch now/i }));
+      expect(requestFullscreen).toHaveBeenCalledTimes(2);
+      expect(document.fullscreenElement).toBe(document.documentElement);
+    } finally {
+      restore();
+    }
+  });
+
+  it("enters fullscreen on TvHome favorite card click, quick-play card click, and remote OK/Enter even if fullscreen rejects", async () => {
+    const user = userEvent.setup();
+    setUserAgent(WEBOS_UA);
+    vi.mocked(socketHook.useStreamsSocket).mockReturnValue({
+      streams: [runningStream, secondStream, quickPlayArrivalStream],
+      connected: true,
+      initialized: true,
+      error: null,
+      upsertStream: vi.fn(),
+    });
+
+    const { requestFullscreen, restore } = mockDocumentFullscreen();
+
+    try {
+      renderApp();
+      await waitFor(() => expect(api.getHealth).toHaveBeenCalledTimes(1));
+
+      // Favorite card click
+      await user.click(screen.getByRole("button", { name: /channel two/i }));
+      expect(window.location.pathname).toBe("/watch/s2");
+      expect(requestFullscreen).toHaveBeenCalledTimes(1);
+      expect(document.fullscreenElement).toBe(document.documentElement);
+      expect(screen.getByRole("button", { name: /^exit fullscreen$/i })).toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: /^exit fullscreen$/i }));
+      await user.click(screen.getByRole("button", { name: /^home$/i }));
+
+      // Quick Play card click
+      await user.click(screen.getByRole("button", { name: /quick play live/i }));
+      expect(window.location.pathname).toBe("/watch/qp1");
+      expect(requestFullscreen).toHaveBeenCalledTimes(2);
+      expect(document.fullscreenElement).toBe(document.documentElement);
+
+      await user.click(screen.getByRole("button", { name: /^exit fullscreen$/i }));
+      await user.click(screen.getByRole("button", { name: /^home$/i }));
+
+      // Remote OK/Enter on initially focused Quick Play card
+      fireEvent.keyDown(window, { key: "Enter", code: "Enter", keyCode: 13 });
+      expect(window.location.pathname).toBe("/watch/qp1");
+      expect(requestFullscreen).toHaveBeenCalledTimes(3);
+      expect(document.fullscreenElement).toBe(document.documentElement);
+
+      await user.click(screen.getByRole("button", { name: /^exit fullscreen$/i }));
+      await user.click(screen.getByRole("button", { name: /^home$/i }));
+
+      // Rejected requestFullscreen still navigates and mounts VideoPlayer cleanly
+      requestFullscreen.mockRejectedValueOnce(new Error("blocked"));
+      await user.click(screen.getByRole("button", { name: /watch now/i }));
+      expect(requestFullscreen).toHaveBeenCalledTimes(4);
+      expect(window.location.pathname).toBe("/watch/qp1");
+      expect(screen.getByTestId("player-controls")).toBeInTheDocument();
+      expect(document.fullscreenElement).toBeNull();
+    } finally {
+      restore();
+    }
+  });
+
+  it("does not auto-enter fullscreen when opening channels from StandardDashboard", async () => {
+    const user = userEvent.setup();
+    setUserAgent(DESKTOP_UA);
+    vi.mocked(socketHook.useStreamsSocket).mockReturnValue({
+      streams: [runningStream, quickPlayArrivalStream],
+      connected: true,
+      initialized: true,
+      error: null,
+      upsertStream: vi.fn(),
+    });
+
+    const { requestFullscreen, restore } = mockDocumentFullscreen();
+
+    try {
+      renderApp();
+      await waitFor(() => expect(api.getHealth).toHaveBeenCalledTimes(1));
+
+      const favoritesRegion = screen.getByRole("region", { name: /^favorites$/i });
+      await user.click(within(favoritesRegion).getByRole("button", { name: /^watch$/i }));
+      expect(window.location.pathname).toBe("/watch/s1");
+      expect(requestFullscreen).not.toHaveBeenCalled();
+      expect(document.fullscreenElement).toBeNull();
+
+      await user.click(screen.getByRole("button", { name: /^home$/i }));
+      const quickPlayRegion = screen.getByRole("region", { name: /active quick play/i });
+      await user.click(within(quickPlayRegion).getByRole("button", { name: /^watch$/i }));
+      expect(window.location.pathname).toBe("/watch/qp1");
+      expect(requestFullscreen).not.toHaveBeenCalled();
+      expect(document.fullscreenElement).toBeNull();
+    } finally {
+      restore();
     }
   });
 });
