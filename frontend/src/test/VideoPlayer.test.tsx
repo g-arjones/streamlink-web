@@ -504,12 +504,12 @@ describe("VideoPlayer", () => {
     expect(onSwitchStream).toHaveBeenCalledTimes(1);
     expect(onSwitchStream).toHaveBeenCalledWith("s1");
 
-    // CH+ (427) wraps backward from qp1 (index 0) -> s2 (last); CH- (428) steps forward -> s1
+    // CH+ advances and CH- wraps backward through Quick Play and favorites.
     fireEvent.keyDown(window, { key: "Unidentified", code: "", keyCode: 427 });
-    expect(onSwitchStream).toHaveBeenLastCalledWith("s2");
+    expect(onSwitchStream).toHaveBeenLastCalledWith("s1");
 
     fireEvent.keyDown(window, { key: "Unidentified", code: "", keyCode: 428 });
-    expect(onSwitchStream).toHaveBeenLastCalledWith("s1");
+    expect(onSwitchStream).toHaveBeenLastCalledWith("s2");
   });
 
   it("unwinds Back (Escape / webOS 461) layer by layer and exits immediately on MediaStop (413)", () => {

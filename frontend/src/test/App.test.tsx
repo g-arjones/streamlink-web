@@ -308,6 +308,117 @@ describe("App routing and state wiring", () => {
     expect(screen.getByRole("button", { name: /quality/i })).toHaveTextContent("1080p60");
   });
 
+  it("resolves pending digits against a live lineup without restarting the timer", async () => {
+    vi.useFakeTimers();
+    setUserAgent(WEBOS_UA);
+    const socket = {
+      streams: [runningStream, { ...secondStream, channel_number: 1 }],
+      initialized: true,
+      connected: true,
+      error: null,
+      upsertStream: vi.fn(),
+    };
+    vi.mocked(socketHook.useStreamsSocket).mockReturnValue(socket);
+    const { rerender } = renderApp();
+    await act(async () => {});
+    fireEvent.keyDown(window, { key: "1" });
+    act(() => vi.advanceTimersByTime(1000));
+    vi.mocked(socketHook.useStreamsSocket).mockReturnValue({
+      ...socket,
+      streams: [
+        runningStream,
+        secondStream,
+        { ...secondStream, id: "replacement", channel_number: 1 },
+      ],
+    });
+    rerender(<App />);
+    act(() => vi.advanceTimersByTime(499));
+    expect(window.location.pathname).toBe("/");
+    act(() => vi.advanceTimersByTime(1));
+    expect(window.location.pathname).toBe("/watch/replacement");
+  });
+
+  it("cancels tuning on blur and keeps numeric entry inside the TV editor", async () => {
+    vi.useFakeTimers();
+    setUserAgent(WEBOS_UA);
+    renderApp();
+    await act(async () => {});
+    fireEvent.keyDown(window, { key: "1" });
+    expect(screen.getByRole("status")).toHaveTextContent("CH 1");
+    fireEvent(window, new Event("blur"));
+    act(() => vi.advanceTimersByTime(1500));
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    const input = screen.getByLabelText("Channel number");
+    for (const key of "100") expect(fireEvent.keyDown(input, { key })).toBe(true);
+    expect(window.location.pathname).toBe("/");
+    expect(screen.getByRole("dialog")).toBeVisible();
+  });
+
+  it("ignores modified digits and tunes four digits without waiting", async () => {
+    vi.useFakeTimers();
+    setUserAgent(WEBOS_UA);
+    vi.mocked(socketHook.useStreamsSocket).mockReturnValue({
+      streams: [{ ...runningStream, channel_number: 9999 }],
+      initialized: true,
+      connected: true,
+      error: null,
+      upsertStream: vi.fn(),
+    });
+    renderApp();
+    await act(async () => {});
+    fireEvent.keyDown(window, { key: "8", ctrlKey: true });
+    fireEvent.keyDown(window, { key: "8", isComposing: true });
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    for (const key of "9999") fireEvent.keyDown(window, { key });
+    expect(window.location.pathname).toBe("/watch/s1");
+  });
+
+  it("uses TV digits, timeout, OK, Back and recall without activating focused controls", async () => {
+    vi.useFakeTimers();
+    setUserAgent(WEBOS_UA);
+    vi.mocked(socketHook.useStreamsSocket).mockReturnValue({
+      streams: [secondStream, runningStream, { ...runningStream, id: "short", channel_number: 1 }],
+      initialized: true,
+      connected: true,
+      error: null,
+      upsertStream: vi.fn(),
+    });
+    renderApp();
+    await act(async () => {});
+    const key = (key: string, keyCode = 0) => fireEvent.keyDown(window, { key, keyCode });
+    key("Unidentified", 49);
+    expect(screen.getByRole("status")).toHaveTextContent("CH 1");
+    key("Unidentified", 461);
+    act(() => vi.advanceTimersByTime(1600));
+    expect(window.location.pathname).toBe("/");
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+
+    key("1");
+    act(() => vi.advanceTimersByTime(1499));
+    expect(window.location.pathname).toBe("/");
+    act(() => vi.advanceTimersByTime(1));
+    expect(window.location.pathname).toBe("/watch/short");
+    key("Unidentified", 98);
+    fireEvent.keyDown(window, { key: "2", repeat: true });
+    fireEvent.keyDown(window, { code: "Numpad0" });
+    key("Unidentified", 48);
+    expect(window.location.pathname).toBe("/watch/s2");
+    key("ArrowDown");
+    key("1");
+    key("Enter");
+    expect(window.location.pathname).toBe("/watch/short");
+    key("0");
+    expect(window.location.pathname).toBe("/watch/s2");
+    key("9");
+    key("0");
+    key("Enter");
+    expect(screen.getByRole("status")).toHaveTextContent("Channel not found");
+    expect(window.location.pathname).toBe("/watch/s2");
+    act(() => vi.advanceTimersByTime(1500));
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
   it("switches channels inside VideoPlayer via replaceState so Back returns to home", async () => {
     const user = userEvent.setup();
     vi.mocked(socketHook.useStreamsSocket).mockReturnValue({

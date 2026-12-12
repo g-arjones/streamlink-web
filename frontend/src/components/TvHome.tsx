@@ -29,6 +29,7 @@ import type { StreamView } from "../api/types";
 import { normalizeRemoteKey, scrollFocusTargetIntoView } from "../navigation/remoteKeys";
 import { useZoneFocus, type ZoneConfig } from "../navigation/useZoneFocus";
 import { resolvePlatformTheme, type PlatformTheme } from "../theme/platformTheme";
+import { ChannelTuner } from "./ChannelTuner";
 import { orderedFavorites } from "./channelNumbers";
 import { CarouselRail } from "./CarouselRail";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -45,6 +46,7 @@ export interface TvHomeProps {
   tvMode: boolean;
   onToggleTvMode: () => void;
   onWatch: (streamId: string) => void;
+  previousId?: string | null;
   onNotify?: (message: string, tone?: "info" | "error" | "success") => void;
 }
 
@@ -230,6 +232,7 @@ export function TvHome({
   onToggleTvMode,
   onWatch,
   onNotify,
+  previousId,
 }: TvHomeProps): JSX.Element {
   const favorites = useMemo(() => orderedFavorites(streams), [streams]);
   const quickPlayStreams = useMemo(
@@ -953,6 +956,9 @@ export function TvHome({
       className={`tv-home${quickPlayStreams.length > 0 ? " tv-home--has-quickplay" : ""}`}
       data-platform={theme ? theme.key : "empty"}
     >
+      {isZoneFocusEnabled && (
+        <ChannelTuner streams={streams} previousId={previousId} onTune={onWatch} />
+      )}
       <TvSpotlightBackdrop themes={allStreamThemes} activeTheme={theme} />
 
       <header className="tv-topbar">

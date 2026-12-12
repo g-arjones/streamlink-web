@@ -17,6 +17,7 @@ import { useFullscreen } from "../mode/useFullscreen";
 import { isTextInputTarget, normalizeRemoteKey } from "../navigation/remoteKeys";
 import { detectBrowserPlaybackEngine, type PlaybackEngine } from "../playback/selectPlayback";
 import { resolvePlatformTheme } from "../theme/platformTheme";
+import { ChannelTuner } from "./ChannelTuner";
 import { orderChannels } from "./ChannelStrip";
 import { PillSelector } from "./PillSelector";
 import { PlayerOsd, buildOsdButtonOrder } from "./PlayerOsd";
@@ -60,6 +61,7 @@ export interface VideoPlayerProps {
   initialQuality?: string | null;
   tvMode?: boolean;
   onBack: () => void;
+  previousId?: string | null;
   onSwitchStream?: (streamId: string) => void;
 }
 
@@ -140,6 +142,7 @@ export function VideoPlayer({
   tvMode = false,
   onBack,
   onSwitchStream,
+  previousId,
 }: VideoPlayerProps): JSX.Element {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -1266,14 +1269,14 @@ export function VideoPlayer({
       if (action === "channel_up") {
         if (s.canSwitchChannels) {
           event.preventDefault();
-          s.stepChannel("prev");
+          s.stepChannel("next");
         }
         return;
       }
       if (action === "channel_down") {
         if (s.canSwitchChannels) {
           event.preventDefault();
-          s.stepChannel("next");
+          s.stepChannel("prev");
         }
         return;
       }
@@ -1518,6 +1521,9 @@ export function VideoPlayer({
       onMouseMove={handlePointerMove}
       onClick={handleVideoCanvasClick}
     >
+      {tvMode && onSwitchStream && !qualityPickerOpen && (
+        <ChannelTuner streams={orderedChannels} previousId={previousId} onTune={switchToStream} />
+      )}
       <video ref={videoRef} playsInline className="cinema-player__video" />
 
       {terminalError === null && needsUnmute && (
