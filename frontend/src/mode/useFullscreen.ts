@@ -11,6 +11,21 @@ function readIsFullscreen(): boolean {
 }
 
 /**
+ * Requests app-level fullscreen on `document.documentElement` when not already
+ * fullscreen. Safe to call from user-gesture handlers without throwing.
+ */
+export async function enterAppFullscreen(): Promise<void> {
+  if (typeof document === "undefined" || document.fullscreenElement) {
+    return;
+  }
+  try {
+    await document.documentElement?.requestFullscreen?.();
+  } catch {
+    // Fullscreen may be unavailable or blocked without user gesture.
+  }
+}
+
+/**
  * Manages app-level fullscreen on `document.documentElement` so fullscreen
  * persists across SPA route transitions and component remounts.
  */
@@ -36,15 +51,15 @@ export function useFullscreen(): UseFullscreenResult {
     if (typeof document === "undefined") {
       return;
     }
-    try {
-      if (document.fullscreenElement) {
+    if (document.fullscreenElement) {
+      try {
         await document.exitFullscreen?.();
-      } else {
-        await document.documentElement?.requestFullscreen?.();
+      } catch {
+        // Fullscreen may be unavailable or blocked without user gesture.
       }
-    } catch {
-      // Fullscreen may be unavailable or blocked without user gesture.
+      return;
     }
+    await enterAppFullscreen();
   }, []);
 
   return { isFullscreen, fullscreenEnabled, toggleFullscreen };
