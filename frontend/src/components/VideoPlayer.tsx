@@ -13,6 +13,7 @@ import {
 } from "react";
 import { probeStream } from "../api/client";
 import type { StreamView } from "../api/types";
+import { useFullscreen } from "../mode/useFullscreen";
 import { isTextInputTarget, normalizeRemoteKey } from "../navigation/remoteKeys";
 import { detectBrowserPlaybackEngine, type PlaybackEngine } from "../playback/selectPlayback";
 import { resolvePlatformTheme } from "../theme/platformTheme";
@@ -170,7 +171,7 @@ export function VideoPlayer({
   const [isPaused, setIsPaused] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
   const [volume, setVolume] = useState(1);
-  const [isFullscreen, setIsFullscreen] = useState(false);
+  const { isFullscreen, fullscreenEnabled, toggleFullscreen } = useFullscreen();
   const [needsUnmute, setNeedsUnmute] = useState(false);
   const [playerError, setPlayerError] = useState<string | null>(null);
   const [reconnectState, setReconnectState] = useState<ReconnectState | null>(null);
@@ -205,8 +206,7 @@ export function VideoPlayer({
   }, [streams, stream]);
 
   const canSwitchChannels = orderedChannels.length > 1;
-  const canFullscreen =
-    (typeof document !== "undefined" && Boolean(document.fullscreenEnabled)) || !tvMode;
+  const canFullscreen = fullscreenEnabled || !tvMode;
   const osdButtonOrder = useMemo(
     () => buildOsdButtonOrder(canSwitchChannels, canFullscreen),
     [canSwitchChannels, canFullscreen],
@@ -365,32 +365,6 @@ export function VideoPlayer({
       }
     }
   }, [terminalError, bannerFocused, hasReconnectBanner]);
-
-  const toggleFullscreen = useCallback(async () => {
-    const container = containerRef.current;
-    if (!container) {
-      return;
-    }
-    try {
-      if (document.fullscreenElement) {
-        await document.exitFullscreen?.();
-      } else {
-        await container.requestFullscreen?.();
-      }
-    } catch {
-      // Fullscreen may be unavailable or blocked without user gesture.
-    }
-  }, []);
-
-  useEffect(() => {
-    const handleFullscreenChange = () => {
-      setIsFullscreen(Boolean(document.fullscreenElement));
-    };
-    document.addEventListener("fullscreenchange", handleFullscreenChange);
-    return () => {
-      document.removeEventListener("fullscreenchange", handleFullscreenChange);
-    };
-  }, []);
 
   // Playback & recovery engine (auto-selected MPEG-TS MSE / native TS / native HLS + 5-attempt backoff + stall watchdog).
   useEffect(() => {
