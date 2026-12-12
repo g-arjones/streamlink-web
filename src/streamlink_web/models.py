@@ -12,6 +12,9 @@ from pydantic import (
     model_validator,
 )
 
+MAX_CHANNEL = 9999
+ChannelNumber = Annotated[int, Field(strict=True, ge=1, le=MAX_CHANNEL)]
+
 PlayerMode = Literal["mpegts", "native", "hls"]
 
 
@@ -52,6 +55,7 @@ class PersistedStream(BaseModel):
     """Favorite stream persisted in state.json."""
 
     id: str
+    channel_number: ChannelNumber | None = None
     name: str
     url: HttpUrlStr
     quality: str = "best"
@@ -71,6 +75,7 @@ class StreamView(BaseModel):
     """Combined persisted and runtime view of a stream for REST and WebSocket payloads."""
 
     id: str
+    channel_number: ChannelNumber | None = None
     name: str
     url: str
     quality: str
@@ -92,7 +97,19 @@ class StreamView(BaseModel):
         return self
 
 
-class CreateStreamRequest(BaseModel):
+class ChannelAssignment(BaseModel):
+    """Omission means automatic assignment on create, or no change on edit."""
+
+    channel_number: ChannelNumber | None = None
+
+    @model_validator(mode="after")
+    def _require_number_if_supplied(self) -> Self:
+        if "channel_number" in self.model_fields_set and self.channel_number is None:
+            raise ValueError("Channel number must be an integer from 1 to 9999")
+        return self
+
+
+class CreateStreamRequest(ChannelAssignment):
     """Request payload for creating a favorite stream."""
 
     name: OptionalNameStr = None
@@ -101,7 +118,7 @@ class CreateStreamRequest(BaseModel):
     pipeline: str = "direct_ts"
 
 
-class UpdateStreamRequest(BaseModel):
+class UpdateStreamRequest(ChannelAssignment):
     """Request payload for updating a stream."""
 
     name: OptionalNameStr = None

@@ -1405,3 +1405,70 @@ async def test_hls_concurrent_playlist_and_multi_client_release_routes(tmp_path:
             assert fake_client.opened_ios[0].closed is True  # type: ignore[attr-defined]
             assert (await client.get("/api/streams")).json()[0]["viewer_count"] == 0
             assert (await client.get(f"/streams/{sid}/{seg_rel}")).status_code == 404
+
+
+def test_channel_validation_and_atomic_renumber_snapshot(tmp_path: Path) -> None:
+    app = create_app(config=AppConfig(data_dir=tmp_path), streamlink_client=ApiFakeClient())
+    with TestClient(app) as client:
+        url = "https://twitch.tv/sample"
+        for number in (100, 200, 201, 205):
+            result = client.post(
+                "/api/streams", json={"url": url, "name": str(number), "channel_number": number}
+            )
+            assert result.status_code == 201
+        first = client.get("/api/streams").json()[0]
+        path = f"/api/streams/{first['id']}"
+        for invalid in (0, -1, "200", True, 2.0, 1.5, 10000, None, "abc"):
+            assert client.patch(path, json={"channel_number": invalid}).status_code == 422
+            assert (
+                client.post(
+                    "/api/streams", json={"url": url, "channel_number": invalid}
+                ).status_code
+                == 422
+            )
+
+        with client.websocket_connect("/ws") as ws:
+            assert ws.receive_json()["streams"][0] == first
+            assert client.patch(path, json={"channel_number": 200}).status_code == 200
+            snapshot = ws.receive_json()
+            assert snapshot == {"type": "snapshot", "streams": client.get("/api/streams").json()}
+            assert [(s["name"], s["channel_number"]) for s in snapshot["streams"]] == [
+                ("100", 200),
+                ("200", 201),
+                ("201", 202),
+                ("205", 205),
+            ]
+            # The edited slot is released before shifting collisions.
+            inserted = client.post("/api/streams", json={"url": url, "channel_number": 200})
+            assert inserted.status_code == 201
+            assert [s["channel_number"] for s in ws.receive_json()["streams"]] == [
+                200,
+                201,
+                202,
+                203,
+                205,
+            ]
+            assert client.patch(path, json={"channel_number": 200}).status_code == 200
+            assert [s["channel_number"] for s in ws.receive_json()["streams"]] == [
+                200,
+                201,
+                202,
+                203,
+                205,
+            ]
+
+
+def test_channel_overflow_rejects_the_entire_patch(tmp_path: Path) -> None:
+    app = create_app(config=AppConfig(data_dir=tmp_path), streamlink_client=ApiFakeClient())
+    with TestClient(app) as client:
+        for n in (1, 9998, 9999):
+            response = client.post(
+                "/api/streams", json={"url": f"https://twitch.tv/{n}", "channel_number": n}
+            )
+            assert response.status_code == 201
+        before = client.get("/api/streams").json()
+        response = client.patch(
+            f"/api/streams/{before[0]['id']}", json={"channel_number": 9998, "name": "Lost"}
+        )
+        assert response.status_code == 400
+        assert client.get("/api/streams").json() == before

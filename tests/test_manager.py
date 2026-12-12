@@ -993,3 +993,146 @@ async def test_stale_open_offline_error_does_not_mark_updated_url_offline(tmp_pa
     assert current.is_offline is False
     await mgr.shutdown()
 
+
+@pytest.mark.asyncio
+async def test_channel_migration_gaps_promotion_and_restart(tmp_path) -> None:
+    path = tmp_path / "state.json"
+    url = "https://twitch.tv/example"
+    path.write_text(
+        json.dumps({"streams": [{"id": key, "name": key, "url": url} for key in ("z", "a", "p")]})
+    )
+    store = StateStore(path)
+    mgr = StreamManager(
+        AppConfig(data_dir=tmp_path), store, FakeClient(), create_default_registry(), RecordingWs()
+    )
+    await mgr.startup()
+    assert [(s.id, s.channel_number) for s in (await store.load()).streams] == [
+        ("z", 1),
+        ("a", 2),
+        ("p", 3),
+    ]
+    await mgr.update_stream("z", UpdateStreamRequest(channel_number=100))
+    await mgr.delete_stream("a")
+    quick = await mgr.quick_play(QuickPlayRequest(url=url))
+    assert quick.channel_number is None
+    with pytest.raises(ValueError, match="Only favorites"):
+        await mgr.update_stream(quick.id, UpdateStreamRequest(channel_number=12))
+    promoted = await mgr.update_stream(quick.id, UpdateStreamRequest(is_favorite=True))
+    assert promoted.channel_number == 101
+    await mgr.update_stream("p", UpdateStreamRequest(channel_number=9999))
+    auto = await mgr.create_favorite(CreateStreamRequest(url=url))
+    assert auto.channel_number == 1
+    with pytest.raises(ValueError, match="9999"):
+        await mgr.update_stream("z", UpdateStreamRequest(channel_number=9999))
+    await mgr.shutdown()
+    await mgr.startup()
+    assert [(s.id, s.channel_number) for s in mgr.list_streams()] == [
+        (auto.id, 1),
+        ("z", 100),
+        (quick.id, 101),
+        ("p", 9999),
+    ]
+    await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_channel_changes_and_save_failure(tmp_path, monkeypatch) -> None:
+    store = StateStore(tmp_path / "state.json")
+    ws = RecordingWs()
+    mgr = StreamManager(
+        AppConfig(data_dir=tmp_path), store, FakeClient(), create_default_registry(), ws
+    )
+    await mgr.startup()
+    original_save = store.save
+
+    async def delayed_save(state):
+        await asyncio.sleep(0)
+        await original_save(state)
+
+    monkeypatch.setattr(store, "save", delayed_save)
+    created = await asyncio.gather(
+        *(
+            mgr.create_favorite(
+                CreateStreamRequest(url=f"https://twitch.tv/{i}", channel_number=200)
+            )
+            for i in range(4)
+        )
+    )
+    await asyncio.gather(
+        *(mgr.update_stream(s.id, UpdateStreamRequest(channel_number=100)) for s in created)
+    )
+    before = mgr.list_streams()
+    assert [s.channel_number for s in before] == [100, 101, 102, 103]
+    assert [(s.id, s.channel_number) for s in (await store.load()).streams] == [
+        (s.id, s.channel_number) for s in before
+    ]
+    events = len(ws.events)
+
+    async def fail_save(state):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store, "save", fail_save)
+    with pytest.raises(OSError, match="disk full"):
+        await mgr.update_stream(before[-1].id, UpdateStreamRequest(name="New", channel_number=100))
+    with pytest.raises(OSError, match="disk full"):
+        await mgr.create_favorite(
+            CreateStreamRequest(url="https://twitch.tv/a", channel_number=100)
+        )
+    assert mgr.list_streams() == before
+    assert len(ws.events) == events
+    await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_channel_migration_reserves_explicit_numbers_before_filling_gaps(tmp_path) -> None:
+    path = tmp_path / "state.json"
+    rows = [
+        {"id": key, "name": key, "url": f"https://twitch.tv/{key}"}
+        for key in ("legacy", "first", "duplicate", "offline")
+    ]
+    rows[1].update(channel_number=1)
+    rows[2].update(channel_number=1)
+    rows[3].update(channel_number=3, is_offline=True)
+    path.write_text(json.dumps({"streams": rows}))
+    store = StateStore(path)
+    mgr = StreamManager(
+        AppConfig(data_dir=tmp_path), store, FakeClient(), create_default_registry(), RecordingWs()
+    )
+    await mgr.startup()
+    saved = {s.id: s for s in (await store.load()).streams}
+    assert [saved[row["id"]].channel_number for row in rows] == [2, 1, 4, 3]
+    assert saved["offline"].is_offline
+    demoted = await mgr.update_stream("first", UpdateStreamRequest(is_favorite=False))
+    assert demoted.channel_number is None
+    assert [s.channel_number for s in (await store.load()).streams] == [2, 3, 4]
+    await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_colliding_channel_create_publishes_only_after_save(tmp_path, monkeypatch) -> None:
+    store = StateStore(tmp_path / "state.json")
+    ws = RecordingWs()
+    mgr = StreamManager(
+        AppConfig(data_dir=tmp_path), store, FakeClient(), create_default_registry(), ws
+    )
+    await mgr.startup()
+    for n in (200, 201):
+        await mgr.create_favorite(
+            CreateStreamRequest(url=f"https://twitch.tv/{n}", channel_number=n)
+        )
+    original_save = store.save
+    during = []
+
+    async def observe_save(state):
+        await asyncio.sleep(0)
+        during.append([s.channel_number for s in mgr.list_streams()])
+        await original_save(state)
+
+    monkeypatch.setattr(store, "save", observe_save)
+    created = await mgr.create_favorite(
+        CreateStreamRequest(url="https://twitch.tv/new", channel_number=200)
+    )
+    assert during == [[200, 201]]
+    assert [s.channel_number for s in mgr.list_streams()] == [200, 201, 202]
+    assert ws.events[-1]["streams"][0]["id"] == created.id
+    await mgr.shutdown()

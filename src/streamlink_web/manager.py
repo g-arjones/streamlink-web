@@ -7,11 +7,12 @@ import logging
 import threading
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from urllib.parse import urlsplit
 
 from streamlink_web.config import AppConfig
 from streamlink_web.models import (
+    MAX_CHANNEL,
     AppState,
     CreateStreamRequest,
     PersistedStream,
@@ -20,6 +21,7 @@ from streamlink_web.models import (
     StreamMetadata,
     StreamView,
     UpdateStreamRequest,
+    WsSnapshotEvent,
     WsStreamDeletedEvent,
     WsStreamUpdatedEvent,
 )
@@ -84,6 +86,7 @@ class _StreamEntry:
     url: str
     quality: str
     pipeline: str
+    channel_number: int | None = None
     is_favorite: bool = True
     is_offline: bool = False
     last_metadata: StreamMetadata | None = None
@@ -156,9 +159,22 @@ class StreamManager:
         state = await self._store.load()
         self._entries.clear()
 
+        # Keep explicit assignments, filling legacy gaps in original file order.
+        reserved = {s.channel_number for s in state.streams if s.channel_number is not None}
+        available = (n for n in range(1, MAX_CHANNEL + 1) if n not in reserved)
+        used: set[int] = set()
+        migrated = False
         for persisted in state.streams:
+            number = persisted.channel_number
+            if number is None or number in used:
+                number = next(available, None)
+                if number is None:
+                    raise ValueError("Too many favorites for the available channel numbers")
+                migrated = True
+            used.add(number)
             entry = _StreamEntry(
                 id=persisted.id,
+                channel_number=number,
                 name=persisted.name,
                 url=persisted.url,
                 quality=persisted.quality,
@@ -168,6 +184,8 @@ class StreamManager:
                 last_metadata=persisted.last_metadata,
             )
             self._entries[entry.id] = entry
+        if migrated:
+            await self._persist()
 
     async def shutdown(self) -> None:
         """Close all active viewer sessions cleanly without modifying persisted favorites."""
@@ -193,7 +211,10 @@ class StreamManager:
 
     def list_streams(self) -> list[StreamView]:
         """Return ``StreamView`` snapshots for all favorites and active quick-play streams."""
-        return [self._build_view(entry) for entry in self._entries.values()]
+        return sorted(
+            (self._build_view(entry) for entry in self._entries.values()),
+            key=lambda view: view.channel_number or 0,
+        )
 
     def get_stream(self, stream_id: str) -> StreamView | None:
         """Return a ``StreamView`` for ``stream_id``, or ``None`` if not found."""
@@ -259,14 +280,45 @@ class StreamManager:
         async with entry.lock:
             if self._shutting_down:
                 raise RuntimeError("StreamManager is shutting down")
-            self._entries[entry.id] = entry
-            try:
-                await self._persist()
-            except BaseException:
-                self._entries.pop(entry.id, None)
-                raise
+            async with self._persist_lock:
+                channels = self._plan_channels(entry, req.channel_number)
+                entry.channel_number = channels[entry.id]
+                if len(channels) > 1:
+                    # Publish the incoming owner together with the shifted entries.
+                    await self._save_locked(channels, entry)
+                    self._entries[entry.id] = entry
+                else:
+                    self._entries[entry.id] = entry
+                    try:
+                        await self._save_locked(channels)
+                    except BaseException:
+                        self._entries.pop(entry.id, None)
+                        raise
 
-            return await self._broadcast_entry(entry)
+            return await self._broadcast_entry(entry, snapshot=len(channels) > 1)
+
+    def _plan_channels(
+        self, entry: _StreamEntry, requested: int | None
+    ) -> dict[str, int]:
+        """Plan a single contiguous shift, treating the edited slot as vacant."""
+        occupied = {
+            other.channel_number: other.id
+            for other in self._entries.values()
+            if other is not entry and other.channel_number is not None
+        }
+        if requested is None:
+            requested = max(occupied, default=0) + 1
+            if requested > MAX_CHANNEL:
+                requested = next((n for n in range(1, MAX_CHANNEL + 1) if n not in occupied), 0)
+                if not requested:
+                    raise ValueError("All channel numbers are in use")
+        changes = {entry.id: requested}
+        while requested in occupied:
+            if requested == MAX_CHANNEL:
+                raise ValueError("Cannot shift channels past 9999. Choose another number.")
+            changes[occupied[requested]] = requested + 1
+            requested += 1
+        return changes
 
     async def update_stream(self, stream_id: str, req: UpdateStreamRequest) -> StreamView:
         """Update stream settings without disconnecting active viewer sessions."""
@@ -277,57 +329,54 @@ class StreamManager:
             if self._entries.get(stream_id) is not entry:
                 raise KeyError(stream_id)
 
-            new_name = req.name if req.name is not None else entry.name
-            new_url = req.url if req.url is not None else entry.url
-            new_quality = _normalize_quality(req.quality, entry.quality)
-            new_pipeline = req.pipeline if req.pipeline is not None else entry.pipeline
-            new_is_favorite = (
-                req.is_favorite if req.is_favorite is not None else entry.is_favorite
-            )
+            pipeline = req.pipeline if req.pipeline is not None else entry.pipeline
+            self._require_pipeline(pipeline)
+            favorite = req.is_favorite if req.is_favorite is not None else entry.is_favorite
+            if not favorite and req.channel_number is not None:
+                raise ValueError("Only favorites can have a channel number")
 
-            self._require_pipeline(new_pipeline)
-
-            url_changed = new_url != entry.url
-            was_favorite = entry.is_favorite
-
-            prev_name = entry.name
-            prev_name_is_auto = entry.name_is_auto
-            prev_url = entry.url
-            prev_quality = entry.quality
-            prev_pipeline = entry.pipeline
-            prev_is_favorite = entry.is_favorite
-            prev_is_offline = entry.is_offline
-            prev_last_metadata = entry.last_metadata
-
-            entry.name = new_name
-            if req.name is not None:
-                entry.name_is_auto = False
-            entry.url = new_url
-            entry.quality = new_quality
-            entry.pipeline = new_pipeline
-            entry.is_favorite = new_is_favorite
-            if url_changed:
-                entry.is_offline = False
-                entry.last_metadata = None
-
-            if was_favorite or entry.is_favorite:
-                try:
-                    await self._persist()
-                except BaseException:
-                    entry.name = prev_name
-                    entry.name_is_auto = prev_name_is_auto
-                    entry.url = prev_url
-                    entry.quality = prev_quality
-                    entry.pipeline = prev_pipeline
-                    entry.is_favorite = prev_is_favorite
-                    entry.is_offline = prev_is_offline
-                    entry.last_metadata = prev_last_metadata
-                    raise
+            url_changed = req.url is not None and req.url != entry.url
+            async with self._persist_lock:
+                renumber = favorite and (
+                    not entry.is_favorite
+                    or (
+                        req.channel_number is not None
+                        and req.channel_number != entry.channel_number
+                    )
+                )
+                channels = self._plan_channels(entry, req.channel_number) if renumber else {}
+                # Stage settings alongside the entire shift. Retain the live entry's
+                # identity, lock and viewers, and publish only after the atomic save.
+                updated = replace(
+                    entry,
+                    name=req.name if req.name is not None else entry.name,
+                    name_is_auto=entry.name_is_auto and req.name is None,
+                    url=req.url if req.url is not None else entry.url,
+                    quality=_normalize_quality(req.quality, entry.quality),
+                    pipeline=pipeline,
+                    is_favorite=favorite,
+                    channel_number=channels.get(entry.id, entry.channel_number)
+                    if favorite
+                    else None,
+                    is_offline=False if url_changed else entry.is_offline,
+                    last_metadata=None if url_changed else entry.last_metadata,
+                )
+                if favorite or entry.is_favorite:
+                    await self._save_locked(channels, updated)
+                entry.name = updated.name
+                entry.name_is_auto = updated.name_is_auto
+                entry.url = updated.url
+                entry.quality = updated.quality
+                entry.pipeline = updated.pipeline
+                entry.is_favorite = updated.is_favorite
+                entry.channel_number = updated.channel_number
+                entry.is_offline = updated.is_offline
+                entry.last_metadata = updated.last_metadata
 
             if url_changed and self._on_stream_invalidated is not None:
                 await self._on_stream_invalidated(stream_id)
 
-            return await self._broadcast_entry(entry)
+            return await self._broadcast_entry(entry, snapshot=renumber)
 
     async def delete_stream(self, stream_id: str) -> None:
         """Close all active viewer sessions and remove the stream permanently."""
@@ -336,8 +385,14 @@ class StreamManager:
             if self._entries.get(stream_id) is not entry:
                 raise KeyError(stream_id)
 
-            was_favorite = entry.is_favorite
-            self._entries.pop(stream_id, None)
+            async with self._persist_lock:
+                self._entries.pop(stream_id)
+                if entry.is_favorite:
+                    try:
+                        await self._save_locked({})
+                    except BaseException:
+                        self._entries[stream_id] = entry
+                        raise
             viewers = list(entry.active_viewers)
 
             if self._on_stream_invalidated is not None:
@@ -348,8 +403,6 @@ class StreamManager:
                     *(viewer.aclose() for viewer in viewers),
                     return_exceptions=True,
                 )
-            if was_favorite:
-                await self._persist()
             await self._broadcast_deleted(stream_id)
 
     async def quick_play(self, req: QuickPlayRequest) -> StreamView:
@@ -632,6 +685,7 @@ class StreamManager:
     def _build_view(self, entry: _StreamEntry) -> StreamView:
         return StreamView(
             id=entry.id,
+            channel_number=entry.channel_number,
             name=entry.name,
             url=entry.url,
             quality=entry.quality,
@@ -645,28 +699,34 @@ class StreamManager:
 
     async def _persist(self) -> None:
         async with self._persist_lock:
-            state = AppState(
-                streams=[
-                    PersistedStream(
-                        id=entry.id,
-                        name=entry.name,
-                        url=entry.url,
-                        quality=entry.quality,
-                        pipeline=entry.pipeline,
-                        is_offline=entry.is_offline,
-                        last_metadata=entry.last_metadata,
-                    )
-                    for entry in self._entries.values()
-                    if entry.is_favorite
-                ]
-            )
-            await self._store.save(state)
+            await self._save_locked({})
 
-    async def _broadcast_entry(self, entry: _StreamEntry) -> StreamView:
+    async def _save_locked(
+        self, channels: dict[str, int], updated: _StreamEntry | None = None
+    ) -> None:
+        entries = self._entries if updated is None else self._entries | {updated.id: updated}
+        streams = []
+        for entry in entries.values():
+            if entry.is_favorite:
+                saved = PersistedStream.model_validate(entry, from_attributes=True)
+                saved.channel_number = channels.get(entry.id, entry.channel_number)
+                streams.append(saved)
+        streams.sort(key=lambda stream: stream.channel_number or 0)
+        await self._store.save(AppState(streams=streams))
+        for stream_id, number in channels.items():
+            entries[stream_id].channel_number = number
+
+    async def _broadcast_entry(
+        self, entry: _StreamEntry, *, snapshot: bool = False
+    ) -> StreamView:
         async with self._broadcast_lock:
             view = self._build_view(entry)
             if not self._shutting_down and self._entries.get(entry.id) is entry:
-                event = WsStreamUpdatedEvent(stream=view)
+                event = (
+                    WsSnapshotEvent(streams=self.list_streams())
+                    if snapshot
+                    else WsStreamUpdatedEvent(stream=view)
+                )
                 await self._ws_manager.broadcast(event.model_dump(mode="json"))
             return view
 
