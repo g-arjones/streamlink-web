@@ -1,6 +1,6 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { useFullscreen } from "../mode/useFullscreen";
+import { enterAppFullscreen, useFullscreen } from "../mode/useFullscreen";
 
 function restoreProperty(
   target: object,
@@ -144,5 +144,47 @@ describe("useFullscreen", () => {
     const { result: r3 } = renderHook(() => useFullscreen());
     await expect(r3.current.toggleFullscreen()).resolves.toBeUndefined();
     expect(r3.current.isFullscreen).toBe(true);
+  });
+
+  describe("enterAppFullscreen", () => {
+    it("requests fullscreen on document.documentElement when not already fullscreen", async () => {
+      const requestFullscreen = vi.fn().mockResolvedValue(undefined);
+      const exitFullscreen = vi.fn().mockResolvedValue(undefined);
+      setFullscreenApis(requestFullscreen, exitFullscreen);
+      setFullscreenState(null, true);
+
+      await expect(enterAppFullscreen()).resolves.toBeUndefined();
+      expect(requestFullscreen).toHaveBeenCalledTimes(1);
+      expect(exitFullscreen).not.toHaveBeenCalled();
+    });
+
+    it("is a no-op when document.fullscreenElement is already set", async () => {
+      const requestFullscreen = vi.fn().mockResolvedValue(undefined);
+      const exitFullscreen = vi.fn().mockResolvedValue(undefined);
+      setFullscreenApis(requestFullscreen, exitFullscreen);
+      setFullscreenState(document.documentElement, true);
+
+      await expect(enterAppFullscreen()).resolves.toBeUndefined();
+      expect(requestFullscreen).not.toHaveBeenCalled();
+      expect(exitFullscreen).not.toHaveBeenCalled();
+    });
+
+    it("safely no-ops when requestFullscreen is missing, rejects, or throws synchronously", async () => {
+      setFullscreenApis(undefined, undefined);
+      setFullscreenState(null, false);
+      await expect(enterAppFullscreen()).resolves.toBeUndefined();
+
+      setFullscreenApis(vi.fn().mockRejectedValue(new Error("blocked")), undefined);
+      setFullscreenState(null, true);
+      await expect(enterAppFullscreen()).resolves.toBeUndefined();
+
+      setFullscreenApis(
+        vi.fn(() => {
+          throw new Error("sync failure");
+        }),
+        undefined,
+      );
+      await expect(enterAppFullscreen()).resolves.toBeUndefined();
+    });
   });
 });
