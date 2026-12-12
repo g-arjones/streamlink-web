@@ -167,6 +167,44 @@ describe("selectPlayback", () => {
       ).toBe("mpegts");
     });
 
+    it("selects mpegts on Playwright/desktop Chromium spoofing LG webOS UA when Chromium reports HLS maybe without native TS", () => {
+      expect(
+        selectPlaybackEngine({
+          userAgent: LG_WEBOS_56_UA,
+          maxTouchPoints: 0,
+          mseLivePlayback: true,
+          canPlayNativeTs: false,
+          canPlayNativeHls: true,
+          platform: "Linux x86_64",
+          webdriver: true,
+        }),
+      ).toBe("mpegts");
+
+      expect(
+        selectPlaybackEngine({
+          userAgent: LG_WEBOS_56_UA,
+          maxTouchPoints: 0,
+          mseLivePlayback: true,
+          canPlayNativeTs: false,
+          canPlayNativeHls: true,
+          platform: "MacIntel",
+          webdriver: false,
+        }),
+      ).toBe("mpegts");
+
+      expect(
+        selectPlaybackEngine({
+          userAgent: LG_WEBOS_56_UA,
+          maxTouchPoints: 0,
+          mseLivePlayback: true,
+          canPlayNativeTs: false,
+          canPlayNativeHls: true,
+          platform: "Linux armv7l",
+          webdriver: false,
+        }),
+      ).toBe("native_ts");
+    });
+
     it("selects mpegts on Desktop Chrome / Firefox with MSE", () => {
       expect(
         selectPlaybackEngine({

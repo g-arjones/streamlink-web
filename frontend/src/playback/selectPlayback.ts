@@ -6,6 +6,8 @@ export interface PlaybackCapabilities {
   mseLivePlayback: boolean;
   canPlayNativeTs: boolean;
   canPlayNativeHls: boolean;
+  platform?: string;
+  webdriver?: boolean;
 }
 
 /**
@@ -24,6 +26,14 @@ export function isWebOsUserAgent(userAgent: string): boolean {
   return /web0s|webos|netcast/i.test(userAgent);
 }
 
+function isDesktopOrAutomatedBrowser(caps: PlaybackCapabilities): boolean {
+  if (caps.webdriver) {
+    return true;
+  }
+  const platform = caps.platform?.trim() ?? "";
+  return /^(macintel|win32|win64|linux x86_64|linux i686)$/i.test(platform);
+}
+
 /**
  * Choose the optimal playback engine from probed browser and media capabilities.
  */
@@ -34,9 +44,12 @@ export function selectPlaybackEngine(caps: PlaybackCapabilities): PlaybackEngine
     return "native_hls";
   }
 
-  // Real LG webOS supports native TS/HLS in firmware, whereas desktop Chromium spoofing a
-  // webOS UA in Playwright returns "" for both canPlayType checks and falls through to mpegts.
-  if (isWebOsUserAgent(caps.userAgent) && (caps.canPlayNativeTs || caps.canPlayNativeHls)) {
+  // Real LG webOS supports native TS/HLS in firmware, whereas desktop/automated Chromium
+  // spoofing a webOS UA (e.g. Playwright) cannot play video/mp2t natively even when newer
+  // Chromium reports "maybe" for application/vnd.apple.mpegurl — fall through to mpegts.
+  const webOsNativeSupported =
+    caps.canPlayNativeTs || (caps.canPlayNativeHls && !isDesktopOrAutomatedBrowser(caps));
+  if (isWebOsUserAgent(caps.userAgent) && webOsNativeSupported) {
     return "native_ts";
   }
 
@@ -60,6 +73,8 @@ export function detectBrowserPlaybackEngine(
 ): PlaybackEngine {
   const userAgent = typeof navigator !== "undefined" ? navigator.userAgent : "";
   const maxTouchPoints = typeof navigator !== "undefined" ? (navigator.maxTouchPoints ?? 0) : 0;
+  const platform = typeof navigator !== "undefined" ? (navigator.platform ?? "") : "";
+  const webdriver = typeof navigator !== "undefined" ? Boolean(navigator.webdriver) : false;
   const canPlayNativeTs = Boolean(video?.canPlayType("video/mp2t"));
   const canPlayNativeHls = Boolean(video?.canPlayType("application/vnd.apple.mpegurl"));
 
@@ -69,5 +84,7 @@ export function detectBrowserPlaybackEngine(
     mseLivePlayback,
     canPlayNativeTs,
     canPlayNativeHls,
+    platform,
+    webdriver,
   });
 }
