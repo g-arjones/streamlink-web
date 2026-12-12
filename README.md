@@ -5,18 +5,22 @@ Self-hosted web interface for managing and watching live streams via [Streamlink
 ## Features
 
 - **TV-First Cinema Spotlight UI & Standard Mode:** Automatically launches the 10-foot **TV Mode** (Cinema Spotlight Hero, top Quick Play strip, Favorites rail, and deterministic 5-way D-pad navigation) on Smart TV User-Agents (`web0S`, `webOS`, `Tizen`, `Android TV`, etc.), or **Standard Mode** for desktop/mobile stream management—with a manual **TV Mode** toggle persisted to `localStorage`.
-- **Favorites & Persistence:** Save channels, probe available qualities, choose default quality/pipeline, and persist favorites in `state.json` for one-click **Watch** with live viewer counts.
-- **Stateless Per-Viewer Streaming:** Each viewer connection (`GET /streams/{id}/stream.ts?quality=...`) opens a dedicated upstream Streamlink session aligned to 188-byte MPEG-TS packets and tears it down immediately on viewer disconnect or server shutdown—with no Start/Stop session lifecycle.
+- **Favorites & Persistence:** Save channels, probe available qualities, choose a default quality, and persist favorites in `state.json` for one-click **Watch** with live viewer counts.
+- **Stateless Per-Viewer Streaming & On-Demand Local HLS:** Desktop and Smart TV viewers connect to `GET /streams/{id}/stream.ts?quality=...` (remuxed via `ffmpeg -c copy` when `ffmpeg` is available, with raw 188-byte MPEG-TS pass-through fallback), while iOS/iPadOS clients connect to an on-demand local HLS session (`GET /streams/{id}/index.m3u8?quality=...&client=...` and `POST /streams/{id}/hls/release`). Upstream Streamlink sessions are torn down immediately on disconnect, release, idle timeout, or server shutdown—with no Start/Stop session lifecycle.
+- **Automatic Cross-Platform Playback:** Automatically selects the best playback path per device with zero manual pipeline or player-mode switches:
+  - **LG webOS Smart TVs** (native `<video>`): Native MPEG-TS remux stream (`/streams/{id}/stream.ts`, `ffmpeg -c copy` with zero video transcoding)
+  - **iOS / iPadOS Safari** (native `<video>`): On-demand local HLS (`/streams/{id}/index.m3u8`, `ffmpeg -c copy -f hls` with automatic `sendBeacon`/`keepalive` release)
+  - **Desktop & MSE browsers**: `mpegts.js` (MSE) over `/streams/{id}/stream.ts`
 - **Per-Viewer Quality Switching:** Viewers start at the stream's default quality (or an explicit `?quality=` query parameter) and can switch quality directly inside the player's inline Quality pill bar without interrupting other viewers or mutating saved favorites.
 - **Quick Play Handoff:** Launch ephemeral, non-persisted streams immediately from any device—synced over WebSocket to Standard Mode's Quick Play strip and spotlighted automatically at the top of TV Home with **Watch**, **Save as Favorite**, and **Remove**.
 - **Real-Time Sync:** Favorites, Quick Play entries, refreshed metadata, and live `viewer_count` updates stay synchronized across all connected clients over WebSocket (`/ws`).
-- **Cinema Player OSD, Channel Strip & Chrome 68 / LG webOS 5 Support:** Custom zero-Mantine Cinema Player OSD with LG webOS top-bar safe clearance, slide-up **Quick-Switch Channel Strip** for zapping between channels over live playback, `mpegts.js` (MSE) + native `<video>` fallback, automatic muted-autoplay prompt, immediate offline/unavailable-quality detection (`410`/`422`), bounded reconnect backoff, and Chrome 68 / LG webOS 5 ES/CSS build transpilation.
+- **Cinema Player OSD, Channel Strip & Chrome 68 / LG webOS 5 Support:** Custom zero-Mantine Cinema Player OSD with LG webOS top-bar safe clearance, slide-up **Quick-Switch Channel Strip** for zapping between channels over live playback, automatic muted-autoplay prompt, immediate offline/unavailable-quality detection (`410`/`422`), bounded reconnect backoff, and Chrome 68 / LG webOS 5 ES/CSS build transpilation.
 
 ## Prerequisites
 
 - Python `>=3.12` and [`uv`](https://docs.astral.sh/uv/)
 - Node.js and `npm`
-- `ffmpeg` (only required for running the Playwright E2E test server)
+- `ffmpeg` (recommended for zero-transcode `-c copy` MPEG-TS remuxing on LG webOS / Smart TVs; required for iOS local HLS remuxing and running the Playwright E2E test server)
 
 ## Setup
 
@@ -49,7 +53,7 @@ On startup, `streamlink-web` prints both its **Local URL** and any detected **TV
 
 ## Docker
 
-A multi-stage Alpine image (Vite frontend build + Python venv → slim non-root runtime with `ffmpeg` for muxed Streamlink sources) and a `docker-compose.yml` that auto-builds it are included:
+A multi-stage Alpine image (Vite frontend build + Python venv → slim non-root runtime with `ffmpeg` for muxed Streamlink sources and zero-transcode MPEG-TS / local HLS remuxing) and a `docker-compose.yml` that auto-builds it are included:
 
 ```bash
 docker compose up -d          # builds the image and serves on :8000
@@ -70,9 +74,12 @@ Settings are resolved in precedence order:
 | — | `STREAMLINK_WEB_DATA_DIR` | `./data` | Directory containing `config.json` and `state.json`. |
 | `host` | `STREAMLINK_WEB_HOST` | `"0.0.0.0"` | Bind address for `uvicorn`. |
 | `port` | `STREAMLINK_WEB_PORT` | `8000` | HTTP/WebSocket listening port. |
-| `default_pipeline` | `STREAMLINK_WEB_DEFAULT_PIPELINE` | `"direct_ts"` | Default media pipeline for new streams and Quick Play. |
+| `default_pipeline` | `STREAMLINK_WEB_DEFAULT_PIPELINE` | `"direct_ts"` | Default `/stream.ts` pipeline (`"direct_ts"` auto-upgrades to `ffmpeg -c copy` MPEG-TS remuxing when `ffmpeg` is available, falling back to pass-through if absent). |
 | `default_quality` | `STREAMLINK_WEB_DEFAULT_QUALITY` | `"best"` | Default quality key when none is specified. |
 | `probe_timeout_seconds` | `STREAMLINK_WEB_PROBE_TIMEOUT_SECONDS` | `15.0` | Timeout in seconds for probing metadata and opening upstream streams. |
+| `ffmpeg_path` | `STREAMLINK_WEB_FFMPEG_PATH` | `null` | Optional explicit path to the `ffmpeg` binary (defaults to searching `PATH`). |
+| `hls_idle_timeout_seconds` | `STREAMLINK_WEB_HLS_IDLE_TIMEOUT_SECONDS` | `25.0` | Seconds before an idle on-demand local HLS session with no active clients is closed. |
+| `hls_startup_timeout_seconds` | `STREAMLINK_WEB_HLS_STARTUP_TIMEOUT_SECONDS` | `20.0` | Seconds to wait for `ffmpeg` to produce the initial local HLS segments before timing out. |
 | `streamlink_options` | `STREAMLINK_WEB_STREAMLINK_OPTIONS` | `{}` | Mapping of Streamlink session options (e.g. `{"twitch-disable-ads": true}`). |
 | `plugin_dirs` | `STREAMLINK_WEB_PLUGIN_DIRS` | `[]` | Extra directories of custom Streamlink plugins loaded after bundled plugins (user plugins override bundled ones). |
 
@@ -126,6 +133,6 @@ npm --prefix frontend run format:check
 npm --prefix frontend test
 npm --prefix frontend run build
 
-# End-to-end tests (real FastAPI + WebSocket + ffmpeg MPEG-TS + multi-viewer Chromium MSE)
+# End-to-end tests (real FastAPI + WebSocket + ffmpeg MPEG-TS remux + local HLS + multi-viewer Chromium)
 npm --prefix frontend run test:e2e
 ```

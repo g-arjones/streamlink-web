@@ -1,11 +1,14 @@
 """Pluggable stream pipeline protocol and registry."""
 
+import logging
 import threading
 from collections.abc import AsyncIterator
 from typing import Protocol, runtime_checkable
 
 from streamlink_web.models import PlayerMode
 from streamlink_web.streamlink_client import OpenedStream
+
+logger = logging.getLogger(__name__)
 
 
 @runtime_checkable
@@ -46,10 +49,19 @@ class PipelineRegistry:
         return list(self._pipelines.keys())
 
 
-def create_default_registry() -> PipelineRegistry:
+def create_default_registry(ffmpeg_path: str | None = None) -> PipelineRegistry:
     """Create a ``PipelineRegistry`` populated with the built-in pipelines."""
+    from streamlink_web.pipelines._ffmpeg import resolve_ffmpeg_binary
     from streamlink_web.pipelines.direct_ts import DirectMpegTsPipeline
+    from streamlink_web.pipelines.remux_ts import FfmpegTsRemuxPipeline
 
     registry = PipelineRegistry()
-    registry.register(DirectMpegTsPipeline())
+    resolved_ffmpeg = resolve_ffmpeg_binary(ffmpeg_path)
+    if resolved_ffmpeg is not None:
+        registry.register(FfmpegTsRemuxPipeline(resolved_ffmpeg))
+    else:
+        logger.warning(
+            "ffmpeg binary not found; falling back to raw DirectMpegTsPipeline for direct_ts"
+        )
+        registry.register(DirectMpegTsPipeline())
     return registry

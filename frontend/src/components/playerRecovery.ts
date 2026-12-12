@@ -5,6 +5,7 @@ export const MAX_RECONNECT_DELAY_MS = 15000;
 export const MAX_RECONNECT_ATTEMPTS = 5;
 export const HEALTHY_PLAYBACK_RESET_MS = 10000;
 export const STARTUP_STALL_TIMEOUT_MS = 20000;
+export const HLS_STARTUP_STALL_TIMEOUT_MS = 25000;
 export const ACTIVE_STALL_TIMEOUT_MS = 10000;
 
 export type TerminalErrorKind =

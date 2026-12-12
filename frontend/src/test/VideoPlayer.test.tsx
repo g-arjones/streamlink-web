@@ -59,6 +59,7 @@ const runningStream: StreamView = {
   is_favorite: true,
   viewer_count: 1,
   stream_url: "/streams/s1/stream.ts",
+  hls_url: "/streams/s1/index.m3u8",
   player_mode: "mpegts",
   is_offline: false,
   last_metadata: {
@@ -81,6 +82,7 @@ const favoriteTwo: StreamView = {
   is_favorite: true,
   viewer_count: 2,
   stream_url: "/streams/s2/stream.ts",
+  hls_url: "/streams/s2/index.m3u8",
   player_mode: "mpegts",
   is_offline: false,
   last_metadata: {
@@ -103,6 +105,7 @@ const quickPlayStream: StreamView = {
   is_favorite: false,
   viewer_count: 1,
   stream_url: "/streams/qp1/stream.ts",
+  hls_url: "/streams/qp1/index.m3u8",
   player_mode: "mpegts",
   is_offline: false,
   last_metadata: {
@@ -115,6 +118,38 @@ const quickPlayStream: StreamView = {
     probed_at: "2026-12-03T12:10:00Z",
   },
 };
+
+const IOS_SAFARI_UA =
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1";
+const LG_WEBOS_UA =
+  "Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/68.0.3440.106 Safari/537.36 WebAppManager";
+const DESKTOP_CHROME_UA =
+  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+const originalUserAgentDescriptor = Object.getOwnPropertyDescriptor(navigator, "userAgent");
+const originalMaxTouchPointsDescriptor = Object.getOwnPropertyDescriptor(
+  navigator,
+  "maxTouchPoints",
+);
+const originalSendBeaconDescriptor = Object.getOwnPropertyDescriptor(navigator, "sendBeacon");
+const originalCanPlayType = HTMLMediaElement.prototype.canPlayType;
+
+function mockNavigatorCapabilities(userAgent: string, maxTouchPoints = 0): void {
+  Object.defineProperty(navigator, "userAgent", {
+    configurable: true,
+    get: () => userAgent,
+  });
+  Object.defineProperty(navigator, "maxTouchPoints", {
+    configurable: true,
+    get: () => maxTouchPoints,
+  });
+}
+
+function mockCanPlayType(supportedTypes: Record<string, CanPlayTypeResult>): void {
+  HTMLMediaElement.prototype.canPlayType = vi.fn(
+    (type: string): CanPlayTypeResult => supportedTypes[type] ?? "",
+  );
+}
 
 function renderPlayer(
   stream: StreamView = runningStream,
@@ -148,6 +183,23 @@ describe("VideoPlayer", () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.unstubAllGlobals();
+    HTMLMediaElement.prototype.canPlayType = originalCanPlayType;
+    if (originalUserAgentDescriptor) {
+      Object.defineProperty(navigator, "userAgent", originalUserAgentDescriptor);
+    } else {
+      delete (navigator as unknown as Record<string, unknown>).userAgent;
+    }
+    if (originalMaxTouchPointsDescriptor) {
+      Object.defineProperty(navigator, "maxTouchPoints", originalMaxTouchPointsDescriptor);
+    } else {
+      delete (navigator as unknown as Record<string, unknown>).maxTouchPoints;
+    }
+    if (originalSendBeaconDescriptor) {
+      Object.defineProperty(navigator, "sendBeacon", originalSendBeaconDescriptor);
+    } else {
+      delete (navigator as unknown as Record<string, unknown>).sendBeacon;
+    }
   });
 
   it("initializes mpegts.js with liveBufferLatencyChasing=false and autoCleanupSourceBuffer=true", () => {
@@ -208,7 +260,7 @@ describe("VideoPlayer", () => {
     expect(within(bar).getByRole("slider", { name: /volume/i })).toBeVisible();
     expect(within(bar).getByRole("button", { name: /^reload$/i })).toBeVisible();
     expect(within(bar).getByRole("button", { name: /quality/i })).toHaveTextContent("1080p60");
-    expect(within(bar).getByRole("button", { name: /playback mode: mpeg-ts/i })).toBeVisible();
+    expect(within(bar).queryByRole("button", { name: /playback mode/i })).not.toBeInTheDocument();
     expect(within(bar).getByRole("button", { name: /^channels$/i })).toBeVisible();
     expect(within(bar).getByRole("button", { name: /^fullscreen$/i })).toBeVisible();
 
@@ -407,25 +459,6 @@ describe("VideoPlayer", () => {
     expect(mockPlayer.unload).toHaveBeenCalledTimes(1);
     expect(mockPlayer.detachMediaElement).toHaveBeenCalledTimes(1);
     expect(mockPlayer.destroy).toHaveBeenCalledTimes(1);
-  });
-
-  it("switches between MPEG-TS and Native playback modes via single-click toggle cleanly", async () => {
-    const user = userEvent.setup();
-    const { container } = renderPlayer();
-    expect(createPlayerMock).toHaveBeenCalledTimes(1);
-
-    const modeBtn = screen.getByRole("button", { name: /playback mode: mpeg-ts/i });
-    await user.click(modeBtn);
-
-    expect(mockPlayer.destroy).toHaveBeenCalledTimes(1);
-    const video = container.querySelector("video");
-    expect(video).not.toBeNull();
-    expect(video?.getAttribute("src")).toBe("/streams/s1/stream.ts?quality=1080p60");
-    expect(screen.getByRole("button", { name: /playback mode: native/i })).toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: /playback mode: native/i }));
-    expect(createPlayerMock).toHaveBeenCalledTimes(2);
-    expect(screen.getByRole("button", { name: /playback mode: mpeg-ts/i })).toBeInTheDocument();
   });
 
   it("opens Quick-Switch Channel Strip ordered Quick Play first then Favorites and supports CH+/CH- wrap-around", () => {
@@ -742,7 +775,7 @@ describe("VideoPlayer", () => {
     expect(video.getAttribute("src")).toBe("/streams/s1/stream.ts?quality=1080p60");
 
     fireEvent(video, new Event("error"));
-    expect(await screen.findByText(/native fallback playback failed/i)).toBeInTheDocument();
+    expect(await screen.findByText(/stream playback failed/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /reconnect/i })).toBeInTheDocument();
   });
 
@@ -1592,5 +1625,152 @@ describe("VideoPlayer", () => {
     expect(
       railViewport?.querySelector(".cinema-carousel__track.cinema-channel-strip__track"),
     ).not.toBeNull();
+  });
+
+  it("auto-selects native_hls on iOS Safari UA (even when mseLivePlayback is true), uses 25000ms startup timeout, and releases HLS session on quality change, pagehide, and unmount", () => {
+    vi.useFakeTimers();
+    mockNavigatorCapabilities(IOS_SAFARI_UA, 5);
+    getFeatureListMock.mockReturnValue({ mseLivePlayback: true });
+    mockCanPlayType({ "application/vnd.apple.mpegurl": "maybe" });
+    const sendBeaconMock = vi.fn(() => true);
+    Object.defineProperty(navigator, "sendBeacon", {
+      configurable: true,
+      value: sendBeaconMock,
+    });
+
+    const { container, unmount } = renderPlayer(runningStream, vi.fn(), null, { tvMode: true });
+    expect(createPlayerMock).not.toHaveBeenCalled();
+
+    const video = container.querySelector("video") as HTMLVideoElement;
+    Object.defineProperty(video, "paused", { configurable: true, value: false });
+
+    const initialSrc = video.getAttribute("src") ?? "";
+    const initialMatch = /^\/streams\/s1\/index\.m3u8\?quality=1080p60&client=([^&]+)$/.exec(
+      initialSrc,
+    );
+    expect(initialMatch).not.toBeNull();
+    const clientId1 = initialMatch![1];
+
+    // Startup timeout is 25000ms in native_hls mode (not 20000ms).
+    act(() => {
+      vi.advanceTimersByTime(20000);
+    });
+    expect(screen.queryByText(/reconnecting/i)).not.toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(4999);
+    });
+    expect(screen.queryByText(/reconnecting/i)).not.toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(screen.getByText(/reconnecting \(attempt 1 of 5\)/i)).toBeInTheDocument();
+
+    // Wake OSD (auto-hidden at 5000ms) and switch quality -> releases old HLS session and allocates a new client id.
+    fireEvent.keyDown(window, { key: "ArrowUp", code: "ArrowUp", keyCode: 38 });
+    fireEvent.click(screen.getByRole("button", { name: /quality/i }));
+    fireEvent.keyDown(window, { key: "ArrowRight", code: "ArrowRight", keyCode: 39 });
+    fireEvent.keyDown(window, { key: "Enter", code: "Enter", keyCode: 13 });
+
+    expect(sendBeaconMock).toHaveBeenCalledTimes(1);
+    expect(sendBeaconMock).toHaveBeenNthCalledWith(
+      1,
+      `/streams/s1/hls/release?quality=1080p60&client=${encodeURIComponent(clientId1)}`,
+    );
+
+    const switchedSrc = video.getAttribute("src") ?? "";
+    const switchedMatch = /^\/streams\/s1\/index\.m3u8\?quality=720p60&client=([^&]+)$/.exec(
+      switchedSrc,
+    );
+    expect(switchedMatch).not.toBeNull();
+    const clientId2 = switchedMatch![1];
+    expect(clientId2).not.toBe(clientId1);
+
+    // pagehide releases once; subsequent unmount does not send a duplicate beacon.
+    act(() => {
+      window.dispatchEvent(new Event("pagehide"));
+    });
+    expect(sendBeaconMock).toHaveBeenCalledTimes(2);
+    expect(sendBeaconMock).toHaveBeenNthCalledWith(
+      2,
+      `/streams/s1/hls/release?quality=720p60&client=${encodeURIComponent(clientId2)}`,
+    );
+
+    unmount();
+    expect(sendBeaconMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("releases HLS session on unmount via sendBeacon and falls back to keepalive POST when sendBeacon fails", () => {
+    mockNavigatorCapabilities(IOS_SAFARI_UA, 5);
+    getFeatureListMock.mockReturnValue({ mseLivePlayback: true });
+    mockCanPlayType({ "application/vnd.apple.mpegurl": "maybe" });
+    const sendBeaconMock = vi.fn(() => false);
+    Object.defineProperty(navigator, "sendBeacon", {
+      configurable: true,
+      value: sendBeaconMock,
+    });
+    const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { container, unmount } = renderPlayer();
+    const video = container.querySelector("video") as HTMLVideoElement;
+    const match = /^\/streams\/s1\/index\.m3u8\?quality=1080p60&client=([^&]+)$/.exec(
+      video.getAttribute("src") ?? "",
+    );
+    expect(match).not.toBeNull();
+    const clientId = match![1];
+
+    unmount();
+    const expectedReleaseUrl = `/streams/s1/hls/release?quality=1080p60&client=${encodeURIComponent(clientId)}`;
+    expect(sendBeaconMock).toHaveBeenCalledWith(expectedReleaseUrl);
+    expect(fetchMock).toHaveBeenCalledWith(expectedReleaseUrl, {
+      method: "POST",
+      keepalive: true,
+    });
+  });
+
+  it("auto-selects native_ts on real LG webOS UA with canPlayType('video/mp2t') === 'maybe'", () => {
+    mockNavigatorCapabilities(LG_WEBOS_UA, 0);
+    getFeatureListMock.mockReturnValue({ mseLivePlayback: true });
+    mockCanPlayType({ "video/mp2t": "maybe" });
+    const sendBeaconMock = vi.fn(() => true);
+    Object.defineProperty(navigator, "sendBeacon", {
+      configurable: true,
+      value: sendBeaconMock,
+    });
+
+    const { container, unmount } = renderPlayer();
+    expect(createPlayerMock).not.toHaveBeenCalled();
+
+    const video = container.querySelector("video") as HTMLVideoElement;
+    expect(video.getAttribute("src")).toBe("/streams/s1/stream.ts?quality=1080p60");
+
+    unmount();
+    expect(sendBeaconMock).not.toHaveBeenCalled();
+  });
+
+  it("auto-selects mpegts on desktop UA when mseLivePlayback is true with expected live config", () => {
+    mockNavigatorCapabilities(DESKTOP_CHROME_UA, 0);
+    getFeatureListMock.mockReturnValue({ mseLivePlayback: true });
+    mockCanPlayType({});
+
+    renderPlayer();
+    expect(createPlayerMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "mpegts",
+        isLive: true,
+        url: "/streams/s1/stream.ts?quality=1080p60",
+      }),
+      expect.objectContaining({
+        enableWorker: false,
+        enableStashBuffer: true,
+        stashInitialSize: 384 * 1024,
+        liveBufferLatencyChasing: false,
+        autoCleanupSourceBuffer: true,
+        autoCleanupMaxBackwardDuration: 30,
+        autoCleanupMinBackwardDuration: 15,
+      }),
+    );
   });
 });

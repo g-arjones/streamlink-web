@@ -3,6 +3,9 @@
 import asyncio
 import io
 import json
+import re
+import shutil
+import subprocess
 import threading
 from pathlib import Path
 
@@ -15,6 +18,8 @@ from starlette.requests import ClientDisconnect
 from streamlink_web.config import AppConfig
 from streamlink_web.main import create_app
 from streamlink_web.models import StreamMetadata
+from streamlink_web.pipelines.base import PipelineRegistry
+from streamlink_web.pipelines.direct_ts import DirectMpegTsPipeline
 from streamlink_web.streamlink_client import (
     NoPluginFoundError,
     OpenedStream,
@@ -22,6 +27,12 @@ from streamlink_web.streamlink_client import (
     StreamOfflineError,
     StreamProbeError,
 )
+
+
+def _raw_pipeline_registry() -> PipelineRegistry:
+    registry = PipelineRegistry()
+    registry.register(DirectMpegTsPipeline())
+    return registry
 
 
 class _KeepAliveFakeIO:
@@ -186,6 +197,7 @@ def test_rest_lifecycle_media_headers_quality_query_and_ws_events(tmp_path: Path
         config=AppConfig(data_dir=tmp_path),
         streamlink_client=fake_client,
         static_dir=static_dir,
+        pipelines=_raw_pipeline_registry(),
     )
 
     with TestClient(app) as client:
@@ -303,6 +315,7 @@ async def test_media_semantic_http_status_codes_and_422_metadata_refresh(
         config=AppConfig(data_dir=tmp_path),
         streamlink_client=fake_client,
         static_dir=tmp_path / "empty_static",
+        pipelines=_raw_pipeline_registry(),
     )
 
     with TestClient(app) as client, client.websocket_connect("/ws") as ws:
@@ -370,6 +383,7 @@ async def test_media_semantic_http_status_codes_and_422_metadata_refresh(
         config=AppConfig(data_dir=tmp_path / "timeout_data", probe_timeout_seconds=0.05),
         streamlink_client=timeout_client,
         static_dir=tmp_path / "empty_static",
+        pipelines=_raw_pipeline_registry(),
     )
     async with timeout_app.router.lifespan_context(timeout_app):
         transport = httpx.ASGITransport(app=timeout_app)
@@ -397,6 +411,7 @@ async def test_media_semantic_http_status_codes_and_422_metadata_refresh(
         config=AppConfig(data_dir=tmp_path / "sd_data"),
         streamlink_client=ApiFakeClient(),
         static_dir=tmp_path / "empty_static",
+        pipelines=_raw_pipeline_registry(),
     )
     async with sd_app.router.lifespan_context(sd_app):
         transport = httpx.ASGITransport(app=sd_app)
@@ -418,6 +433,7 @@ async def test_delete_stream_terminates_active_http_viewer(tmp_path: Path) -> No
         config=AppConfig(data_dir=tmp_path),
         streamlink_client=fake_client,
         static_dir=tmp_path / "empty_static",
+        pipelines=_raw_pipeline_registry(),
     )
 
     async with app.router.lifespan_context(app):
@@ -455,6 +471,7 @@ async def test_midstream_upstream_error_closes_http_cleanly_and_resets_viewer_co
         config=AppConfig(data_dir=tmp_path),
         streamlink_client=fake_client,
         static_dir=tmp_path / "empty_static",
+        pipelines=_raw_pipeline_registry(),
     )
 
     async with app.router.lifespan_context(app):
@@ -487,6 +504,7 @@ async def test_media_pre_body_disconnect_still_closes_viewer_and_resets_count(
         config=AppConfig(data_dir=tmp_path),
         streamlink_client=fake_client,
         static_dir=tmp_path / "empty_static",
+        pipelines=_raw_pipeline_registry(),
     )
 
     async with app.router.lifespan_context(app):
@@ -582,6 +600,7 @@ async def test_media_viewer_disconnect_decrements_viewer_count(tmp_path: Path) -
         config=AppConfig(data_dir=tmp_path),
         streamlink_client=fake_client,
         static_dir=tmp_path / "empty_static",
+        pipelines=_raw_pipeline_registry(),
     )
 
     async with app.router.lifespan_context(app):
@@ -647,6 +666,7 @@ async def test_http_disconnect_while_ws_broadcast_yields_still_delivers_viewer_c
         config=AppConfig(data_dir=tmp_path),
         streamlink_client=fake_client,
         static_dir=tmp_path / "empty_static",
+        pipelines=_raw_pipeline_registry(),
     )
 
     async with app.router.lifespan_context(app):
@@ -946,6 +966,7 @@ def test_offline_state_rest_and_ws_lifecycle(tmp_path: Path) -> None:
     app = create_app(
         config=AppConfig(data_dir=tmp_path),
         streamlink_client=fake_client,
+        pipelines=_raw_pipeline_registry(),
     )
 
     with TestClient(app) as client:
@@ -985,3 +1006,402 @@ def test_offline_state_rest_and_ws_lifecycle(tmp_path: Path) -> None:
             listed_after = client.get("/api/streams")
             assert listed_after.status_code == 200
             assert listed_after.json()[0]["is_offline"] is False
+
+
+_HLS_SEG_RE = re.compile(r"^(hls/[a-f0-9]+/seg_\d+\.ts)$", re.MULTILINE)
+
+
+def _require_ffmpeg() -> str:
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        pytest.skip("ffmpeg binary not available on PATH")
+    return ffmpeg
+
+
+def _generate_real_mpegts_sample(ffmpeg: str, duration_seconds: int = 6) -> bytes:
+    result = subprocess.run(
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x90:rate=15",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440",
+            "-t",
+            str(duration_seconds),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "30",
+            "-c:a",
+            "aac",
+            "-f",
+            "mpegts",
+            "pipe:1",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return result.stdout
+
+
+class _BlockingEmptyFakeIO:
+    """Fake TS stream that blocks on read until closed, emitting no bytes."""
+
+    def __init__(self) -> None:
+        self._closed = threading.Event()
+        self.closed = False
+
+    def read(self, size: int = 65536) -> bytes:
+        self._closed.wait(timeout=10.0)
+        return b""
+
+    def close(self) -> None:
+        self.closed = True
+        self._closed.set()
+
+
+class _PayloadFakeClient:
+    """Fake StreamlinkClient serving explicit per-URL byte payloads or BlockingEmptyFakeIO."""
+
+    def __init__(
+        self,
+        *,
+        default_payload: bytes = b"",
+        payload_by_url: dict[str, bytes] | None = None,
+        error_by_url: dict[str, Exception] | None = None,
+        blocking_empty_urls: set[str] | None = None,
+        eof_immediately: bool = False,
+    ) -> None:
+        self._default_payload = default_payload
+        self._payload_by_url = dict(payload_by_url or {})
+        self._error_by_url = dict(error_by_url or {})
+        self._blocking_empty_urls = set(blocking_empty_urls or set())
+        self._eof_immediately = eof_immediately
+        self.open_requests: list[tuple[str, str]] = []
+        self.opened_ios: list[object] = []
+
+    async def probe(self, url: str) -> StreamMetadata:
+        if url in self._error_by_url:
+            raise self._error_by_url[url]
+        return StreamMetadata(
+            plugin="twitch",
+            author="alice",
+            title="HLS Test",
+            available_qualities=["1080p60", "720p", "best"],
+        )
+
+    def open_stream(self, url: str, quality: str) -> OpenedStream:
+        self.open_requests.append((url, quality))
+        if url in self._error_by_url:
+            raise self._error_by_url[url]
+        if url in self._blocking_empty_urls:
+            stream_io: object = _BlockingEmptyFakeIO()
+        else:
+            payload = self._payload_by_url.get(url, self._default_payload)
+            stream_io = (
+                io.BytesIO(payload) if self._eof_immediately else _KeepAliveFakeIO(payload)
+            )
+        self.opened_ios.append(stream_io)
+        return OpenedStream(
+            stream_io,  # type: ignore[arg-type]
+            StreamMetadata(
+                plugin="twitch",
+                author="alice",
+                title="HLS Test",
+                available_qualities=["1080p60", "720p", "best"],
+            ),
+            quality,
+        )
+
+
+def test_hls_playlist_segments_and_release_routes(tmp_path: Path) -> None:
+    ffmpeg = _require_ffmpeg()
+    sample = _generate_real_mpegts_sample(ffmpeg)
+    fake_client = _PayloadFakeClient(default_payload=sample)
+    app = create_app(
+        config=AppConfig(data_dir=tmp_path, ffmpeg_path=ffmpeg),
+        streamlink_client=fake_client,
+        static_dir=tmp_path / "empty_static",
+    )
+
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/streams",
+            json={"name": "HlsLive", "url": "https://twitch.tv/alice", "quality": "1080p60"},
+        )
+        assert created.status_code == 201
+        stream_json = created.json()
+        sid = stream_json["id"]
+        assert stream_json["hls_url"] == f"/streams/{sid}/index.m3u8"
+
+        opt_playlist = client.options(f"/streams/{sid}/index.m3u8")
+        assert opt_playlist.status_code == 204
+        assert opt_playlist.headers["access-control-allow-origin"] == "*"
+
+        opt_release = client.options(f"/streams/{sid}/hls/release")
+        assert opt_release.status_code == 204
+        assert opt_release.headers["access-control-allow-origin"] == "*"
+        assert "POST" in opt_release.headers["access-control-allow-methods"]
+
+        playlist_resp = client.get(f"/streams/{sid}/index.m3u8?quality=best&client=c1")
+        assert playlist_resp.status_code == 200
+        assert playlist_resp.headers["content-type"].startswith("application/vnd.apple.mpegurl")
+        assert playlist_resp.headers["access-control-allow-origin"] == "*"
+        assert playlist_resp.headers["cache-control"] == "no-cache, no-store"
+        assert "#EXT-X-START:" in playlist_resp.text
+
+        listed = client.get("/api/streams").json()
+        assert listed[0]["viewer_count"] == 1
+
+        seg_match = _HLS_SEG_RE.search(playlist_resp.text)
+        assert seg_match is not None
+        seg_rel = seg_match.group(1)
+        session_id = seg_rel.split("/")[1]
+
+        seg_resp = client.get(f"/streams/{sid}/{seg_rel}")
+        assert seg_resp.status_code == 200
+        assert seg_resp.headers["content-type"].startswith("video/mp2t")
+        assert seg_resp.headers["access-control-allow-origin"] == "*"
+        assert seg_resp.content[:1] == b"\x47"
+        assert len(seg_resp.content) % 188 == 0
+
+        range_resp = client.get(
+            f"/streams/{sid}/{seg_rel}",
+            headers={"Range": "bytes=0-187"},
+        )
+        assert range_resp.status_code == 206
+        assert len(range_resp.content) == 188
+        assert range_resp.content[:1] == b"\x47"
+
+        assert client.get(f"/streams/{sid}/hls/{session_id}/..%2Findex.m3u8").status_code == 404
+        assert client.get(f"/streams/{sid}/hls/{session_id}/seg_99999.ts").status_code == 404
+        assert client.get(f"/streams/{sid}/hls/{session_id}/seg_00000.txt").status_code == 404
+
+        release_resp = client.post(f"/streams/{sid}/hls/release?quality=best&client=c1")
+        assert release_resp.status_code == 204
+        assert release_resp.headers["access-control-allow-origin"] == "*"
+
+        listed_after = client.get("/api/streams").json()
+        assert listed_after[0]["viewer_count"] == 0
+        assert len(fake_client.opened_ios) == 1
+        assert fake_client.opened_ios[0].closed is True  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_hls_route_semantic_error_codes(tmp_path: Path) -> None:
+    ffmpeg = _require_ffmpeg()
+    refreshed_meta = StreamMetadata(
+        plugin="twitch",
+        author="alice",
+        title="Fresh",
+        available_qualities=["720p", "best"],
+    )
+    fake_client = _PayloadFakeClient(
+        payload_by_url={"https://example.com/crash": b"not-valid-mpegts-bytes"},
+        error_by_url={
+            "https://example.com/noplugin": NoPluginFoundError("no plugin"),
+            "https://example.com/badvalue": ValueError("bad value"),
+            "https://example.com/offline": StreamOfflineError("offline"),
+            "https://example.com/badquality": QualityNotAvailableError(
+                "4k", ["720p", "best"], metadata=refreshed_meta
+            ),
+            "https://example.com/probeerror": StreamProbeError("upstream probe failed"),
+        },
+        blocking_empty_urls={"https://example.com/hang"},
+        eof_immediately=True,
+    )
+    app = create_app(
+        config=AppConfig(
+            data_dir=tmp_path / "main",
+            ffmpeg_path=ffmpeg,
+            hls_startup_timeout_seconds=0.25,
+        ),
+        streamlink_client=fake_client,
+        static_dir=tmp_path / "empty_static",
+    )
+
+    with TestClient(app) as client:
+        assert client.get("/streams/missing/index.m3u8").status_code == 404
+
+        def _create(url: str, quality: str = "best") -> str:
+            resp = client.post("/api/streams", json={"url": url, "quality": quality})
+            assert resp.status_code == 201
+            return resp.json()["id"]
+
+        noplugin_id = _create("https://example.com/noplugin")
+        badval_id = _create("https://example.com/badvalue")
+        offline_id = _create("https://example.com/offline")
+        badqual_id = _create("https://example.com/badquality", quality="4k")
+        probe_id = _create("https://example.com/probeerror")
+        crash_id = _create("https://example.com/crash")
+        hang_id = _create("https://example.com/hang")
+
+        assert client.get(f"/streams/{noplugin_id}/index.m3u8").status_code == 400
+        assert client.get(f"/streams/{badval_id}/index.m3u8").status_code == 400
+        assert client.get(f"/streams/{offline_id}/index.m3u8").status_code == 410
+        assert client.get(f"/streams/{badqual_id}/index.m3u8").status_code == 422
+        assert client.get(f"/streams/{probe_id}/index.m3u8").status_code == 502
+        # Early ffmpeg crash maps to 502 (not 503)
+        assert client.get(f"/streams/{crash_id}/index.m3u8").status_code == 502
+        # Startup readiness timeout maps to 504
+        assert client.get(f"/streams/{hang_id}/index.m3u8").status_code == 504
+
+    # 503 when ffmpeg binary is missing
+    missing_ffmpeg_app = create_app(
+        config=AppConfig(data_dir=tmp_path / "no_ffmpeg", ffmpeg_path="/nonexistent/ffmpeg"),
+        streamlink_client=_PayloadFakeClient(),
+        static_dir=tmp_path / "empty_static",
+    )
+    with TestClient(missing_ffmpeg_app) as client:
+        sid = client.post("/api/streams", json={"url": "https://twitch.tv/alice"}).json()["id"]
+        assert client.get(f"/streams/{sid}/index.m3u8").status_code == 503
+
+    # 504 when open_stream itself exceeds probe_timeout_seconds
+    slow_open_client = BlockingFakeClient()
+    slow_open_client.open_entered = threading.Event()
+    slow_open_client.open_gate = threading.Event()
+    slow_open_app = create_app(
+        config=AppConfig(
+            data_dir=tmp_path / "slow_open",
+            ffmpeg_path=ffmpeg,
+            probe_timeout_seconds=0.05,
+        ),
+        streamlink_client=slow_open_client,
+        static_dir=tmp_path / "empty_static",
+    )
+    async with slow_open_app.router.lifespan_context(slow_open_app):
+        transport = httpx.ASGITransport(app=slow_open_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as aclient:
+            created = await aclient.post("/api/streams", json={"url": "https://twitch.tv/slow"})
+            resp = await aclient.get(f"/streams/{created.json()['id']}/index.m3u8")
+            assert resp.status_code == 504
+        slow_open_client.open_gate.set()
+
+    # 503 when HlsRemuxManager is shutting down
+    sd_app = create_app(
+        config=AppConfig(data_dir=tmp_path / "sd", ffmpeg_path=ffmpeg),
+        streamlink_client=_PayloadFakeClient(),
+        static_dir=tmp_path / "empty_static",
+    )
+    async with sd_app.router.lifespan_context(sd_app):
+        transport = httpx.ASGITransport(app=sd_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as aclient:
+            created = await aclient.post("/api/streams", json={"url": "https://twitch.tv/sd"})
+            sid = created.json()["id"]
+            await sd_app.state.hls_manager.shutdown()
+            assert (await aclient.get(f"/streams/{sid}/index.m3u8")).status_code == 503
+
+
+def test_hls_session_invalidated_on_delete_and_url_update(tmp_path: Path) -> None:
+    ffmpeg = _require_ffmpeg()
+    sample = _generate_real_mpegts_sample(ffmpeg)
+    fake_client = _PayloadFakeClient(default_payload=sample)
+    app = create_app(
+        config=AppConfig(data_dir=tmp_path, ffmpeg_path=ffmpeg),
+        streamlink_client=fake_client,
+        static_dir=tmp_path / "empty_static",
+    )
+
+    with TestClient(app) as client:
+        # Part 1: DELETE closes active HLS session immediately
+        sid_del = client.post(
+            "/api/streams",
+            json={"name": "DelHls", "url": "https://twitch.tv/del_hls"},
+        ).json()["id"]
+        pl1 = client.get(f"/streams/{sid_del}/index.m3u8?client=c1")
+        assert pl1.status_code == 200
+        seg1 = _HLS_SEG_RE.search(pl1.text)
+        assert seg1 is not None
+        seg1_rel = seg1.group(1)
+        assert client.get(f"/streams/{sid_del}/{seg1_rel}").status_code == 200
+        assert client.delete(f"/api/streams/{sid_del}").status_code == 204
+        assert fake_client.opened_ios[0].closed is True  # type: ignore[attr-defined]
+        assert client.get(f"/streams/{sid_del}/{seg1_rel}").status_code == 404
+        assert client.get(f"/streams/{sid_del}/index.m3u8").status_code == 404
+
+        # Part 2: PATCH with changed url closes active HLS session immediately
+        sid_upd = client.post(
+            "/api/streams",
+            json={"name": "UpdHls", "url": "https://twitch.tv/upd_old"},
+        ).json()["id"]
+        pl2 = client.get(f"/streams/{sid_upd}/index.m3u8?client=c1")
+        assert pl2.status_code == 200
+        seg2 = _HLS_SEG_RE.search(pl2.text)
+        assert seg2 is not None
+        seg2_rel = seg2.group(1)
+        assert client.get(f"/streams/{sid_upd}/{seg2_rel}").status_code == 200
+
+        patch_resp = client.patch(
+            f"/api/streams/{sid_upd}",
+            json={"url": "https://twitch.tv/upd_new"},
+        )
+        assert patch_resp.status_code == 200
+        assert patch_resp.json()["viewer_count"] == 0
+        assert fake_client.opened_ios[1].closed is True  # type: ignore[attr-defined]
+        assert client.get(f"/streams/{sid_upd}/{seg2_rel}").status_code == 404
+
+        pl3 = client.get(f"/streams/{sid_upd}/index.m3u8?client=c1")
+        assert pl3.status_code == 200
+        assert fake_client.open_requests[-1][0] == "https://twitch.tv/upd_new"
+
+
+@pytest.mark.asyncio
+async def test_hls_concurrent_playlist_and_multi_client_release_routes(tmp_path: Path) -> None:
+    ffmpeg = _require_ffmpeg()
+    sample = _generate_real_mpegts_sample(ffmpeg)
+    fake_client = _PayloadFakeClient(default_payload=sample)
+    app = create_app(
+        config=AppConfig(data_dir=tmp_path, ffmpeg_path=ffmpeg),
+        streamlink_client=fake_client,
+        static_dir=tmp_path / "empty_static",
+    )
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            created = await client.post(
+                "/api/streams",
+                json={"name": "MultiClient", "url": "https://twitch.tv/multi"},
+            )
+            assert created.status_code == 201
+            sid = created.json()["id"]
+
+            resp_a, resp_b = await asyncio.gather(
+                client.get(f"/streams/{sid}/index.m3u8?client=a"),
+                client.get(f"/streams/{sid}/index.m3u8?client=b"),
+            )
+            assert resp_a.status_code == 200
+            assert resp_b.status_code == 200
+            assert len(fake_client.open_requests) == 1
+            assert (await client.get("/api/streams")).json()[0]["viewer_count"] == 1
+
+            seg_a = _HLS_SEG_RE.search(resp_a.text)
+            seg_b = _HLS_SEG_RE.search(resp_b.text)
+            assert seg_a is not None and seg_b is not None
+            assert seg_a.group(1).split("/")[1] == seg_b.group(1).split("/")[1]
+            seg_rel = seg_a.group(1)
+
+            # Releasing client=a leaves session alive for client=b
+            rel_a = await client.post(f"/streams/{sid}/hls/release?client=a")
+            assert rel_a.status_code == 204
+            assert fake_client.opened_ios[0].closed is False  # type: ignore[attr-defined]
+            assert (await client.get(f"/streams/{sid}/{seg_rel}")).status_code == 200
+            assert (await client.get("/api/streams")).json()[0]["viewer_count"] == 1
+
+            # Releasing client=b tears down the session immediately
+            rel_b = await client.post(f"/streams/{sid}/hls/release?client=b")
+            assert rel_b.status_code == 204
+            assert fake_client.opened_ios[0].closed is True  # type: ignore[attr-defined]
+            assert (await client.get("/api/streams")).json()[0]["viewer_count"] == 0
+            assert (await client.get(f"/streams/{sid}/{seg_rel}")).status_code == 404

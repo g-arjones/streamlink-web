@@ -6,6 +6,7 @@ import asyncio
 import logging
 import threading
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
@@ -122,18 +123,32 @@ class StreamManager:
         client: StreamlinkClient,
         pipelines: PipelineRegistry,
         ws_manager: ConnectionManager,
+        on_stream_invalidated: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         self._config = config
         self._store = store
         self._client = client
         self._pipelines = pipelines
         self._ws_manager = ws_manager
+        self._on_stream_invalidated = on_stream_invalidated
 
         self._entries: dict[str, _StreamEntry] = {}
         self._persist_lock = asyncio.Lock()
         self._broadcast_lock = asyncio.Lock()
         self._shutting_down = False
         self._closing_tasks: set[asyncio.Task[None]] = set()
+
+    def set_stream_invalidated_hook(
+        self,
+        hook: Callable[[str], Awaitable[None]] | None,
+    ) -> None:
+        """Set or replace the async callback invoked when a stream is deleted or its URL changes."""
+        self._on_stream_invalidated = hook
+
+    def resolve_effective_quality(self, stream_id: str, quality: str | None = None) -> str:
+        """Resolve the effective quality for ``stream_id``, raising ``KeyError`` if missing."""
+        entry = self._require_entry(stream_id)
+        return _normalize_quality(quality, entry.quality)
 
     async def startup(self) -> None:
         """Load persisted favorite streams without probing upstream URLs."""
@@ -309,6 +324,9 @@ class StreamManager:
                     entry.last_metadata = prev_last_metadata
                     raise
 
+            if url_changed and self._on_stream_invalidated is not None:
+                await self._on_stream_invalidated(stream_id)
+
             return await self._broadcast_entry(entry)
 
     async def delete_stream(self, stream_id: str) -> None:
@@ -321,6 +339,9 @@ class StreamManager:
             was_favorite = entry.is_favorite
             self._entries.pop(stream_id, None)
             viewers = list(entry.active_viewers)
+
+            if self._on_stream_invalidated is not None:
+                await self._on_stream_invalidated(stream_id)
 
             if viewers:
                 await asyncio.gather(

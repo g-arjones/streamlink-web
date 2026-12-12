@@ -16,6 +16,7 @@ const existingFavorite: StreamView = {
   is_favorite: true,
   viewer_count: 0,
   stream_url: "/streams/fav-1/stream.ts",
+  hls_url: "/streams/fav-1/index.m3u8",
   player_mode: "mpegts",
   is_offline: false,
   last_metadata: {
@@ -85,10 +86,10 @@ describe("FavoriteModal", () => {
     const urlInput = screen.getByLabelText(/stream url/i);
     const nameInput = screen.getByLabelText(/^name$/i);
     const qualitySelect = screen.getByRole("combobox", { name: /^quality$/i });
-    const pipelineSelect = screen.getByRole("combobox", { name: /^pipeline$/i });
 
     expect(qualitySelect).toHaveValue("best");
-    expect(pipelineSelect).toHaveValue("direct_ts");
+    expect(screen.queryByRole("combobox", { name: /pipeline/i })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/pipeline/i)).not.toBeInTheDocument();
 
     await user.type(urlInput, "https://twitch.tv/first");
     await user.click(screen.getByRole("button", { name: /probe/i }));
@@ -117,7 +118,6 @@ describe("FavoriteModal", () => {
         name: "FirstAuthor",
         url: "https://youtube.com/@second",
         quality: "best",
-        pipeline: "direct_ts",
       }),
     );
     expect(onSaved).toHaveBeenCalledWith(expect.objectContaining({ id: "fav-new" }));
@@ -141,6 +141,11 @@ describe("FavoriteModal", () => {
     expect(screen.getByRole("combobox", { name: /^quality$/i })).toHaveValue("720p60");
 
     await user.click(screen.getByRole("button", { name: /save changes/i }));
+    expect(api.updateStream).toHaveBeenCalledWith("fav-1", {
+      name: "Existing Channel",
+      url: "https://twitch.tv/existing",
+      quality: "720p60",
+    });
     expect(await screen.findByRole("alert")).toHaveTextContent("Save failed");
 
     // Closing restores focus to trigger
@@ -177,7 +182,8 @@ describe("FavoriteModal", () => {
 
     expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
     expect(screen.getByRole("group", { name: /quality/i })).toBeInTheDocument();
-    expect(screen.getByRole("group", { name: /pipeline/i })).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: /pipeline/i })).not.toBeInTheDocument();
+    expect(screen.queryByText(/^pipeline$/i)).not.toBeInTheDocument();
 
     const urlInput = screen.getByLabelText(/stream url/i);
     const nameInput = screen.getByLabelText(/^name$/i);
@@ -203,10 +209,7 @@ describe("FavoriteModal", () => {
     fireEvent.keyDown(window, { key: "Enter", code: "Enter", keyCode: 13 });
     expect(pill1080).toHaveAttribute("aria-pressed", "true");
 
-    // Row 2 (quality) -> Row 3 (pipeline) -> Row 4 (actions)
-    fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
-    expect(screen.getByRole("button", { name: "Direct MPEG-TS" })).toHaveFocus();
-
+    // Row 2 (quality) -> Row 3 (actions)
     fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
     expect(cancelBtn).toHaveFocus();
 
@@ -219,7 +222,6 @@ describe("FavoriteModal", () => {
         name: "Existing Channel",
         url: "https://twitch.tv/existing",
         quality: "1080p60",
-        pipeline: "direct_ts",
       }),
     );
     expect(onClose).toHaveBeenCalledTimes(1);
@@ -291,7 +293,6 @@ describe("FavoriteModal", () => {
 
     const nameInput = screen.getByLabelText(/^name$/i);
     const pill720 = screen.getByRole("button", { name: "720p60" });
-    const directPipelinePill = screen.getByRole("button", { name: "Direct MPEG-TS" });
     const cancelBtn = screen.getByRole("button", { name: "Cancel" });
     const saveBtn = screen.getByRole("button", { name: "Save Changes" });
 
@@ -309,10 +310,6 @@ describe("FavoriteModal", () => {
     fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
     expect(pill720).toHaveFocus();
     expect(scrollSpy.mock.instances).toContain(pill720);
-
-    fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
-    expect(directPipelinePill).toHaveFocus();
-    expect(scrollSpy.mock.instances).toContain(directPipelinePill);
 
     fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
     expect(cancelBtn).toHaveFocus();

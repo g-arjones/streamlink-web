@@ -135,6 +135,7 @@ def test_models_trim_urls_and_compute_stream_view_defaults():
         last_metadata=meta,
     )
     assert view.stream_url == "/streams/abc123/stream.ts"
+    assert view.hls_url == "/streams/abc123/index.m3u8"
 
     health = HealthResponse(lan_urls=["http://192.168.1.10:8000"])
     assert health.status == "ok"
@@ -233,6 +234,38 @@ async def test_state_store_backs_up_corrupt_json_and_recovers(tmp_path):
     assert len(backups) == 1
     assert backups[0].read_text() == "{corrupt json"
     assert not path.exists()
+
+
+def test_config_remux_and_hls_defaults(tmp_path):
+    cfg = load_config(data_dir=tmp_path)
+    assert cfg.ffmpeg_path is None
+    assert cfg.hls_idle_timeout_seconds == 25.0
+    assert cfg.hls_startup_timeout_seconds == 20.0
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    ["hls_idle_timeout_seconds", "hls_startup_timeout_seconds"],
+)
+@pytest.mark.parametrize("bad_value", [0.0, -1.0])
+def test_config_hls_timeouts_reject_non_positive(field_name, bad_value):
+    with pytest.raises(ValidationError):
+        AppConfig(**{field_name: bad_value})
+
+
+def test_stream_view_populates_hls_url():
+    view = StreamView(
+        id="abc123",
+        name="Test",
+        url="https://example.com/live",
+        quality="best",
+        pipeline="direct_ts",
+        is_favorite=True,
+        viewer_count=0,
+        player_mode="mpegts",
+    )
+    assert view.stream_url == "/streams/abc123/stream.ts"
+    assert view.hls_url == "/streams/abc123/index.m3u8"
 
 
 @pytest.mark.asyncio

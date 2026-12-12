@@ -4,7 +4,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { expect, test, type Page, type Request } from "@playwright/test";
+import { expect, test, type Page, type Request, type Response } from "@playwright/test";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const WEBOS_USER_AGENT =
@@ -196,6 +196,7 @@ test("TV-first Cinema Spotlight & Standard Mode: D-pad navigation, live WS sync,
     const dialog = page1.getByRole("dialog");
     await expect(dialog).toBeVisible();
     await expect(dialog.getByRole("checkbox")).toHaveCount(0);
+    await expect(dialog.getByLabel("Pipeline")).toHaveCount(0);
 
     await dialog.getByLabel(/^Stream URL/).fill("https://twitch.tv/e2echan");
     await dialog.getByRole("button", { name: "Probe" }).click();
@@ -246,9 +247,10 @@ test("TV-first Cinema Spotlight & Standard Mode: D-pad navigation, live WS sync,
       waitForVideoPlayback(page2, "Page 2 (720p60)"),
     ]);
 
-    // 4. Verify webOS top-bar safe clearance on player-controls (y > 200).
+    // 4. Verify webOS top-bar safe clearance on player-controls (y > 200) and no manual mode toggle.
     await page2.keyboard.press("ArrowUp");
     await expect(page2.getByTestId("player-controls")).toBeVisible();
+    await expect(page2.getByRole("button", { name: /MPEG-TS|Native/ })).toHaveCount(0);
     const controlsBox = await page2.getByTestId("player-controls").boundingBox();
     expect(controlsBox).not.toBeNull();
     expect(controlsBox!.y).toBeGreaterThan(200);
@@ -495,6 +497,103 @@ test("TV-first Cinema Spotlight & Standard Mode: D-pad navigation, live WS sync,
       "false",
     );
     await expect(page1.getByRole("button", { name: "Add Favorite" })).toBeVisible();
+
+    // 10. Verify desktop & webOS-UA playback via live FfmpegTsRemuxPipeline (/stream.ts)
+    //     and exercise the live on-demand HLS endpoints (/index.m3u8, segment, /hls/release).
+    const streamsRes = await fetch(`${baseUrl}/api/streams`);
+    expect(streamsRes.ok).toBe(true);
+    const persistedStreams = (await streamsRes.json()) as Array<{
+      id: string;
+      name: string;
+      stream_url: string;
+      hls_url: string;
+    }>;
+    const targetStream = persistedStreams.find((s) => s.name === "e2echan");
+    expect(targetStream).toBeDefined();
+    const targetId = targetStream!.id;
+    expect(targetStream!.stream_url).toBe(`/streams/${targetId}/stream.ts`);
+    expect(targetStream!.hls_url).toBe(`/streams/${targetId}/index.m3u8`);
+
+    const page1StreamResponses: number[] = [];
+    const page2StreamResponses: number[] = [];
+    let unexpectedHlsRequests = 0;
+    const onPage1Response = (res: Response) => {
+      if (res.url().includes(`/streams/${targetId}/stream.ts`)) {
+        page1StreamResponses.push(res.status());
+      } else if (res.url().includes(`/streams/${targetId}/index.m3u8`)) {
+        unexpectedHlsRequests += 1;
+      }
+    };
+    const onPage2Response = (res: Response) => {
+      if (res.url().includes(`/streams/${targetId}/stream.ts`)) {
+        page2StreamResponses.push(res.status());
+      } else if (res.url().includes(`/streams/${targetId}/index.m3u8`)) {
+        unexpectedHlsRequests += 1;
+      }
+    };
+    page1.on("response", onPage1Response);
+    page2.on("response", onPage2Response);
+
+    await expect(tvFavCard1).toBeFocused();
+    await Promise.all([
+      stdCard1.getByRole("button", { name: "Watch" }).click(),
+      page2.keyboard.press("Enter"),
+    ]);
+
+    await Promise.all([
+      waitForVideoPlayback(page1, "Page 1 remux TS playback"),
+      waitForVideoPlayback(page2, "Page 2 webOS-UA remux TS playback"),
+    ]);
+
+    page1.off("response", onPage1Response);
+    page2.off("response", onPage2Response);
+
+    expect(page1StreamResponses).toContain(200);
+    expect(page2StreamResponses).toContain(200);
+    expect(unexpectedHlsRequests).toBe(0);
+    await expect.poll(async () => await fetchStreamViewerCount(baseUrl, "e2echan")).toBe(2);
+    await expect.poll(async () => (await fetchE2eStats(baseUrl)).active_processes).toBe(2);
+
+    await page1.keyboard.press("ArrowUp");
+    await page1.getByRole("button", { name: "Home" }).click();
+    await page2.keyboard.press("ArrowUp");
+    await expect(page2.getByTestId("player-controls")).toHaveAttribute("aria-hidden", "false");
+    await page2.keyboard.press("Escape");
+    await page2.keyboard.press("Escape");
+
+    await expect(stdCard1.getByRole("button", { name: "Watch" })).toBeVisible();
+    await expect(page2.getByRole("button", { name: "Watch Now" })).toBeVisible();
+    await expect.poll(async () => await fetchStreamViewerCount(baseUrl, "e2echan")).toBe(0);
+    await expect.poll(async () => (await fetchE2eStats(baseUrl)).active_processes).toBe(0);
+
+    // Exercise live on-demand HLS playlist, MPEG-TS segment, viewer_count, and release cleanup.
+    const hlsPlaylistRes = await fetch(
+      `${baseUrl}/streams/${targetId}/index.m3u8?quality=1080p60&client=e2e-ios`,
+    );
+    expect(hlsPlaylistRes.status).toBe(200);
+    const playlistText = await hlsPlaylistRes.text();
+    expect(playlistText).toContain("#EXT-X-START:");
+    const segmentMatch = playlistText.match(/^(hls\/[^/\s]+\/seg_00000\.ts)$/m);
+    expect(segmentMatch).not.toBeNull();
+    const firstSegmentPath = segmentMatch![1];
+
+    const segRes = await fetch(`${baseUrl}/streams/${targetId}/${firstSegmentPath}`);
+    expect(segRes.status).toBe(200);
+    const segBytes = new Uint8Array(await segRes.arrayBuffer());
+    expect(segBytes.length).toBeGreaterThanOrEqual(188);
+    expect(segBytes[0]).toBe(0x47);
+
+    await expect.poll(async () => await fetchStreamViewerCount(baseUrl, "e2echan")).toBe(1);
+    await expect.poll(async () => (await fetchE2eStats(baseUrl)).active_processes).toBe(1);
+
+    const releaseRes = await fetch(
+      `${baseUrl}/streams/${targetId}/hls/release?quality=1080p60&client=e2e-ios`,
+      { method: "POST" },
+    );
+    expect(releaseRes.status).toBe(204);
+
+    await expect.poll(async () => (await fetchE2eStats(baseUrl)).active_processes).toBe(0);
+    await expect.poll(async () => await fetchStreamViewerCount(baseUrl, "e2echan")).toBe(0);
   } finally {
     await Promise.allSettled([desktopContext.close(), webosContext.close()]);
     if (server !== null) {

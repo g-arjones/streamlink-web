@@ -14,6 +14,7 @@ import {
 import { probeStream } from "../api/client";
 import type { StreamView } from "../api/types";
 import { isTextInputTarget, normalizeRemoteKey } from "../navigation/remoteKeys";
+import { detectBrowserPlaybackEngine, type PlaybackEngine } from "../playback/selectPlayback";
 import { resolvePlatformTheme } from "../theme/platformTheme";
 import { orderChannels } from "./ChannelStrip";
 import { PillSelector } from "./PillSelector";
@@ -21,6 +22,7 @@ import { PlayerOsd, buildOsdButtonOrder } from "./PlayerOsd";
 import {
   ACTIVE_STALL_TIMEOUT_MS,
   HEALTHY_PLAYBACK_RESET_MS,
+  HLS_STARTUP_STALL_TIMEOUT_MS,
   MAX_RECONNECT_ATTEMPTS,
   STARTUP_STALL_TIMEOUT_MS,
   type TerminalPlayerError,
@@ -33,7 +35,6 @@ import {
 } from "./playerRecovery";
 import { buildQualityOptions } from "./streamHelpers";
 
-type PlayerModeOption = "mpegts" | "native";
 type MpegtsPlayer = ReturnType<typeof mpegts.createPlayer>;
 type TerminalFocusRow = "quality" | "actions";
 
@@ -159,9 +160,6 @@ export function VideoPlayer({
     () => initialQuality?.trim() || stream.quality.trim() || "best",
   );
   const [probedQualities, setProbedQualities] = useState<string[] | null>(null);
-  const [mode, setMode] = useState<PlayerModeOption>(
-    stream.player_mode === "native" ? "native" : "mpegts",
-  );
   const [osdVisible, setOsdVisible] = useState(true);
   const [qualityPickerOpen, setQualityPickerOpen] = useState(false);
   const [channelStripOpen, setChannelStripOpen] = useState(false);
@@ -262,10 +260,6 @@ export function VideoPlayer({
   }, [stream.id, initialQuality]);
 
   useEffect(() => {
-    setMode(stream.player_mode === "native" ? "native" : "mpegts");
-  }, [stream.id, stream.player_mode]);
-
-  useEffect(() => {
     setProbedQualities(null);
   }, [stream.id, stream.last_metadata?.probed_at]);
 
@@ -282,7 +276,7 @@ export function VideoPlayer({
 
   useEffect(() => {
     resetRecoveryState();
-  }, [stream.id, stream.stream_url, stream.pipeline, selectedQuality, mode, resetRecoveryState]);
+  }, [stream.id, stream.stream_url, stream.hls_url, selectedQuality, resetRecoveryState]);
 
   // Reset sub-drawers when OSD hides or terminal error takes over.
   useEffect(() => {
@@ -398,7 +392,7 @@ export function VideoPlayer({
     };
   }, []);
 
-  // Playback & recovery engine (MPEG-TS MSE + native fallback + 5-attempt backoff + stall watchdog).
+  // Playback & recovery engine (auto-selected MPEG-TS MSE / native TS / native HLS + 5-attempt backoff + stall watchdog).
   useEffect(() => {
     const video = videoRef.current;
     if (!video) {
@@ -409,10 +403,38 @@ export function VideoPlayer({
     let mpegtsPlayer: MpegtsPlayer | null = null;
     let statsTimer: number | null = null;
     let probingNativeError = false;
+    let hlsReleased = false;
+    let releaseUrl: string | null = null;
     clearReconnectTimer();
     sessionDeadRef.current = false;
 
-    const streamUrl = `${stream.stream_url}${stream.stream_url.includes("?") ? "&" : "?"}quality=${encodeURIComponent(selectedQuality)}`;
+    const engine: PlaybackEngine = detectBrowserPlaybackEngine(
+      video,
+      Boolean(mpegts.getFeatureList?.().mseLivePlayback),
+    );
+    const isMpegtsEngine = engine === "mpegts";
+    const startupStallTimeoutMs =
+      engine === "native_hls" ? HLS_STARTUP_STALL_TIMEOUT_MS : STARTUP_STALL_TIMEOUT_MS;
+    const encodedQuality = encodeURIComponent(selectedQuality);
+    const tsStreamUrl = `${stream.stream_url}${stream.stream_url.includes("?") ? "&" : "?"}quality=${encodedQuality}`;
+
+    const releaseHls = () => {
+      if (hlsReleased || releaseUrl === null) {
+        return;
+      }
+      hlsReleased = true;
+      let sent = false;
+      if (typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function") {
+        try {
+          sent = navigator.sendBeacon(releaseUrl);
+        } catch {
+          sent = false;
+        }
+      }
+      if (!sent && typeof fetch === "function") {
+        void fetch(releaseUrl, { method: "POST", keepalive: true }).catch(() => {});
+      }
+    };
 
     let hasPlayed = false;
     let lastTime = video.currentTime || 0;
@@ -454,6 +476,7 @@ export function VideoPlayer({
         video.removeAttribute("src");
         video.load();
       }
+      releaseHls();
       setNeedsUnmute(false);
       setPlayerError(null);
       setReconnectState(null);
@@ -518,8 +541,6 @@ export function VideoPlayer({
       }
     };
 
-    const canUseMpegts = mode === "mpegts" && Boolean(mpegts.getFeatureList?.().mseLivePlayback);
-
     const handleVolumeChange = () => {
       setIsMuted(video.muted);
       if (typeof video.volume === "number" && Number.isFinite(video.volume)) {
@@ -534,11 +555,8 @@ export function VideoPlayer({
       if (disposed || terminalErrorRef.current !== null) {
         return;
       }
-      if (!canUseMpegts) {
-        const errorMsg =
-          mode === "native"
-            ? "Native playback failed. Try MPEG-TS mode or reconnect."
-            : "Native fallback playback failed. MSE live playback is unavailable in this browser.";
+      if (!isMpegtsEngine) {
+        const errorMsg = "Stream playback failed. Try reloading or switching quality.";
         if (probingNativeError) {
           return;
         }
@@ -716,7 +734,7 @@ export function VideoPlayer({
         return;
       }
       if (!hasPlayed) {
-        if (now - lastProgressAt >= STARTUP_STALL_TIMEOUT_MS) {
+        if (now - lastProgressAt >= startupStallTimeoutMs) {
           scheduleReconnect("Stream startup timed out");
         }
         return;
@@ -766,12 +784,12 @@ export function VideoPlayer({
       }
     };
 
-    if (canUseMpegts) {
+    if (engine === "mpegts") {
       mpegtsPlayer = mpegts.createPlayer(
         {
           type: "mpegts",
           isLive: true,
-          url: streamUrl,
+          url: tsStreamUrl,
         },
         {
           enableWorker: false,
@@ -831,8 +849,18 @@ export function VideoPlayer({
       mpegtsPlayer.load();
       const activePlayer = mpegtsPlayer;
       void startPlayback(() => activePlayer.play());
+    } else if (engine === "native_hls") {
+      const clientId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+      const encodedClientId = encodeURIComponent(clientId);
+      const hlsBase = stream.hls_url || `/streams/${encodeURIComponent(stream.id)}/index.m3u8`;
+      const hlsUrl = `${hlsBase}${hlsBase.includes("?") ? "&" : "?"}quality=${encodedQuality}&client=${encodedClientId}`;
+      releaseUrl = `/streams/${encodeURIComponent(stream.id)}/hls/release?quality=${encodedQuality}&client=${encodedClientId}`;
+      window.addEventListener("pagehide", releaseHls);
+      video.src = hlsUrl;
+      video.load();
+      void startPlayback(() => video.play());
     } else {
-      video.src = streamUrl;
+      video.src = tsStreamUrl;
       video.load();
       void startPlayback(() => video.play());
     }
@@ -856,6 +884,7 @@ export function VideoPlayer({
       video.removeEventListener("ended", handleVideoEnded);
       video.removeEventListener("error", handleVideoError);
       window.removeEventListener("online", handleWindowOnline);
+      window.removeEventListener("pagehide", releaseHls);
 
       if (mpegtsPlayer) {
         destroyMpegtsPlayer(mpegtsPlayer);
@@ -865,13 +894,13 @@ export function VideoPlayer({
         video.removeAttribute("src");
         video.load();
       }
+      releaseHls();
     };
   }, [
     stream.id,
     stream.stream_url,
-    stream.pipeline,
+    stream.hls_url,
     selectedQuality,
-    mode,
     reloadNonce,
     clearReconnectTimer,
     triggerImmediateReconnect,
@@ -964,10 +993,6 @@ export function VideoPlayer({
     [resetRecoveryState, selectedQuality],
   );
 
-  const handleToggleMode = useCallback(() => {
-    setMode((prev) => (prev === "mpegts" ? "native" : "mpegts"));
-  }, []);
-
   const switchToStream = useCallback(
     (targetId: string) => {
       if (!onSwitchStream || targetId === stream.id) {
@@ -1024,9 +1049,6 @@ export function VideoPlayer({
           setChannelStripOpen(false);
           setQualityPickerOpen((open) => !open);
           return;
-        case "mode":
-          handleToggleMode();
-          return;
         case "channels":
           if (canSwitchChannels) {
             setQualityPickerOpen(false);
@@ -1044,7 +1066,6 @@ export function VideoPlayer({
       handleTogglePlayPause,
       handleToggleMute,
       triggerImmediateReconnect,
-      handleToggleMode,
       canSwitchChannels,
       toggleFullscreen,
     ],
@@ -1617,7 +1638,6 @@ export function VideoPlayer({
           stats={stats}
           selectedQuality={selectedQuality}
           qualityOptions={qualityOptions}
-          mode={mode}
           tvMode={tvMode}
           visible={osdVisible}
           isPaused={isPaused}
@@ -1655,7 +1675,6 @@ export function VideoPlayer({
               setOsdFocusIndex(qualityIdx);
             }
           }}
-          onToggleMode={handleToggleMode}
           onToggleChannelStrip={() => {
             if (canSwitchChannels) {
               setQualityPickerOpen(false);

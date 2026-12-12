@@ -6,7 +6,6 @@ import {
   Minimize,
   Pause,
   Play,
-  Radio,
   RotateCw,
   SlidersHorizontal,
   Tv,
@@ -27,7 +26,6 @@ export type OsdButtonId =
   | "mute"
   | "reload"
   | "quality"
-  | "mode"
   | "channels"
   | "fullscreen";
 
@@ -37,7 +35,6 @@ export interface PlayerOsdProps {
   stats: PlaybackStats;
   selectedQuality: string;
   qualityOptions: readonly string[];
-  mode: "mpegts" | "native";
   tvMode: boolean;
   visible: boolean;
   isPaused: boolean;
@@ -60,7 +57,6 @@ export interface PlayerOsdProps {
   onToggleQualityPicker: () => void;
   onSelectQuality: (quality: string) => void;
   onCloseQualityPicker: () => void;
-  onToggleMode: () => void;
   onToggleChannelStrip: () => void;
   onSelectChannel: (streamId: string) => void;
   onCloseChannelStrip: () => void;
@@ -75,7 +71,7 @@ export function buildOsdButtonOrder(
   canSwitchChannels: boolean,
   canFullscreen: boolean,
 ): OsdButtonId[] {
-  const buttons: OsdButtonId[] = ["home", "play_pause", "mute", "reload", "quality", "mode"];
+  const buttons: OsdButtonId[] = ["home", "play_pause", "mute", "reload", "quality"];
   if (canSwitchChannels) {
     buttons.push("channels");
   }
@@ -95,7 +91,6 @@ export function PlayerOsd({
   stats,
   selectedQuality,
   qualityOptions,
-  mode,
   tvMode,
   visible,
   isPaused,
@@ -118,7 +113,6 @@ export function PlayerOsd({
   onToggleQualityPicker,
   onSelectQuality,
   onCloseQualityPicker,
-  onToggleMode,
   onToggleChannelStrip,
   onSelectChannel,
   onCloseChannelStrip,
@@ -385,32 +379,6 @@ export function PlayerOsd({
               >
                 <SlidersHorizontal size={18} aria-hidden="true" />
                 <span>Quality: {selectedQuality}</span>
-              </button>
-
-              <button
-                ref={(el) => {
-                  buttonRefs.current.mode = el;
-                }}
-                type="button"
-                tabIndex={visible ? 0 : -1}
-                aria-label={`Playback mode: ${mode === "mpegts" ? "MPEG-TS" : "Native"}`}
-                className={`cinema-osd-btn cinema-focusable${isButtonFocused("mode") ? " is-focused" : ""}`}
-                onFocus={() => {
-                  onFocusedButtonIndexChange(indexOf("mode"));
-                  onUserActivity();
-                }}
-                onMouseEnter={() => {
-                  onFocusedButtonIndexChange(indexOf("mode"));
-                  onUserActivity();
-                }}
-                onClick={() => {
-                  onFocusedButtonIndexChange(indexOf("mode"));
-                  onUserActivity();
-                  onToggleMode();
-                }}
-              >
-                <Radio size={18} aria-hidden="true" />
-                <span>{mode === "mpegts" ? "MPEG-TS" : "Native"}</span>
               </button>
 
               {canSwitchChannels && (

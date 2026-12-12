@@ -16,6 +16,7 @@ const favWatching: StreamView = {
   is_favorite: true,
   viewer_count: 2,
   stream_url: "/streams/f1/stream.ts",
+  hls_url: "/streams/f1/index.m3u8",
   player_mode: "mpegts",
   is_offline: false,
   last_metadata: {
@@ -38,6 +39,7 @@ const favIdle: StreamView = {
   is_favorite: true,
   viewer_count: 0,
   stream_url: "/streams/f2/stream.ts",
+  hls_url: "/streams/f2/index.m3u8",
   player_mode: "mpegts",
   is_offline: false,
   last_metadata: {
@@ -55,6 +57,8 @@ const quickPlayEntry: StreamView = {
   ...favWatching,
   id: "q1",
   name: "Temp Stream",
+  stream_url: "/streams/q1/stream.ts",
+  hls_url: "/streams/q1/index.m3u8",
   is_favorite: false,
   viewer_count: 0,
 };
@@ -122,7 +126,7 @@ describe("StandardDashboard", () => {
     expect(screen.getByText("Evening Show")).toBeInTheDocument();
     expect(screen.getByText(/2 watching/i)).toBeInTheDocument();
     expect(screen.getAllByText(/0 watching/i)).toHaveLength(2);
-    expect(screen.getAllByText("mpegts").length).toBeGreaterThanOrEqual(2);
+    expect(screen.queryByText("mpegts")).not.toBeInTheDocument();
 
     // No Start/Stop buttons
     expect(screen.queryByRole("button", { name: /^start$/i })).not.toBeInTheDocument();
@@ -310,7 +314,6 @@ describe("StandardDashboard", () => {
         name: "NewsChannel",
         url: "https://youtube.com/@news",
         quality: "best",
-        pipeline: "direct_ts",
       }),
     );
   });

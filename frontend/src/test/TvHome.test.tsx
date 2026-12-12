@@ -17,6 +17,7 @@ const favKick: StreamView = {
   is_favorite: true,
   viewer_count: 1,
   stream_url: "/streams/f1/stream.ts",
+  hls_url: "/streams/f1/index.m3u8",
   player_mode: "mpegts",
   is_offline: false,
   last_metadata: {
@@ -39,6 +40,7 @@ const favTwitch: StreamView = {
   is_favorite: true,
   viewer_count: 3,
   stream_url: "/streams/f2/stream.ts",
+  hls_url: "/streams/f2/index.m3u8",
   player_mode: "mpegts",
   is_offline: false,
   last_metadata: {
@@ -61,6 +63,7 @@ const quickPlayOne: StreamView = {
   is_favorite: false,
   viewer_count: 2,
   stream_url: "/streams/q1/stream.ts",
+  hls_url: "/streams/q1/index.m3u8",
   player_mode: "mpegts",
   is_offline: false,
   last_metadata: {
@@ -83,6 +86,7 @@ const quickPlayTwo: StreamView = {
   is_favorite: false,
   viewer_count: 0,
   stream_url: "/streams/q2/stream.ts",
+  hls_url: "/streams/q2/index.m3u8",
   player_mode: "mpegts",
   is_offline: false,
   last_metadata: {
@@ -570,6 +574,7 @@ describe("TvHome", () => {
       is_favorite: true,
       viewer_count: 0,
       stream_url: "/streams/f-new/stream.ts",
+      hls_url: "/streams/f-new/index.m3u8",
       player_mode: "mpegts",
       is_offline: false,
       last_metadata: {
