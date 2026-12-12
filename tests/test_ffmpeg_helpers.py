@@ -130,27 +130,152 @@ def test_drain_stderr_captures_bounded_tail() -> None:
     assert lines == [f"line-{i}" for i in range(20, 30)]
 
 
-def test_feed_opened_to_stdin_stops_on_stop_event_and_broken_pipe() -> None:
-    pkt = _make_ts_packet(4)
-    reader = _ChunkedReader([pkt + pkt, pkt + pkt])
+def test_feed_opened_to_stdin_stops_on_stop_event_mid_stream() -> None:
+    pkt1 = _make_ts_packet(4)
+    pkt2 = _make_ts_packet(5)
+    pkt3 = _make_ts_packet(6)
+    first_chunk = pkt1 + pkt1  # >=2 packets so MpegTsAligner syncs and emits immediately
+    second_read_entered = threading.Event()
+    allow_second_read = threading.Event()
+    read_calls = 0
+
+    class _GatedReader(io.RawIOBase):
+        def __init__(self) -> None:
+            self.closed_flag = False
+
+        def read(self, size: int = -1) -> bytes:
+            nonlocal read_calls
+            read_calls += 1
+            if read_calls == 1:
+                return first_chunk
+            if read_calls == 2:
+                second_read_entered.set()
+                allow_second_read.wait(timeout=2.0)
+                return pkt2
+            return pkt3
+
+        def close(self) -> None:
+            self.closed_flag = True
+            super().close()
+
+    reader = _GatedReader()
     opened = OpenedStream(
         fd=reader,  # type: ignore[arg-type]
         metadata=StreamMetadata(plugin="test"),
         resolved_quality="best",
     )
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import sys; sys.exit(0)"],
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; "
+                "sys.stdout.buffer.write(sys.stdin.buffer.read()); "
+                "sys.stdout.buffer.flush()"
+            ),
+        ],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
-    proc.wait(timeout=2.0)
 
     stop_event = threading.Event()
-    feed_opened_to_stdin(opened, proc, stop_event, chunk_size=256, label="test")
+    feeder = threading.Thread(
+        target=feed_opened_to_stdin,
+        args=(opened, proc, stop_event),
+        kwargs={"chunk_size": 512, "label": "test"},
+    )
+    feeder.start()
+
+    assert second_read_entered.wait(timeout=2.0)
+    stop_event.set()
+    allow_second_read.set()
+    feeder.join(timeout=2.0)
+    assert not feeder.is_alive()
+
     assert proc.stdin is not None
     assert proc.stdin.closed
     assert reader.closed_flag
+    assert read_calls == 2
 
-    terminate_and_reap_process(proc)
-    assert proc.poll() == 0
+    stdout_data, _ = proc.communicate(timeout=2.0)
+    assert stdout_data == first_chunk
+
+
+def test_feed_opened_to_stdin_stops_cleanly_on_broken_pipe() -> None:
+    pkt1 = _make_ts_packet(7)
+    pkt2 = _make_ts_packet(8)
+    first_chunk = pkt1 + pkt1  # >=2 packets so MpegTsAligner syncs and writes on first read
+    stdin_closed_by_child = threading.Event()
+    read_calls = 0
+
+    class _PipeBreakReader(io.RawIOBase):
+        def __init__(self) -> None:
+            self.closed_flag = False
+
+        def read(self, size: int = -1) -> bytes:
+            nonlocal read_calls
+            read_calls += 1
+            if read_calls == 1:
+                return first_chunk
+            if read_calls == 2:
+                stdin_closed_by_child.wait(timeout=2.0)
+                return pkt2
+            return b""
+
+        def close(self) -> None:
+            self.closed_flag = True
+            super().close()
+
+    reader = _PipeBreakReader()
+    opened = OpenedStream(
+        fd=reader,  # type: ignore[arg-type]
+        metadata=StreamMetadata(plugin="test"),
+        resolved_quality="best",
+    )
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import os, sys, time; "
+                "sys.stdin.buffer.read(188); "
+                "os.close(0); "
+                "sys.stdout.buffer.write(b'closed\\n'); "
+                "sys.stdout.buffer.flush(); "
+                "time.sleep(10)"
+            ),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+    stop_event = threading.Event()
+    errors: list[BaseException] = []
+
+    def _run_feeder() -> None:
+        try:
+            feed_opened_to_stdin(opened, proc, stop_event, chunk_size=512, label="test")
+        except BaseException as exc:  # pragma: no cover - test failure guard
+            errors.append(exc)
+
+    feeder = threading.Thread(target=_run_feeder)
+    feeder.start()
+
+    try:
+        assert proc.stdout is not None
+        assert proc.stdout.readline() == b"closed\n"
+        assert proc.poll() is None  # Child is still alive; write hits BrokenPipeError
+        stdin_closed_by_child.set()
+
+        feeder.join(timeout=2.0)
+        assert not feeder.is_alive()
+        assert errors == []
+        assert read_calls == 2
+        assert proc.stdin is not None
+        assert proc.stdin.closed
+        assert reader.closed_flag
+    finally:
+        stdin_closed_by_child.set()
+        terminate_and_reap_process(proc, terminate_timeout=0.5, kill_timeout=1.0)
