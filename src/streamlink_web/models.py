@@ -78,6 +78,7 @@ class StreamView(BaseModel):
     is_favorite: bool
     viewer_count: int
     stream_url: str = ""
+    hls_url: str = ""
     player_mode: PlayerMode
     is_offline: bool = False
     last_metadata: StreamMetadata | None = None
@@ -86,6 +87,8 @@ class StreamView(BaseModel):
     def _populate_stream_url(self) -> Self:
         if not self.stream_url:
             self.stream_url = f"/streams/{self.id}/stream.ts"
+        if not self.hls_url:
+            self.hls_url = f"/streams/{self.id}/index.m3u8"
         return self
 
 
