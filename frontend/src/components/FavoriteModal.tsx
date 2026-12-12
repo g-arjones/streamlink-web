@@ -9,6 +9,7 @@ import {
   scrollFocusTargetIntoView,
 } from "../navigation/remoteKeys";
 import { useModalBackHistory } from "../navigation/useModalBackHistory";
+import { previewChannel } from "./channelNumbers";
 import { PillSelector } from "./PillSelector";
 import { buildQualityOptions, getErrorMessage, resolveSupportedQuality } from "./streamHelpers";
 
@@ -16,13 +17,14 @@ export interface FavoriteModalProps {
   opened: boolean;
   onClose: () => void;
   stream?: StreamView | null;
+  favorites?: readonly StreamView[];
   onSaved?: (stream: StreamView) => void;
   tvMode?: boolean;
 }
 
-type ModalRow = "url" | "name" | "quality" | "actions";
+type ModalRow = "url" | "name" | "channel" | "quality" | "actions";
 
-const TV_ROW_ORDER: readonly ModalRow[] = ["url", "name", "quality", "actions"];
+const TV_ROW_ORDER: readonly ModalRow[] = ["url", "name", "channel", "quality", "actions"];
 
 function clampIndex(index: number, count: number): number {
   if (count <= 0) {
@@ -57,6 +59,7 @@ export function FavoriteModal({
   opened,
   onClose,
   stream = null,
+  favorites = [],
   onSaved,
   tvMode = false,
 }: FavoriteModalProps) {
@@ -64,6 +67,22 @@ export function FavoriteModal({
   const titleId = useId();
   const urlInputId = useId();
   const nameInputId = useId();
+  const channelInputId = useId();
+  const channelNoteId = useId();
+  const channelInputRef = useRef<HTMLInputElement | null>(null);
+  const [channelDraft, setChannelDraft] = useState<string | null>(null);
+  const currentNumber = stream
+    ? (favorites.find((item) => item.id === stream.id)?.channel_number ?? stream.channel_number)
+    : null;
+  const channel = channelDraft ?? (currentNumber == null ? "" : String(currentNumber));
+  const {
+    suggested,
+    error: channelError,
+    shifted,
+  } = useMemo(
+    () => previewChannel(opened ? favorites : [], stream?.id, channel),
+    [opened, favorites, stream?.id, channel],
+  );
   const qualitySelectId = useId();
 
   const [url, setUrl] = useState("");
@@ -109,6 +128,7 @@ export function FavoriteModal({
 
     setUrl(stream?.url ?? "");
     setName(stream?.name ?? "");
+    setChannelDraft(null);
     setQuality(nextQuality);
     setProbedMetadata(nextMeta);
     setError(null);
@@ -171,6 +191,10 @@ export function FavoriteModal({
       focusElement(nameInputRef.current);
       return;
     }
+    if (activeRow === "channel") {
+      focusElement(channelInputRef.current);
+      return;
+    }
     if (activeRow === "actions") {
       focusElement(actionsCol === 0 ? cancelButtonRef.current : saveButtonRef.current);
     }
@@ -208,6 +232,7 @@ export function FavoriteModal({
   }
 
   async function submitFavorite() {
+    if (channelError || saving) return;
     const trimmedUrl = url.trim();
     if (!trimmedUrl) {
       setError("Stream URL is required");
@@ -217,18 +242,15 @@ export function FavoriteModal({
     setError(null);
     setSaving(true);
     try {
-      const trimmedName = name.trim();
-      const saved = isEdit
-        ? await updateStream(stream.id, {
-            name: trimmedName || null,
-            url: trimmedUrl,
-            quality,
-          })
-        : await createStream({
-            name: trimmedName || null,
-            url: trimmedUrl,
-            quality,
-          });
+      const payload = {
+        name: name.trim() || null,
+        url: trimmedUrl,
+        quality,
+        ...(channelDraft !== null && channel && Number(channel) !== currentNumber
+          ? { channel_number: Number(channel) }
+          : {}),
+      };
+      const saved = isEdit ? await updateStream(stream.id, payload) : await createStream(payload);
       latestRef.current.onSaved?.(saved);
       latestRef.current.onClose();
     } catch (err) {
@@ -451,22 +473,61 @@ export function FavoriteModal({
               </div>
             )}
 
-            <div className="cinema-field">
-              <label htmlFor={nameInputId} className="cinema-field__label">
-                Name
-              </label>
-              <input
-                ref={nameInputRef}
-                id={nameInputId}
-                type="text"
-                placeholder="Auto-detected if left blank"
-                value={name}
-                onChange={(event) => setName(event.currentTarget.value)}
-                onFocus={() => setActiveRow("name")}
-                disabled={saving}
-                className={`cinema-input cinema-focusable${tvMode && activeRow === "name" ? " is-focused" : ""}`}
-              />
+            <div className="cinema-grid-2">
+              <div className="cinema-field">
+                <label htmlFor={nameInputId} className="cinema-field__label">
+                  Name
+                </label>
+                <input
+                  ref={nameInputRef}
+                  id={nameInputId}
+                  type="text"
+                  placeholder="Auto-detected if left blank"
+                  value={name}
+                  onChange={(event) => setName(event.currentTarget.value)}
+                  onFocus={() => setActiveRow("name")}
+                  disabled={saving}
+                  className={`cinema-input cinema-focusable${tvMode && activeRow === "name" ? " is-focused" : ""}`}
+                />
+              </div>
+
+              <div className="cinema-field">
+                <label htmlFor={channelInputId} className="cinema-field__label">
+                  Channel number
+                </label>
+                <input
+                  ref={channelInputRef}
+                  id={channelInputId}
+                  type="text"
+                  inputMode="numeric"
+                  pattern="[1-9][0-9]{0,3}"
+                  value={channel}
+                  placeholder={isEdit ? "1–9999" : `Auto (${suggested})`}
+                  onChange={(event) => setChannelDraft(event.currentTarget.value)}
+                  onFocus={(event) => {
+                    setActiveRow("channel");
+                    event.currentTarget.select();
+                  }}
+                  disabled={saving}
+                  aria-invalid={!!channelError}
+                  aria-describedby={channelError || shifted ? channelNoteId : undefined}
+                  className={`cinema-input cinema-focusable${tvMode && activeRow === "channel" ? " is-focused" : ""}`}
+                />
+              </div>
             </div>
+            {(channelError || shifted > 0) && (
+              <div
+                className={`cinema-alert${channelError ? " cinema-alert--error" : ""}`}
+                id={channelNoteId}
+                role={channelError ? "alert" : "status"}
+              >
+                <AlertCircle size={18} aria-hidden="true" />
+                <span>
+                  {channelError ||
+                    `Channel ${channel} is taken. Saving will move ${shifted} ${shifted === 1 ? "channel" : "channels"} up by one.`}
+                </span>
+              </div>
+            )}
 
             {tvMode ? (
               <div className="cinema-field">
@@ -537,7 +598,7 @@ export function FavoriteModal({
               <button
                 ref={saveButtonRef}
                 type="submit"
-                disabled={saving}
+                disabled={saving || !!channelError}
                 aria-busy={saving}
                 onFocus={() => {
                   setActiveRow("actions");

@@ -18,6 +18,7 @@ const sampleStream: StreamView = {
   url: "https://twitch.tv/alice",
   quality: "1080p60",
   pipeline: "direct_ts",
+  channel_number: 100,
   is_favorite: true,
   viewer_count: 1,
   stream_url: "/streams/s1/stream.ts",

@@ -76,6 +76,7 @@ export function StreamCard({ stream, onWatch, onEdit }: StreamCardProps) {
 
       <div className="std-card__body">
         <div className="std-card__head">
+          {stream.channel_number != null && <strong>CH {stream.channel_number}</strong>}
           <span className="std-platform-badge">{theme.label}</span>
         </div>
 

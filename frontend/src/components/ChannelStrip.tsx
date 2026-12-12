@@ -6,6 +6,7 @@ import {
   scrollFocusTargetIntoView,
 } from "../navigation/remoteKeys";
 import { resolvePlatformTheme } from "../theme/platformTheme";
+import { orderedFavorites } from "./channelNumbers";
 import { CarouselRail } from "./CarouselRail";
 
 export interface ChannelStripProps {
@@ -21,16 +22,7 @@ export interface ChannelStripProps {
  * Orders channels to match TV Home: ephemeral Quick Play streams first, then Favorites.
  */
 export function orderChannels(streams: readonly StreamView[]): StreamView[] {
-  const quickPlay: StreamView[] = [];
-  const favorites: StreamView[] = [];
-  for (const stream of streams) {
-    if (stream.is_favorite) {
-      favorites.push(stream);
-    } else {
-      quickPlay.push(stream);
-    }
-  }
-  return [...quickPlay, ...favorites];
+  return [...streams.filter((s) => !s.is_favorite), ...orderedFavorites(streams)];
 }
 
 function clampIndex(index: number, count: number): number {
@@ -52,23 +44,18 @@ export function ChannelStrip({
   onUserActivity,
 }: ChannelStripProps) {
   const orderedChannels = useMemo(() => orderChannels(streams), [streams]);
-  const [focusedIndex, setFocusedIndex] = useState<number>(() => {
-    const idx = orderedChannels.findIndex((channel) => channel.id === activeStreamId);
-    return idx >= 0 ? idx : 0;
-  });
+  const [focusedId, setFocusedId] = useState(activeStreamId);
   const cardRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const clampedIndex = clampIndex(focusedIndex, orderedChannels.length);
+  const clampedIndex = clampIndex(
+    orderedChannels.findIndex((channel) => channel.id === focusedId),
+    orderedChannels.length,
+  );
 
-  // Re-sync focus index to active stream if the list shrinks or active stream changes while inactive.
   useEffect(() => {
-    setFocusedIndex((prev) => {
-      if (!active) {
-        const idx = orderedChannels.findIndex((channel) => channel.id === activeStreamId);
-        return idx >= 0 ? idx : 0;
-      }
-      return clampIndex(prev, orderedChannels.length);
-    });
-  }, [active, activeStreamId, orderedChannels]);
+    if (!active || !orderedChannels.some((channel) => channel.id === focusedId)) {
+      setFocusedId(activeStreamId);
+    }
+  }, [active, activeStreamId, orderedChannels, focusedId]);
 
   const latestRef = useRef({
     orderedChannels,
@@ -137,14 +124,14 @@ export function ChannelStrip({
       if (action === "left") {
         event.preventDefault();
         markActivity?.();
-        setFocusedIndex(clampIndex(idx - 1, channels.length));
+        setFocusedId(channels[clampIndex(idx - 1, channels.length)]?.id ?? currentId);
         return;
       }
 
       if (action === "right") {
         event.preventDefault();
         markActivity?.();
-        setFocusedIndex(clampIndex(idx + 1, channels.length));
+        setFocusedId(channels[clampIndex(idx + 1, channels.length)]?.id ?? currentId);
         return;
       }
 
@@ -231,11 +218,11 @@ export function ChannelStrip({
               aria-current={isCurrent ? "true" : undefined}
               className={`cinema-channel-card cinema-focusable${isCurrent ? " is-current" : ""}${isFocused ? " is-focused" : ""}`}
               onFocus={() => {
-                setFocusedIndex(index);
+                setFocusedId(channel.id);
                 onUserActivity?.();
               }}
               onMouseEnter={() => {
-                setFocusedIndex(index);
+                setFocusedId(channel.id);
                 onUserActivity?.();
               }}
               onClick={() => {
@@ -248,7 +235,10 @@ export function ChannelStrip({
               }}
             >
               <span className="cinema-channel-card__top">
-                <span className="cinema-channel-card__platform">{theme.label}</span>
+                <span className="cinema-channel-card__platform">
+                  {channel.channel_number != null && `CH ${channel.channel_number} · `}
+                  {theme.label}
+                </span>
                 {isCurrent ? (
                   <span className="cinema-channel-card__badge">● Playing</span>
                 ) : channel.is_offline ? (

@@ -16,6 +16,7 @@ import { useState, type CSSProperties, type JSX } from "react";
 import { deleteStream, updateStream } from "../api/client";
 import type { StreamView } from "../api/types";
 import { resolvePlatformTheme } from "../theme/platformTheme";
+import { orderedFavorites } from "./channelNumbers";
 import { FavoriteModal } from "./FavoriteModal";
 import { ModeToggle } from "./ModeToggle";
 import { QuickPlayBar } from "./QuickPlayBar";
@@ -49,7 +50,7 @@ export function StandardDashboard({
   const [quickPlayBusyId, setQuickPlayBusyId] = useState<string | null>(null);
   const [quickPlayError, setQuickPlayError] = useState<string | null>(null);
 
-  const favorites = streams.filter((stream) => stream.is_favorite);
+  const favorites = orderedFavorites(streams);
   const quickPlayStreams = streams.filter((stream) => !stream.is_favorite);
 
   function openAddModal() {
@@ -256,6 +257,7 @@ export function StandardDashboard({
       </div>
 
       <FavoriteModal
+        favorites={favorites}
         opened={modalOpen}
         onClose={closeModal}
         stream={editingStream}

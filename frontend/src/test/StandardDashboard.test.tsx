@@ -13,6 +13,7 @@ const favWatching: StreamView = {
   url: "https://twitch.tv/one",
   quality: "1080p60",
   pipeline: "direct_ts",
+  channel_number: 100,
   is_favorite: true,
   viewer_count: 2,
   stream_url: "/streams/f1/stream.ts",
@@ -36,6 +37,7 @@ const favIdle: StreamView = {
   url: "https://kick.com/two",
   quality: "720p",
   pipeline: "direct_ts",
+  channel_number: 200,
   is_favorite: true,
   viewer_count: 0,
   stream_url: "/streams/f2/stream.ts",
@@ -59,6 +61,7 @@ const quickPlayEntry: StreamView = {
   name: "Temp Stream",
   stream_url: "/streams/q1/stream.ts",
   hls_url: "/streams/q1/index.m3u8",
+  channel_number: null,
   is_favorite: false,
   viewer_count: 0,
 };
