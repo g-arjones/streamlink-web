@@ -95,6 +95,14 @@ STREAMLINK_WEB_PLUGIN_DIRS='["~/.local/share/streamlink/plugins"]' \
 uv run streamlink-web
 ```
 
+## Channel numbers
+
+Choose **Add Favorite** or **Edit** to assign a number from 1 to 9999. Leave the field blank on creation to get the next number after the highest favorite. If 9999 is taken, automatic assignment uses the first available gap. Quick Play streams receive a number only when saved as favorites.
+
+Numbers can have gaps. Changing 100 to 200 when 200, 201 and 205 are taken moves 200 to 201 and 201 to 202. The shift stops at the first gap, so 205 stays in place. The editor previews how many channels will move and rejects shifts past 9999. Deleting a favorite leaves its number free. Offline channels retain their numbers.
+
+On the first startup after upgrading, existing favorites receive numbers starting at 1 in their saved order. The server persists `channel_number` in `state.json`. Edits update all connected clients without changing the stream being watched.
+
 ## Player & Remote Shortcuts
 
 ### TV Remote & D-Pad
@@ -103,7 +111,9 @@ uv run streamlink-web
 - `Enter` / `OK` / `Select`: Activate the focused control, unmute an autoplay-muted stream, select a quality pill, or switch to the highlighted channel in the Channel Strip
 - `Back` / webOS `461` / `Esc`: Close open Quality pills or the Channel Strip, hide the visible Cinema Player OSD, and return to Home on the next press (or close dialogs/terminal overlays)
 - `MediaPlay` / `MediaPause` / `MediaPlayPause` / `MediaStop`: Transport playback control (`MediaStop` immediately returns to Home)
-- `CH+` / `CH-` (`PageUp` / `PageDown`, webOS `427` / `428`): Zap directly to the previous or next channel with wrap-around
+- `CH+` / `CH-` (`PageUp` / `PageDown`, webOS `427` / `428`): Step forward or backward through the channel strip with wrap-around, skipping gaps
+- In **TV Mode**, enter a favorite’s number on TV Home or during playback. A unique complete number tunes immediately. Press `OK` or wait 1.5 seconds when a longer number is possible. Press `Back` to cancel entry.
+- Press `0` by itself to recall the previously watched stream.
 
 ### Desktop Keyboard
 
