@@ -39,6 +39,7 @@ export function App() {
   const [watchStreamId, setWatchStreamId] = useState<string | null>(() =>
     parseWatchStreamId(window.location.pathname),
   );
+  const [recentIds, setRecentIds] = useState<string[]>([]);
   const [watchQuality, setWatchQuality] = useState<string | null>(() =>
     parseWatchQuality(window.location.search),
   );
@@ -141,6 +142,14 @@ export function App() {
 
   const watchedStream =
     watchStreamId !== null ? (streams.find((stream) => stream.id === watchStreamId) ?? null) : null;
+  useEffect(() => {
+    if (watchStreamId !== null) {
+      setRecentIds((ids) =>
+        [watchStreamId, ...ids.filter((id) => id !== watchStreamId)].slice(0, 2),
+      );
+    }
+  }, [watchStreamId]);
+  const previousId = recentIds.find((id) => id !== watchStreamId);
   const isFallbackView = watchStreamId !== null && watchedStream === null;
 
   useEffect(() => {
@@ -185,6 +194,7 @@ export function App() {
             initialQuality={watchQuality}
             tvMode={tvMode}
             onBack={handleBack}
+            previousId={previousId}
             onSwitchStream={handleSwitchStream}
           />
         ) : (
@@ -230,6 +240,7 @@ export function App() {
           lanUrls={lanUrls}
           tvMode={tvMode}
           onToggleTvMode={toggleTvMode}
+          previousId={previousId}
           onWatch={handleTvWatch}
           onNotify={notify}
         />

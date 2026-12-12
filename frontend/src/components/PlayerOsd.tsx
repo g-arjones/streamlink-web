@@ -175,6 +175,7 @@ export function PlayerOsd({
       >
         <div className="cinema-player__scrim-identity">
           <div className="cinema-player__scrim-head">
+            {stream.channel_number != null && <strong>CH {stream.channel_number}</strong>}
             <span className="cinema-player__platform-badge">{theme.label}</span>
             <h2 className="cinema-player__stream-name">{stream.name}</h2>
           </div>

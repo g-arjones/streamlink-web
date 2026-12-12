@@ -29,6 +29,8 @@ import type { StreamView } from "../api/types";
 import { normalizeRemoteKey, scrollFocusTargetIntoView } from "../navigation/remoteKeys";
 import { useZoneFocus, type ZoneConfig } from "../navigation/useZoneFocus";
 import { resolvePlatformTheme, type PlatformTheme } from "../theme/platformTheme";
+import { ChannelTuner } from "./ChannelTuner";
+import { orderedFavorites } from "./channelNumbers";
 import { CarouselRail } from "./CarouselRail";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { FavoriteModal } from "./FavoriteModal";
@@ -44,6 +46,7 @@ export interface TvHomeProps {
   tvMode: boolean;
   onToggleTvMode: () => void;
   onWatch: (streamId: string) => void;
+  previousId?: string | null;
   onNotify?: (message: string, tone?: "info" | "error" | "success") => void;
 }
 
@@ -208,6 +211,7 @@ const TvFavoriteCard = memo(function TvFavoriteCard({
         <span className="tv-card__name">{stream.name}</span>
       </span>
       <span className="tv-card__footer">
+        {stream.channel_number != null && <strong>CH {stream.channel_number}</strong>}
         <span className={`tv-card__viewers${stream.viewer_count > 0 ? " is-live" : ""}`}>
           <Users size={14} aria-hidden="true" />
           <span>{stream.viewer_count} watching</span>
@@ -228,8 +232,9 @@ export function TvHome({
   onToggleTvMode,
   onWatch,
   onNotify,
+  previousId,
 }: TvHomeProps): JSX.Element {
-  const favorites = useMemo(() => streams.filter((stream) => stream.is_favorite), [streams]);
+  const favorites = useMemo(() => orderedFavorites(streams), [streams]);
   const quickPlayStreams = useMemo(
     () => streams.filter((stream) => !stream.is_favorite),
     [streams],
@@ -951,6 +956,9 @@ export function TvHome({
       className={`tv-home${quickPlayStreams.length > 0 ? " tv-home--has-quickplay" : ""}`}
       data-platform={theme ? theme.key : "empty"}
     >
+      {isZoneFocusEnabled && (
+        <ChannelTuner streams={streams} previousId={previousId} onTune={onWatch} />
+      )}
       <TvSpotlightBackdrop themes={allStreamThemes} activeTheme={theme} />
 
       <header className="tv-topbar">
@@ -1037,6 +1045,9 @@ export function TvHome({
               <span className="tv-platform-badge" style={platformBadgeStyle}>
                 {theme.label}
               </span>
+              {spotlightedStream.channel_number != null && (
+                <span className="tv-hero-pill">CH {spotlightedStream.channel_number}</span>
+              )}
               {!spotlightedStream.is_favorite && (
                 <span className="tv-hero-pill tv-hero-pill--qp">Quick Play</span>
               )}
@@ -1282,6 +1293,7 @@ export function TvHome({
       </section>
 
       <FavoriteModal
+        favorites={favorites}
         opened={activeModalOpen}
         onClose={() => {
           modalModeRef.current = null;

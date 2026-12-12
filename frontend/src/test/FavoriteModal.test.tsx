@@ -9,6 +9,7 @@ vi.mock("../api/client");
 
 const existingFavorite: StreamView = {
   id: "fav-1",
+  channel_number: 100,
   name: "Existing Channel",
   url: "https://twitch.tv/existing",
   quality: "720p60",
@@ -162,6 +163,75 @@ describe("FavoriteModal", () => {
     trigger.remove();
   });
 
+  it("keeps a name edit while accepting the latest channel number from another device", async () => {
+    const user = userEvent.setup();
+    const props = { opened: true, stream: existingFavorite, onClose: vi.fn() };
+    const updated = { ...existingFavorite, channel_number: 101 };
+    vi.mocked(api.updateStream).mockResolvedValue(updated);
+    const { rerender } = render(<FavoriteModal {...props} favorites={[existingFavorite]} />);
+    const name = screen.getByLabelText("Name");
+    await user.clear(name);
+    await user.type(name, "News");
+    rerender(<FavoriteModal {...props} favorites={[updated]} />);
+    expect(screen.getByLabelText("Channel number")).toHaveValue("101");
+    expect(name).toHaveValue("News");
+    await user.click(screen.getByRole("button", { name: "Save Changes" }));
+    const [id, payload] = vi.mocked(api.updateStream).mock.calls[0];
+    expect(id).toBe("fav-1");
+    expect(payload.name).toBe("News");
+    expect(payload).not.toHaveProperty("channel_number");
+  });
+
+  it("suggests the first gap at the limit and keeps an explicit draft when the lineup changes", async () => {
+    const user = userEvent.setup();
+    const props = { opened: true, onClose: vi.fn() };
+    const last = { ...existingFavorite, channel_number: 9999 };
+    const { rerender } = render(<FavoriteModal {...props} favorites={[last]} />);
+    const input = screen.getByLabelText("Channel number");
+    expect(input).toHaveAttribute("placeholder", "Auto (1)");
+    await user.type(screen.getByLabelText("Stream URL"), existingFavorite.url);
+    await user.type(input, "100");
+    rerender(<FavoriteModal {...props} favorites={[last, { ...existingFavorite, id: "other" }]} />);
+    expect(input).toHaveValue("100");
+    expect(screen.getByRole("status")).toHaveTextContent("move 1 channel");
+    vi.mocked(api.createStream).mockResolvedValue(existingFavorite);
+    await user.click(screen.getByRole("button", { name: "Save Favorite" }));
+    expect(vi.mocked(api.createStream).mock.calls[0][0].channel_number).toBe(100);
+  });
+
+  it("validates channel numbers, previews only the occupied run, and submits an integer", async () => {
+    const favorites = [
+      existingFavorite,
+      ...[200, 201, 205, 9999].map((number) => ({
+        ...existingFavorite,
+        id: String(number),
+        channel_number: number,
+      })),
+    ];
+    vi.mocked(api.updateStream).mockResolvedValue(existingFavorite);
+    render(
+      <FavoriteModal opened stream={existingFavorite} favorites={favorites} onClose={vi.fn()} />,
+    );
+    const input = screen.getByLabelText("Channel number");
+    const save = screen.getByRole("button", { name: "Save Changes" });
+    expect(input).toHaveValue("100");
+    for (const value of ["", "0", "01", "-1", "1.5", "3e2", "abc", "10000", "9999"]) {
+      fireEvent.change(input, { target: { value } });
+      expect(save).toBeDisabled();
+      expect(input).toHaveAttribute("aria-invalid", "true");
+    }
+    fireEvent.change(input, { target: { value: "101" } });
+    expect(save).toBeEnabled();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    fireEvent.change(input, { target: { value: "200" } });
+    expect(screen.getByRole("status")).toHaveTextContent("move 2 channels");
+    await userEvent.click(save);
+    expect(api.updateStream).toHaveBeenCalledWith(
+      "fav-1",
+      expect.objectContaining({ channel_number: 200 }),
+    );
+  });
+
   it("renders inline pill selectors in TV Mode and supports ArrowUp/ArrowDown row navigation", async () => {
     const onClose = vi.fn();
     const onSaved = vi.fn();
@@ -198,7 +268,9 @@ describe("FavoriteModal", () => {
     fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
     expect(nameInput).toHaveFocus();
 
-    // Row 1 (name) -> Row 2 (quality pills)
+    // Row 1 (name) -> Channel number -> Quality pills
+    fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
+    expect(screen.getByLabelText("Channel number")).toHaveFocus();
     fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
     expect(pill720).toHaveFocus();
     expect(pill720).toHaveClass("is-focused", "is-selected");
@@ -209,7 +281,7 @@ describe("FavoriteModal", () => {
     fireEvent.keyDown(window, { key: "Enter", code: "Enter", keyCode: 13 });
     expect(pill1080).toHaveAttribute("aria-pressed", "true");
 
-    // Row 2 (quality) -> Row 3 (actions)
+    // Quality -> actions
     fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
     expect(cancelBtn).toHaveFocus();
 
@@ -307,6 +379,8 @@ describe("FavoriteModal", () => {
       inline: "nearest",
     });
 
+    fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
+    expect(screen.getByLabelText("Channel number")).toHaveFocus();
     fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
     expect(pill720).toHaveFocus();
     expect(scrollSpy.mock.instances).toContain(pill720);

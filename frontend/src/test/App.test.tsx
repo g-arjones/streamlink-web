@@ -44,6 +44,7 @@ const runningStream: StreamView = {
   url: "https://twitch.tv/one",
   quality: "1080p60",
   pipeline: "direct_ts",
+  channel_number: 100,
   is_favorite: true,
   viewer_count: 1,
   stream_url: "/streams/s1/stream.ts",
@@ -67,6 +68,7 @@ const secondStream: StreamView = {
   url: "https://kick.com/two",
   quality: "720p",
   pipeline: "direct_ts",
+  channel_number: 200,
   is_favorite: true,
   viewer_count: 0,
   stream_url: "/streams/s2/stream.ts",
@@ -90,6 +92,7 @@ const quickPlayArrivalStream: StreamView = {
   url: "https://twitch.tv/qplive",
   quality: "best",
   pipeline: "direct_ts",
+  channel_number: null,
   is_favorite: false,
   viewer_count: 0,
   stream_url: "/streams/qp1/stream.ts",
@@ -305,6 +308,195 @@ describe("App routing and state wiring", () => {
     expect(screen.getByRole("button", { name: /quality/i })).toHaveTextContent("1080p60");
   });
 
+  it("resolves pending digits against a live lineup without restarting the timer", async () => {
+    vi.useFakeTimers();
+    setUserAgent(WEBOS_UA);
+    const socket = {
+      streams: [runningStream, { ...secondStream, channel_number: 1 }],
+      initialized: true,
+      connected: true,
+      error: null,
+      upsertStream: vi.fn(),
+    };
+    vi.mocked(socketHook.useStreamsSocket).mockReturnValue(socket);
+    const { rerender } = renderApp();
+    await act(async () => {});
+    fireEvent.keyDown(window, { key: "1" });
+    act(() => vi.advanceTimersByTime(1000));
+    vi.mocked(socketHook.useStreamsSocket).mockReturnValue({
+      ...socket,
+      streams: [
+        runningStream,
+        secondStream,
+        { ...secondStream, id: "replacement", channel_number: 1 },
+      ],
+    });
+    rerender(<App />);
+    act(() => vi.advanceTimersByTime(499));
+    expect(window.location.pathname).toBe("/");
+    act(() => vi.advanceTimersByTime(1));
+    expect(window.location.pathname).toBe("/watch/replacement");
+  });
+
+  it("cancels an ambiguous channel when focus moves without a pointer click", async () => {
+    vi.useFakeTimers();
+    setUserAgent(WEBOS_UA);
+    vi.mocked(socketHook.useStreamsSocket).mockReturnValue({
+      streams: [runningStream, { ...secondStream, channel_number: 1 }],
+      initialized: true,
+      connected: true,
+      error: null,
+      upsertStream: vi.fn(),
+    });
+    renderApp();
+    await act(async () => {});
+    const rail = screen.getByRole("region", { name: "Favorites" });
+    const destination = within(rail).getByRole("button", { name: /Channel One/ });
+    expect(within(rail).getByRole("button", { name: /Channel Two/ })).toHaveFocus();
+    fireEvent.keyDown(window, { key: "1" });
+    expect(screen.getByRole("status")).toHaveTextContent("CH 1");
+    fireEvent.mouseEnter(destination);
+    expect(destination).toHaveFocus();
+    act(() => vi.advanceTimersByTime(1500));
+    expect(window.location.pathname).toBe("/");
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
+  it("cancels tuning on blur and keeps numeric entry inside the TV editor", async () => {
+    vi.useFakeTimers();
+    setUserAgent(WEBOS_UA);
+    renderApp();
+    await act(async () => {});
+    fireEvent.keyDown(window, { key: "1" });
+    expect(screen.getByRole("status")).toHaveTextContent("CH 1");
+    fireEvent(window, new Event("blur"));
+    act(() => vi.advanceTimersByTime(1500));
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    const input = screen.getByLabelText("Channel number");
+    for (const key of "100") expect(fireEvent.keyDown(input, { key })).toBe(true);
+    expect(window.location.pathname).toBe("/");
+    expect(screen.getByRole("dialog")).toBeVisible();
+  });
+
+  it("ignores modified digits and tunes four digits without waiting", async () => {
+    vi.useFakeTimers();
+    setUserAgent(WEBOS_UA);
+    vi.mocked(socketHook.useStreamsSocket).mockReturnValue({
+      streams: [{ ...runningStream, channel_number: 9999 }],
+      initialized: true,
+      connected: true,
+      error: null,
+      upsertStream: vi.fn(),
+    });
+    renderApp();
+    await act(async () => {});
+    fireEvent.keyDown(window, { key: "8", ctrlKey: true });
+    fireEvent.keyDown(window, { key: "8", isComposing: true });
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    for (const key of "9999") fireEvent.keyDown(window, { key });
+    expect(window.location.pathname).toBe("/watch/s1");
+  });
+
+  it("uses TV digits, timeout, OK, Back and recall without activating focused controls", async () => {
+    vi.useFakeTimers();
+    setUserAgent(WEBOS_UA);
+    vi.mocked(socketHook.useStreamsSocket).mockReturnValue({
+      streams: [secondStream, runningStream, { ...runningStream, id: "short", channel_number: 1 }],
+      initialized: true,
+      connected: true,
+      error: null,
+      upsertStream: vi.fn(),
+    });
+    renderApp();
+    await act(async () => {});
+    const key = (key: string, keyCode = 0) => fireEvent.keyDown(window, { key, keyCode });
+    key("Unidentified", 49);
+    expect(screen.getByRole("status")).toHaveTextContent("CH 1");
+    key("Unidentified", 461);
+    act(() => vi.advanceTimersByTime(1600));
+    expect(window.location.pathname).toBe("/");
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+
+    key("1");
+    act(() => vi.advanceTimersByTime(1499));
+    expect(window.location.pathname).toBe("/");
+    act(() => vi.advanceTimersByTime(1));
+    expect(window.location.pathname).toBe("/watch/short");
+    key("Unidentified", 98);
+    fireEvent.keyDown(window, { key: "2", repeat: true });
+    fireEvent.keyDown(window, { code: "Numpad0" });
+    key("Unidentified", 48);
+    expect(window.location.pathname).toBe("/watch/s2");
+    key("ArrowDown");
+    key("1");
+    key("Enter");
+    expect(window.location.pathname).toBe("/watch/short");
+    key("0");
+    expect(window.location.pathname).toBe("/watch/s2");
+    key("9");
+    key("0");
+    key("Enter");
+    expect(screen.getByRole("status")).toHaveTextContent("Channel not found");
+    expect(window.location.pathname).toBe("/watch/s2");
+    act(() => vi.advanceTimersByTime(1500));
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
+  it("allows numeric switching, 0 recall, and CH+ after switching to an offline channel", async () => {
+    setUserAgent(WEBOS_UA);
+    vi.mocked(socketHook.useStreamsSocket).mockReturnValue({
+      streams: [runningStream, secondStream],
+      initialized: true,
+      connected: true,
+      error: null,
+      upsertStream: vi.fn(),
+    });
+    renderApp();
+    await act(async () => {});
+
+    const triggerOfflineOnLatestPlayer = () => {
+      const latestPlayer =
+        createPlayerMock.mock.results[createPlayerMock.mock.results.length - 1]?.value;
+      const errorCall = latestPlayer.on.mock.calls.find((call: unknown[]) => call[0] === "error");
+      expect(errorCall).toBeDefined();
+      act(() => {
+        (errorCall[1] as (...args: unknown[]) => void)("NetworkError", "HttpStatusCodeInvalid", {
+          code: 410,
+          msg: "Gone",
+        });
+      });
+    };
+
+    // Tune to CH 100 (online), then switch to CH 200 (offline -> 410)
+    for (const key of "100") fireEvent.keyDown(window, { key });
+    expect(window.location.pathname).toBe("/watch/s1");
+    for (const key of "200") fireEvent.keyDown(window, { key });
+    expect(window.location.pathname).toBe("/watch/s2");
+    triggerOfflineOnLatestPlayer();
+    expect(screen.getByText(/stream is offline/i)).toBeInTheDocument();
+
+    // Press 0 to go back to CH 100
+    fireEvent.keyDown(window, { key: "0" });
+    expect(window.location.pathname).toBe("/watch/s1");
+
+    // Switch back to offline CH 200 and tune to CH 100 by number
+    for (const key of "200") fireEvent.keyDown(window, { key });
+    expect(window.location.pathname).toBe("/watch/s2");
+    triggerOfflineOnLatestPlayer();
+    expect(screen.getByText(/stream is offline/i)).toBeInTheDocument();
+    for (const key of "100") fireEvent.keyDown(window, { key });
+    expect(window.location.pathname).toBe("/watch/s1");
+
+    // Switch back to offline CH 200 and zap away with CH+
+    for (const key of "200") fireEvent.keyDown(window, { key });
+    expect(window.location.pathname).toBe("/watch/s2");
+    triggerOfflineOnLatestPlayer();
+    expect(screen.getByText(/stream is offline/i)).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Unidentified", code: "", keyCode: 427 });
+    expect(window.location.pathname).toBe("/watch/s1");
+  });
+
   it("switches channels inside VideoPlayer via replaceState so Back returns to home", async () => {
     const user = userEvent.setup();
     vi.mocked(socketHook.useStreamsSocket).mockReturnValue({
@@ -434,6 +626,7 @@ describe("App routing and state wiring", () => {
       url: "https://twitch.tv/qprace",
       quality: "best",
       pipeline: "direct_ts",
+      channel_number: null,
       is_favorite: false,
       viewer_count: 0,
       stream_url: "/streams/qp-race/stream.ts",

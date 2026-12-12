@@ -602,3 +602,74 @@ test("TV-first Cinema Spotlight & Standard Mode: D-pad navigation, live WS sync,
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test("numeric TV tuning and live channel edits preserve playback and focus", async ({
+  browser,
+}) => {
+  const dataDir = mkdtempSync(join(tmpdir(), "streamlink-web-channels-"));
+  const server = await startE2eServer(await getFreePort(), dataDir);
+  const desktop = await browser.newPage();
+  const tv = await browser.newPage({
+    userAgent: WEBOS_USER_AGENT.replace("68.0.3440.106", "79.0.3945.130"),
+    viewport: { width: 1280, height: 720 },
+  });
+  try {
+    const { baseUrl } = server;
+    for (const [name, channel_number] of [
+      ["Alpha", 100],
+      ["Beta", 200],
+      ["Gamma", 201],
+    ] as const) {
+      const response = await desktop.request.post(baseUrl + "/api/streams", {
+        data: { name, channel_number, url: "https://twitch.tv/" + name.toLowerCase() },
+      });
+      expect(response.ok()).toBe(true);
+    }
+    await Promise.all([desktop.goto(baseUrl), tv.goto(baseUrl)]);
+    const rail = tv.getByRole("region", { name: "Favorites" });
+    const alpha = rail.getByRole("button", { name: /Alpha/ });
+    await expect(alpha).toBeFocused();
+    const edit = async (name: string, number: string) => {
+      await desktop.getByRole("button", { name: "Edit " + name }).click();
+      await desktop.getByLabel("Channel number").fill(number);
+    };
+    await edit("Alpha", "300");
+    await desktop.getByRole("button", { name: "Save Changes" }).click();
+    await expect(rail.getByRole("button").first()).toContainText("Beta");
+    await expect(alpha).toBeFocused();
+
+    await edit("Alpha", "200");
+    await expect(desktop.getByText(/move 2 channels/)).toBeVisible();
+    await desktop.getByRole("button", { name: "Save Changes" }).click();
+    await expect(alpha).toContainText("CH 200");
+    await expect(rail.getByRole("button", { name: /Gamma/ })).toContainText("CH 202");
+    await expect(alpha).toBeFocused();
+
+    await tv.keyboard.press("2");
+    await expect(tv.getByRole("status")).toContainText("CH 2");
+    await tv.keyboard.press("0");
+    await tv.keyboard.press("1");
+    const osd = tv.locator(".cinema-player__scrim-head");
+    await expect(osd).toContainText("Beta");
+    await waitForVideoPlayback(tv, "Numeric channel 201");
+    const first = await fetchE2eStats(baseUrl);
+    await tv.keyboard.press("ArrowDown");
+    const strip = tv.getByRole("region", { name: "Quick-Switch Channels" });
+    const beta = strip.getByRole("button", { name: /Beta/ });
+    await expect(beta).toBeFocused();
+    await edit("Beta", "101");
+    await desktop.getByRole("button", { name: "Save Changes" }).click();
+    await expect(osd).toContainText("CH 101");
+    await expect(beta).toBeFocused();
+    await expect(strip.getByRole("button").first()).toContainText("Beta");
+    expect((await fetchE2eStats(baseUrl)).open_count).toBe(first.open_count);
+    await tv.keyboard.press("PageUp");
+    await expect(osd).toContainText("Alpha");
+    await tv.keyboard.press("0");
+    await expect(osd).toContainText("Beta");
+  } finally {
+    await Promise.all([desktop.close(), tv.close()]);
+    await server.stop();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});

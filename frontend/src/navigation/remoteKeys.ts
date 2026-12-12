@@ -299,3 +299,14 @@ export function scrollFocusTargetIntoView(element: HTMLElement | null): void {
     element.scrollIntoView();
   }
 }
+
+/** TV browsers sometimes supply only a legacy keyCode. */
+export function remoteDigit(event: Pick<KeyboardEvent, "key" | "code" | "keyCode">): string | null {
+  if (/^[0-9]$/.test(event.key)) return event.key;
+  const match = /^(?:Digit|Numpad)([0-9])$/.exec(event.code);
+  if (match) return match[1];
+  for (const base of [48, 96]) {
+    if (event.keyCode >= base && event.keyCode <= base + 9) return String(event.keyCode - base);
+  }
+  return null;
+}

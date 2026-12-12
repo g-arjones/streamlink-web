@@ -11,6 +11,7 @@ export interface StreamMetadata {
 }
 
 export interface StreamView {
+  channel_number: number | null;
   id: string;
   name: string;
   url: string;
@@ -26,6 +27,7 @@ export interface StreamView {
 }
 
 export interface CreateStreamRequest {
+  channel_number?: number;
   name?: string | null;
   url: string;
   quality?: string;
@@ -33,6 +35,7 @@ export interface CreateStreamRequest {
 }
 
 export interface UpdateStreamRequest {
+  channel_number?: number;
   name?: string | null;
   url?: string | null;
   quality?: string | null;

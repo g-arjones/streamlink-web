@@ -314,7 +314,7 @@
 
 .cinema-grid-2 {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   grid-gap: 14px;
 }
 
@@ -557,4 +557,39 @@
 .cinema-carousel__arrow:hover {
   background-color: rgba(24, 32, 48, 0.96);
   border-color: rgba(255, 255, 255, 0.42);
+}
+
+/* Keep the TV clock and player header visible while entering a channel. */
+.cinema-tuner {
+  position: fixed;
+  top: 112px;
+  right: 48px;
+  z-index: 45;
+  pointer-events: none;
+  padding: 14px 22px;
+  min-width: 190px;
+  max-width: 42%;
+  border-radius: var(--radius-md, 12px);
+  border: 1px solid var(--border-strong, rgba(255, 255, 255, 0.24));
+  background-color: var(--bg-surface-strong, rgba(14, 18, 28, 0.96));
+  text-align: right;
+  font-size: 18px;
+}
+
+.cinema-player .cinema-tuner {
+  top: 148px;
+}
+
+.cinema-tuner strong {
+  display: block;
+  font-size: 36px;
+  color: var(--qp-accent, #38bdf8);
+}
+
+.cinema-tuner span {
+  display: block;
+  margin-top: 4px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
