@@ -7,12 +7,11 @@ import {
   MAX_RECONNECT_ATTEMPTS,
   MAX_RECONNECT_DELAY_MS,
   STARTUP_STALL_TIMEOUT_MS,
-  classifyMpegtsError,
+  classifyPlaybackHttpStatus,
   classifyNativeProbeError,
   classifyNativeProbeQuality,
   computeReconnectDelayMs,
   findNextBufferedRangeStart,
-  formatMpegtsError,
 } from "../components/playerRecovery";
 
 function makeTimeRanges(ranges: Array<[number, number]>): TimeRanges {
@@ -33,7 +32,7 @@ describe("playerRecovery", () => {
     expect(MAX_RECONNECT_DELAY_MS).toBe(15000);
     expect(MAX_RECONNECT_ATTEMPTS).toBe(5);
     expect(HEALTHY_PLAYBACK_RESET_MS).toBe(10000);
-    expect(STARTUP_STALL_TIMEOUT_MS).toBe(20000);
+    expect(STARTUP_STALL_TIMEOUT_MS).toBe(25000);
     expect(ACTIVE_STALL_TIMEOUT_MS).toBe(10000);
 
     expect(computeReconnectDelayMs(-1)).toBe(1000);
@@ -87,80 +86,13 @@ describe("playerRecovery", () => {
     ).toBeNull();
   });
 
-  it("formats mpegts.js errors with fallback when details are absent", () => {
-    expect(
-      formatMpegtsError("NetworkError", "NetworkUnrecoverableEarlyEof", {
-        msg: "Fetch stream meet Early-EOF",
-      }),
-    ).toBe("NetworkError — NetworkUnrecoverableEarlyEof — Fetch stream meet Early-EOF");
-
-    expect(formatMpegtsError("MediaError", "MediaMSEError", null)).toBe(
-      "MediaError — MediaMSEError",
-    );
-
-    expect(formatMpegtsError(null, undefined, {})).toBe("Playback error");
-  });
-
-  it("classifies mpegts HTTP status codes into terminal errors vs retryable null", () => {
-    expect(
-      classifyMpegtsError(
-        "NetworkError",
-        "HttpStatusCodeInvalid",
-        { code: 410, msg: "Gone" },
-        "1080p60",
-      ),
-    ).toMatchObject({ kind: "offline" });
-
-    const qualityErr = classifyMpegtsError(
-      "NetworkError",
-      "HttpStatusCodeInvalid",
-      { code: 422, msg: "Unprocessable Content" },
-      "1080p60",
-    );
-    expect(qualityErr).toMatchObject({ kind: "quality_unavailable" });
-    expect(qualityErr?.message).toContain("1080p60");
-
-    expect(
-      classifyMpegtsError(
-        "NetworkError",
-        "HttpStatusCodeInvalid",
-        { code: 400, msg: "Bad Request" },
-        "best",
-      ),
-    ).toMatchObject({ kind: "unsupported" });
-
-    expect(
-      classifyMpegtsError(
-        "NetworkError",
-        "HttpStatusCodeInvalid",
-        { code: 404, msg: "Not Found" },
-        "best",
-      ),
-    ).toMatchObject({ kind: "not_found" });
-
-    for (const retryableCode of [502, 503, 504, -1, 0]) {
-      expect(
-        classifyMpegtsError(
-          "NetworkError",
-          "HttpStatusCodeInvalid",
-          { code: retryableCode, msg: "Transient" },
-          "1080p60",
-        ),
-      ).toBeNull();
-    }
-
-    expect(
-      classifyMpegtsError(
-        "NetworkError",
-        "NetworkUnrecoverableEarlyEof",
-        { msg: "Early EOF" },
-        "1080p60",
-      ),
-    ).toBeNull();
-    expect(classifyMpegtsError("MediaError", "MediaMSEError", { code: 410 }, "1080p60")).toBeNull();
-    expect(
-      classifyMpegtsError("NetworkError", "HttpStatusCodeInvalid", null, "1080p60"),
-    ).toBeNull();
+  it("classifies playlist status codes without treating transient failures as terminal", () => {
+    expect(classifyPlaybackHttpStatus(410, "best")?.kind).toBe("offline");
+    expect(classifyPlaybackHttpStatus(400, "best")?.kind).toBe("unsupported");
+    expect(classifyPlaybackHttpStatus(404, "best")?.kind).toBe("not_found");
+    expect(classifyPlaybackHttpStatus(422, "1080p60")?.message).toContain("1080p60");
+    for (const code of [502, 503, 504, 0, undefined])
+      expect(classifyPlaybackHttpStatus(code, "best")).toBeNull();
   });
 
   it("classifies native probe ApiError responses and network failures", () => {

@@ -12,13 +12,10 @@ from streamlink_web.config import AppConfig
 from streamlink_web.manager import StreamManager
 from streamlink_web.models import (
     CreateStreamRequest,
-    PlayerMode,
     QuickPlayRequest,
     StreamMetadata,
     UpdateStreamRequest,
 )
-from streamlink_web.pipelines.base import PipelineRegistry, create_default_registry
-from streamlink_web.pipelines.direct_ts import DirectMpegTsPipeline
 from streamlink_web.store import StateStore
 from streamlink_web.streamlink_client import (
     OpenedStream,
@@ -192,7 +189,7 @@ async def test_startup_loads_favorites_without_probing_and_persists_crud(tmp_pat
     client = FakeClient()
     ws = RecordingWs()
 
-    mgr = StreamManager(cfg, store, client, create_default_registry(), ws)
+    mgr = StreamManager(cfg, store, client, ws)
     await mgr.startup()
     assert client.probe_calls == []
     assert client.open_calls == 0
@@ -203,8 +200,7 @@ async def test_startup_loads_favorites_without_probing_and_persists_crud(tmp_pat
     assert created.name == "twitch.tv"
     assert created.is_favorite is True
     assert created.viewer_count == 0
-    assert created.stream_url == f"/streams/{created.id}/stream.ts"
-    assert created.player_mode == "mpegts"
+    assert created.hls_url == f"/streams/{created.id}/index.m3u8"
     assert client.probe_calls == []
     assert client.open_calls == 0
     assert ws.events[-1]["type"] == "stream_updated"
@@ -219,7 +215,7 @@ async def test_startup_loads_favorites_without_probing_and_persists_crud(tmp_pat
     await mgr.shutdown()
     client2 = FakeClient(offline_urls={"https://twitch.tv/live1"})
     ws2 = RecordingWs()
-    mgr2 = StreamManager(cfg, store, client2, create_default_registry(), ws2)
+    mgr2 = StreamManager(cfg, store, client2, ws2)
     await mgr2.startup()
     assert client2.probe_calls == []
     assert client2.open_calls == 0
@@ -270,7 +266,7 @@ async def test_quick_play_is_ephemeral_skips_probe_and_promotes_or_deletes(tmp_p
     store = StateStore(tmp_path / "state.json")
     client = FakeClient()
     ws = RecordingWs()
-    mgr = StreamManager(cfg, store, client, create_default_registry(), ws)
+    mgr = StreamManager(cfg, store, client, ws)
     await mgr.startup()
 
     qp = await mgr.quick_play(QuickPlayRequest(url="https://twitch.tv/temp"))
@@ -302,9 +298,7 @@ async def test_quick_play_is_ephemeral_skips_probe_and_promotes_or_deletes(tmp_p
     # Delete second quick-play entry and verify stream_deleted broadcast
     await mgr.delete_stream(qp_named.id)
     assert mgr.get_stream(qp_named.id) is None
-    assert any(
-        e == {"type": "stream_deleted", "stream_id": qp_named.id} for e in ws.events
-    )
+    assert any(e == {"type": "stream_deleted", "stream_id": qp_named.id} for e in ws.events)
     assert [s.id for s in (await store.load()).streams] == [qp.id]
     await mgr.shutdown()
 
@@ -317,7 +311,7 @@ async def test_open_viewer_stream_tracks_concurrent_different_qualities_and_refr
     store = StateStore(tmp_path / "state.json")
     client = FakeClient(author="streamer_one", title="Championship", blocking_io=True)
     ws = RecordingWs()
-    mgr = StreamManager(cfg, store, client, create_default_registry(), ws)
+    mgr = StreamManager(cfg, store, client, ws)
     await mgr.startup()
 
     fav = await mgr.create_favorite(
@@ -328,7 +322,6 @@ async def test_open_viewer_stream_tracks_concurrent_different_qualities_and_refr
     v_default = await mgr.open_viewer_stream(fav.id)
     assert client.open_requests[-1] == ("https://twitch.tv/main", "best")
     assert v_default.opened.resolved_quality == "best"
-    assert v_default.pipeline.name == "direct_ts"
     await v_default.aclose()
     assert mgr.get_stream(fav.id).viewer_count == 0
 
@@ -414,7 +407,7 @@ async def test_open_viewer_stream_updates_metadata_on_quality_not_available(tmp_
     client = FakeClient()
     client.open_error = QualityNotAvailableError("4k", ["720p", "best"], metadata=refreshed_meta)
     ws = RecordingWs()
-    mgr = StreamManager(cfg, store, client, create_default_registry(), ws)
+    mgr = StreamManager(cfg, store, client, ws)
     await mgr.startup()
 
     fav = await mgr.create_favorite(
@@ -450,7 +443,6 @@ async def test_open_viewer_stream_timeout_and_cancel_close_late_opened_stream(tm
         cfg_timeout,
         StateStore(tmp_path / "t" / "state.json"),
         client_timeout,
-        create_default_registry(),
         RecordingWs(),
     )
     await mgr_timeout.startup()
@@ -479,7 +471,6 @@ async def test_open_viewer_stream_timeout_and_cancel_close_late_opened_stream(tm
         cfg_cancel,
         StateStore(tmp_path / "c" / "state.json"),
         client_cancel,
-        create_default_registry(),
         RecordingWs(),
     )
     await mgr_cancel.startup()
@@ -513,7 +504,6 @@ async def test_open_viewer_stream_closes_opened_if_deleted_or_shutdown_mid_open(
         cfg,
         StateStore(tmp_path / "state_del.json"),
         client_del,
-        create_default_registry(),
         RecordingWs(),
     )
     await mgr_del.startup()
@@ -541,7 +531,6 @@ async def test_open_viewer_stream_closes_opened_if_deleted_or_shutdown_mid_open(
         cfg,
         StateStore(tmp_path / "state_sd.json"),
         client_sd,
-        create_default_registry(),
         RecordingWs(),
     )
     await mgr_sd.startup()
@@ -565,18 +554,11 @@ async def test_open_viewer_stream_closes_opened_if_deleted_or_shutdown_mid_open(
 async def test_update_stream_does_not_disconnect_active_viewers_while_delete_and_shutdown_do(
     tmp_path,
 ) -> None:
-    class AltPipeline(DirectMpegTsPipeline):
-        name = "alt_ts"
-        player_mode: PlayerMode = "native"
-
-    registry: PipelineRegistry = create_default_registry()
-    registry.register(AltPipeline())
-
     cfg = AppConfig(data_dir=tmp_path)
     store = StateStore(tmp_path / "state.json")
     client = FakeClient(blocking_io=True)
     ws = RecordingWs()
-    mgr = StreamManager(cfg, store, client, registry, ws)
+    mgr = StreamManager(cfg, store, client, ws)
     await mgr.startup()
 
     s1 = await mgr.create_favorite(
@@ -590,20 +572,17 @@ async def test_update_stream_does_not_disconnect_active_viewers_while_delete_and
     v2 = await mgr.open_viewer_stream(s2.id)
     assert mgr.get_stream(s1.id).last_metadata is not None
 
-    # Updating name, quality, pipeline, and url leaves active viewer v1 open
+    # Updating name, quality, and url leaves active viewer v1 open
     updated = await mgr.update_stream(
         s1.id,
         UpdateStreamRequest(
             name="Renamed",
             quality="720p",
-            pipeline="alt_ts",
             url="https://twitch.tv/one_new",
         ),
     )
     assert updated.name == "Renamed"
     assert updated.quality == "720p"
-    assert updated.pipeline == "alt_ts"
-    assert updated.player_mode == "native"
     assert updated.viewer_count == 1
     assert updated.last_metadata is None  # cleared because url changed
     assert not v1.stop_event.is_set()
@@ -658,7 +637,7 @@ async def test_create_favorite_rolls_back_on_persist_failure_and_serializes_dele
     store = FailingStore(tmp_path / "state.json")
     client = FakeClient(blocking_io=True)
     ws = GatedWs()
-    mgr = StreamManager(cfg, store, client, create_default_registry(), ws)
+    mgr = StreamManager(cfg, store, client, ws)
     await mgr.startup()
 
     # A reconnect during a failed write must see the last committed snapshot.
@@ -755,7 +734,7 @@ async def test_concurrent_favorite_persistence_does_not_lose_updates(tmp_path) -
     cfg = AppConfig(data_dir=tmp_path)
     store = StateStore(tmp_path / "state.json")
     client = FakeClient()
-    mgr = StreamManager(cfg, store, client, create_default_registry(), RecordingWs())
+    mgr = StreamManager(cfg, store, client, RecordingWs())
     await mgr.startup()
 
     created = await asyncio.gather(
@@ -793,23 +772,13 @@ async def test_open_viewer_stream_validation_url_race_and_lock_cancel_cleanup(tm
     cfg = AppConfig(data_dir=tmp_path, probe_timeout_seconds=5.0)
     store = StateStore(tmp_path / "state.json")
     client = GatedProbeAndOpenClient()
-    mgr = StreamManager(cfg, store, client, create_default_registry(), RecordingWs())
+    mgr = StreamManager(cfg, store, client, RecordingWs())
     await mgr.startup()
 
-    # Unknown stream / unknown pipeline validation
+    # Unknown stream validation
     with pytest.raises(KeyError):
         await mgr.open_viewer_stream("missing-id")
-    with pytest.raises(ValueError, match="Unknown pipeline"):
-        await mgr.create_favorite(
-            CreateStreamRequest(url="https://twitch.tv/badpipe", pipeline="missing_pipe")
-        )
-
-    fav = await mgr.create_favorite(
-        CreateStreamRequest(name="Race", url="https://twitch.tv/old")
-    )
-    with pytest.raises(ValueError, match="Unknown pipeline"):
-        await mgr.update_stream(fav.id, UpdateStreamRequest(pipeline="missing_pipe"))
-
+    fav = await mgr.create_favorite(CreateStreamRequest(name="Race", url="https://twitch.tv/old"))
     # Changing URL while open_stream() is in flight must not overwrite cleared last_metadata
     client.open_entered = threading.Event()
     client.open_gate = threading.Event()
@@ -855,7 +824,7 @@ async def test_offline_state_persists_across_restart_and_clears_on_playback_prob
     store = StateStore(tmp_path / "state.json")
     client = FakeClient(offline_urls={url})
     ws = RecordingWs()
-    mgr = StreamManager(cfg, store, client, create_default_registry(), ws)
+    mgr = StreamManager(cfg, store, client, ws)
     await mgr.startup()
 
     fav = await mgr.create_favorite(CreateStreamRequest(name="Offline Fav", url=url))
@@ -881,7 +850,7 @@ async def test_offline_state_persists_across_restart_and_clears_on_playback_prob
 
     # Restart StreamManager against the same state.json -> is_offline stays True
     ws2 = RecordingWs()
-    mgr2 = StreamManager(cfg, store, client, create_default_registry(), ws2)
+    mgr2 = StreamManager(cfg, store, client, ws2)
     await mgr2.startup()
     reloaded = mgr2.get_stream(fav.id)
     assert reloaded is not None
@@ -963,9 +932,7 @@ async def test_legacy_state_without_is_offline_loads_as_false(tmp_path) -> None:
         encoding="utf-8",
     )
     cfg = AppConfig(data_dir=tmp_path)
-    mgr = StreamManager(
-        cfg, StateStore(state_path), FakeClient(), create_default_registry(), RecordingWs()
-    )
+    mgr = StreamManager(cfg, StateStore(state_path), FakeClient(), RecordingWs())
     await mgr.startup()
 
     loaded = mgr.get_stream("legacy1")
@@ -981,7 +948,7 @@ async def test_stale_open_offline_error_does_not_mark_updated_url_offline(tmp_pa
     cfg = AppConfig(data_dir=tmp_path, probe_timeout_seconds=5.0)
     store = StateStore(tmp_path / "state.json")
     client = FakeClient(offline_urls={old_url})
-    mgr = StreamManager(cfg, store, client, create_default_registry(), RecordingWs())
+    mgr = StreamManager(cfg, store, client, RecordingWs())
     await mgr.startup()
 
     fav = await mgr.create_favorite(CreateStreamRequest(name="Race", url=old_url))
@@ -1011,9 +978,7 @@ async def test_channel_migration_gaps_promotion_and_restart(tmp_path) -> None:
         json.dumps({"streams": [{"id": key, "name": key, "url": url} for key in ("z", "a", "p")]})
     )
     store = StateStore(path)
-    mgr = StreamManager(
-        AppConfig(data_dir=tmp_path), store, FakeClient(), create_default_registry(), RecordingWs()
-    )
+    mgr = StreamManager(AppConfig(data_dir=tmp_path), store, FakeClient(), RecordingWs())
     await mgr.startup()
     assert [(s.id, s.channel_number) for s in (await store.load()).streams] == [
         ("z", 1),
@@ -1048,9 +1013,7 @@ async def test_channel_migration_gaps_promotion_and_restart(tmp_path) -> None:
 async def test_concurrent_channel_changes_and_save_failure(tmp_path, monkeypatch) -> None:
     store = StateStore(tmp_path / "state.json")
     ws = RecordingWs()
-    mgr = StreamManager(
-        AppConfig(data_dir=tmp_path), store, FakeClient(), create_default_registry(), ws
-    )
+    mgr = StreamManager(AppConfig(data_dir=tmp_path), store, FakeClient(), ws)
     await mgr.startup()
     original_save = store.save
 
@@ -1104,9 +1067,7 @@ async def test_channel_migration_reserves_explicit_numbers_before_filling_gaps(t
     rows[3].update(channel_number=3, is_offline=True)
     path.write_text(json.dumps({"streams": rows}))
     store = StateStore(path)
-    mgr = StreamManager(
-        AppConfig(data_dir=tmp_path), store, FakeClient(), create_default_registry(), RecordingWs()
-    )
+    mgr = StreamManager(AppConfig(data_dir=tmp_path), store, FakeClient(), RecordingWs())
     await mgr.startup()
     saved = {s.id: s for s in (await store.load()).streams}
     assert [saved[row["id"]].channel_number for row in rows] == [2, 1, 4, 3]
@@ -1121,9 +1082,7 @@ async def test_channel_migration_reserves_explicit_numbers_before_filling_gaps(t
 async def test_colliding_channel_create_publishes_only_after_save(tmp_path, monkeypatch) -> None:
     store = StateStore(tmp_path / "state.json")
     ws = RecordingWs()
-    mgr = StreamManager(
-        AppConfig(data_dir=tmp_path), store, FakeClient(), create_default_registry(), ws
-    )
+    mgr = StreamManager(AppConfig(data_dir=tmp_path), store, FakeClient(), ws)
     await mgr.startup()
     for n in (200, 201):
         await mgr.create_favorite(
@@ -1151,9 +1110,7 @@ async def test_colliding_channel_create_publishes_only_after_save(tmp_path, monk
 async def test_failed_channel_delete_keeps_the_last_committed_snapshot(tmp_path, monkeypatch):
     store = StateStore(tmp_path / "state.json")
     ws = RecordingWs()
-    mgr = StreamManager(
-        AppConfig(data_dir=tmp_path), store, FakeClient(), create_default_registry(), ws
-    )
+    mgr = StreamManager(AppConfig(data_dir=tmp_path), store, FakeClient(), ws)
     await mgr.startup()
     stream = await mgr.create_favorite(CreateStreamRequest(url="https://twitch.tv/news"))
     before = list(ws.events)

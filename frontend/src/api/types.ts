@@ -1,5 +1,3 @@
-export type PlayerMode = "mpegts" | "native" | "hls";
-
 export interface StreamMetadata {
   plugin: string;
   id: string | null;
@@ -16,13 +14,10 @@ export interface StreamView {
   name: string;
   url: string;
   quality: string;
-  pipeline: string;
   is_favorite: boolean;
   viewer_count: number;
-  stream_url: string;
   hls_url: string;
-  hls_live_sync_seconds?: number | null;
-  player_mode: PlayerMode;
+  hls_live_sync_seconds: number;
   is_offline: boolean;
   last_metadata: StreamMetadata | null;
 }
@@ -32,7 +27,6 @@ export interface CreateStreamRequest {
   name?: string | null;
   url: string;
   quality?: string;
-  pipeline?: string;
 }
 
 export interface UpdateStreamRequest {
@@ -40,7 +34,6 @@ export interface UpdateStreamRequest {
   name?: string | null;
   url?: string | null;
   quality?: string | null;
-  pipeline?: string | null;
   is_favorite?: boolean | null;
 }
 

@@ -26,7 +26,6 @@ def test_load_config_creates_default_file_and_applies_env_override(tmp_path, mon
     assert isinstance(cfg, AppConfig)
     assert (tmp_path / "config.json").exists()
     assert cfg.port == 8000
-    assert cfg.default_pipeline == "direct_ts"
     assert cfg.hls_live_sync_seconds == 6
 
     (tmp_path / "config.json").write_text(json.dumps({"port": 9000, "default_quality": "720p"}))
@@ -114,7 +113,6 @@ def test_models_trim_urls_and_compute_stream_view_defaults():
     assert req.url == "https://twitch.tv/chan"
     assert req.name is None
     assert req.quality == "best"
-    assert req.pipeline == "direct_ts"
 
     upd = UpdateStreamRequest(quality="720p")
     assert upd.url is None
@@ -131,13 +129,10 @@ def test_models_trim_urls_and_compute_stream_view_defaults():
         name="chan",
         url="https://twitch.tv/chan",
         quality="best",
-        pipeline="direct_ts",
         is_favorite=True,
         viewer_count=1,
-        player_mode="mpegts",
         last_metadata=meta,
     )
-    assert view.stream_url == "/streams/abc123/stream.ts"
     assert view.hls_url == "/streams/abc123/index.m3u8"
 
     health = HealthResponse(lan_urls=["http://192.168.1.10:8000"])
@@ -262,12 +257,9 @@ def test_stream_view_populates_hls_url():
         name="Test",
         url="https://example.com/live",
         quality="best",
-        pipeline="direct_ts",
         is_favorite=True,
         viewer_count=0,
-        player_mode="mpegts",
     )
-    assert view.stream_url == "/streams/abc123/stream.ts"
     assert view.hls_url == "/streams/abc123/index.m3u8"
 
 

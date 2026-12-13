@@ -167,10 +167,6 @@ export function PlayerOsd({
   if (stats.bufferedSeconds !== null) {
     statsItems.push(`buf ${stats.bufferedSeconds.toFixed(1)}s`);
   }
-  if (stats.speedKbps !== null) {
-    statsItems.push(`${stats.speedKbps} KB/s`);
-  }
-
   const indexOf = (id: OsdButtonId): number => buttonOrder.indexOf(id);
   const isButtonFocused = (id: OsdButtonId): boolean =>
     mainRowFocusActive && buttonOrder[clampedIndex] === id;

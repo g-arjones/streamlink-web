@@ -13,13 +13,10 @@ import httpx
 import pytest
 import uvicorn
 from fastapi.testclient import TestClient
-from starlette.requests import ClientDisconnect
 
 from streamlink_web.config import AppConfig
 from streamlink_web.main import create_app
 from streamlink_web.models import StreamMetadata
-from streamlink_web.pipelines.base import PipelineRegistry
-from streamlink_web.pipelines.direct_ts import DirectMpegTsPipeline
 from streamlink_web.streamlink_client import (
     NoPluginFoundError,
     OpenedStream,
@@ -27,12 +24,6 @@ from streamlink_web.streamlink_client import (
     StreamOfflineError,
     StreamProbeError,
 )
-
-
-def _raw_pipeline_registry() -> PipelineRegistry:
-    registry = PipelineRegistry()
-    registry.register(DirectMpegTsPipeline())
-    return registry
 
 
 class _KeepAliveFakeIO:
@@ -192,12 +183,13 @@ def test_rest_lifecycle_media_headers_quality_query_and_ws_events(tmp_path: Path
     static_dir.mkdir()
     (static_dir / "index.html").write_text("<html>SPA</html>", encoding="utf-8")
 
-    fake_client = ApiFakeClient()
+    fake_client = _PayloadFakeClient(
+        default_payload=_generate_real_mpegts_sample(_require_ffmpeg())
+    )
     app = create_app(
         config=AppConfig(data_dir=tmp_path),
         streamlink_client=fake_client,
         static_dir=static_dir,
-        pipelines=_raw_pipeline_registry(),
     )
 
     with TestClient(app) as client:
@@ -249,39 +241,19 @@ def test_rest_lifecycle_media_headers_quality_query_and_ws_events(tmp_path: Path
             assert client.post(f"/api/streams/{sid}/start").status_code == 405
             assert client.post(f"/api/streams/{sid}/stop").status_code == 405
 
-            # Stream directly without starting, overriding quality via query parameter
-            with client.stream("GET", f"/streams/{sid}/stream.ts?quality=720p") as media:
+            for quality in ("720p", "1080p60"):
+                query = "?client=test"
+                if quality == "720p":
+                    query += "&quality=720p"
+                media = client.get(f"/streams/{sid}/index.m3u8{query}")
                 assert media.status_code == 200
-                assert media.headers["content-type"].startswith("video/mp2t")
-                assert media.headers["access-control-allow-origin"] == "*"
-                assert media.headers["cache-control"] == "no-cache, no-store"
                 assert media.headers["x-content-type-options"] == "nosniff"
-                first_chunk = next(media.iter_bytes())
-                assert first_chunk[0] == 0x47
-                assert len(first_chunk) % 188 == 0
-
-                ev_watching = ws.receive_json()
-                assert ev_watching["type"] == "stream_updated"
-                assert ev_watching["stream"]["id"] == sid
-                assert ev_watching["stream"]["viewer_count"] == 1
-                assert ev_watching["stream"]["last_metadata"]["author"] == "alice"
-
-            assert fake_client.open_requests == [("https://twitch.tv/alice", "720p")]
-
-            ev_closed = ws.receive_json()
-            assert ev_closed["type"] == "stream_updated"
-            assert ev_closed["stream"]["id"] == sid
-            assert ev_closed["stream"]["viewer_count"] == 0
-
-            # Omitting quality query falls back to stream's configured default ("1080p60")
-            with client.stream("GET", f"/streams/{sid}/stream.ts") as media_default:
-                assert media_default.status_code == 200
-                assert next(media_default.iter_bytes())[0] == 0x47
-                ev_watching2 = ws.receive_json()
-                assert ev_watching2["stream"]["viewer_count"] == 1
-            assert fake_client.open_requests[-1] == ("https://twitch.tv/alice", "1080p60")
-            ev_closed2 = ws.receive_json()
-            assert ev_closed2["stream"]["viewer_count"] == 0
+                assert fake_client.open_requests[-1] == ("https://twitch.tv/alice", quality)
+                watching = ws.receive_json()["stream"]
+                assert watching["viewer_count"] == 1
+                assert watching["last_metadata"]["author"] == "alice"
+                assert client.post(f"/streams/{sid}/hls/release{query}").status_code == 204
+                assert ws.receive_json()["stream"]["viewer_count"] == 0
 
             assert client.delete(f"/api/streams/{sid}").status_code == 204
             ev_deleted = ws.receive_json()
@@ -315,14 +287,13 @@ async def test_media_semantic_http_status_codes_and_422_metadata_refresh(
         config=AppConfig(data_dir=tmp_path),
         streamlink_client=fake_client,
         static_dir=tmp_path / "empty_static",
-        pipelines=_raw_pipeline_registry(),
     )
 
     with TestClient(app) as client, client.websocket_connect("/ws") as ws:
         assert ws.receive_json() == {"type": "snapshot", "streams": []}
 
         # Unknown stream -> 404
-        assert client.get("/streams/missing-id/stream.ts").status_code == 404
+        assert client.get("/streams/missing-id/index.m3u8").status_code == 404
 
         async def _create_and_consume(url: str, *, quality: str = "best") -> str:
             resp = client.post("/api/streams", json={"url": url, "quality": quality})
@@ -335,24 +306,22 @@ async def test_media_semantic_http_status_codes_and_422_metadata_refresh(
         no_plugin_id = await _create_and_consume("https://example.com/noplugin")
         bad_value_id = await _create_and_consume("https://example.com/badvalue")
         offline_id = await _create_and_consume("https://example.com/offline")
-        bad_quality_id = await _create_and_consume(
-            "https://example.com/badquality", quality="4k"
-        )
+        bad_quality_id = await _create_and_consume("https://example.com/badquality", quality="4k")
         probe_err_id = await _create_and_consume("https://example.com/probeerror")
 
         # 400 for NoPluginFoundError and ValueError
-        assert client.get(f"/streams/{no_plugin_id}/stream.ts").status_code == 400
-        assert client.get(f"/streams/{bad_value_id}/stream.ts").status_code == 400
+        assert client.get(f"/streams/{no_plugin_id}/index.m3u8").status_code == 400
+        assert client.get(f"/streams/{bad_value_id}/index.m3u8").status_code == 400
 
         # 410 for StreamOfflineError + offline state persisted & broadcast over WS
-        assert client.get(f"/streams/{offline_id}/stream.ts").status_code == 410
+        assert client.get(f"/streams/{offline_id}/index.m3u8").status_code == 410
         ev_offline = ws.receive_json()
         assert ev_offline["type"] == "stream_updated"
         assert ev_offline["stream"]["id"] == offline_id
         assert ev_offline["stream"]["is_offline"] is True
 
         # 422 for QualityNotAvailableError + refreshed metadata persisted & broadcast over WS
-        r_422 = client.get(f"/streams/{bad_quality_id}/stream.ts")
+        r_422 = client.get(f"/streams/{bad_quality_id}/index.m3u8")
         assert r_422.status_code == 422
         assert "4k" in r_422.json()["detail"]
 
@@ -373,7 +342,7 @@ async def test_media_semantic_http_status_codes_and_422_metadata_refresh(
         ]
 
         # 502 for StreamProbeError
-        assert client.get(f"/streams/{probe_err_id}/stream.ts").status_code == 502
+        assert client.get(f"/streams/{probe_err_id}/index.m3u8").status_code == 502
 
     # 504 for TimeoutError (open timeout) and closes late OpenedStream
     timeout_client = BlockingFakeClient()
@@ -383,7 +352,6 @@ async def test_media_semantic_http_status_codes_and_422_metadata_refresh(
         config=AppConfig(data_dir=tmp_path / "timeout_data", probe_timeout_seconds=0.05),
         streamlink_client=timeout_client,
         static_dir=tmp_path / "empty_static",
-        pipelines=_raw_pipeline_registry(),
     )
     async with timeout_app.router.lifespan_context(timeout_app):
         transport = httpx.ASGITransport(app=timeout_app)
@@ -392,7 +360,7 @@ async def test_media_semantic_http_status_codes_and_422_metadata_refresh(
             assert created.status_code == 201
             slow_id = created.json()["id"]
 
-            r_504 = await aclient.get(f"/streams/{slow_id}/stream.ts")
+            r_504 = await aclient.get(f"/streams/{slow_id}/index.m3u8")
             assert r_504.status_code == 504
 
             timeout_client.open_gate.set()
@@ -401,9 +369,7 @@ async def test_media_semantic_http_status_codes_and_422_metadata_refresh(
                     break
                 await asyncio.sleep(0.01)
             assert len(timeout_client.opened_ios) == 1
-            assert await asyncio.to_thread(
-                timeout_client.opened_ios[0].closed_event.wait, 1.0
-            )
+            assert await asyncio.to_thread(timeout_client.opened_ios[0].closed_event.wait, 1.0)
             assert timeout_client.opened_ios[0].closed is True
 
     # 503 when manager is shutting down (RuntimeError)
@@ -411,7 +377,6 @@ async def test_media_semantic_http_status_codes_and_422_metadata_refresh(
         config=AppConfig(data_dir=tmp_path / "sd_data"),
         streamlink_client=ApiFakeClient(),
         static_dir=tmp_path / "empty_static",
-        pipelines=_raw_pipeline_registry(),
     )
     async with sd_app.router.lifespan_context(sd_app):
         transport = httpx.ASGITransport(app=sd_app)
@@ -420,355 +385,8 @@ async def test_media_semantic_http_status_codes_and_422_metadata_refresh(
             assert created.status_code == 201
             sd_id = created.json()["id"]
             await sd_app.state.manager.shutdown()
-            r_503 = await aclient.get(f"/streams/{sd_id}/stream.ts")
+            r_503 = await aclient.get(f"/streams/{sd_id}/index.m3u8")
             assert r_503.status_code == 503
-
-
-@pytest.mark.asyncio
-async def test_delete_stream_terminates_active_http_viewer(tmp_path: Path) -> None:
-    loop = asyncio.get_running_loop()
-    second_read_reached = asyncio.Event()
-    fake_client = BlockingFakeClient(loop, second_read_reached)
-    app = create_app(
-        config=AppConfig(data_dir=tmp_path),
-        streamlink_client=fake_client,
-        static_dir=tmp_path / "empty_static",
-        pipelines=_raw_pipeline_registry(),
-    )
-
-    async with app.router.lifespan_context(app):
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            create_resp = await client.post(
-                "/api/streams",
-                json={"name": "Bob", "url": "https://twitch.tv/bob", "quality": "best"},
-            )
-            assert create_resp.status_code == 201
-            sid = create_resp.json()["id"]
-
-            stream_task = asyncio.create_task(client.get(f"/streams/{sid}/stream.ts"))
-            await asyncio.wait_for(second_read_reached.wait(), timeout=2.0)
-
-            del_resp = await client.delete(f"/api/streams/{sid}")
-            assert del_resp.status_code == 204
-
-            media_resp = await asyncio.wait_for(stream_task, timeout=2.0)
-            assert media_resp.status_code == 200
-            assert media_resp.content[0] == 0x47
-            assert len(media_resp.content) % 188 == 0
-            assert len(fake_client.opened_ios) == 1
-            assert fake_client.opened_ios[0].closed is True
-            assert fake_client.opened_ios[0].timed_out is False
-            assert (await client.get(f"/streams/{sid}/stream.ts")).status_code == 404
-
-
-@pytest.mark.asyncio
-async def test_midstream_upstream_error_closes_http_cleanly_and_resets_viewer_count(
-    tmp_path: Path,
-) -> None:
-    fake_client = BlockingFakeClient(read_error=OSError("upstream read reset"))
-    app = create_app(
-        config=AppConfig(data_dir=tmp_path),
-        streamlink_client=fake_client,
-        static_dir=tmp_path / "empty_static",
-        pipelines=_raw_pipeline_registry(),
-    )
-
-    async with app.router.lifespan_context(app):
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            created = await client.post(
-                "/api/streams",
-                json={"name": "ErrStream", "url": "https://twitch.tv/err"},
-            )
-            assert created.status_code == 201
-            sid = created.json()["id"]
-
-            media_resp = await client.get(f"/streams/{sid}/stream.ts")
-            assert media_resp.status_code == 200
-            assert media_resp.content[0] == 0x47
-            assert len(media_resp.content) % 188 == 0
-
-            assert len(fake_client.opened_ios) == 1
-            assert fake_client.opened_ios[0].closed is True
-            streams_after = (await client.get("/api/streams")).json()
-            assert streams_after[0]["viewer_count"] == 0
-
-
-@pytest.mark.asyncio
-async def test_media_pre_body_disconnect_still_closes_viewer_and_resets_count(
-    tmp_path: Path,
-) -> None:
-    fake_client = BlockingFakeClient()
-    app = create_app(
-        config=AppConfig(data_dir=tmp_path),
-        streamlink_client=fake_client,
-        static_dir=tmp_path / "empty_static",
-        pipelines=_raw_pipeline_registry(),
-    )
-
-    async with app.router.lifespan_context(app):
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            created = await client.post(
-                "/api/streams",
-                json={"name": "PreDisconnect", "url": "https://twitch.tv/pre"},
-            )
-            assert created.status_code == 201
-            sid = created.json()["id"]
-
-            def _make_scope(spec_version: str = "2.0") -> dict[str, object]:
-                return {
-                    "type": "http",
-                    "asgi": {"version": "3.0", "spec_version": spec_version},
-                    "http_version": "1.1",
-                    "method": "GET",
-                    "scheme": "http",
-                    "path": f"/streams/{sid}/stream.ts",
-                    "raw_path": f"/streams/{sid}/stream.ts".encode(),
-                    "query_string": b"",
-                    "headers": [],
-                    "server": ("test", 80),
-                    "client": ("127.0.0.1", 12345),
-                }
-
-            # Case 1a: send raises ClientDisconnect on http.response.start before body starts
-            async def receive_never() -> dict[str, object]:
-                await asyncio.Event().wait()
-                return {"type": "http.disconnect"}
-
-            async def send_raises_disconnect(message: dict[str, object]) -> None:
-                if message.get("type") == "http.response.start":
-                    raise ClientDisconnect()
-
-            with pytest.raises(ClientDisconnect):
-                await app(_make_scope("2.0"), receive_never, send_raises_disconnect)
-
-            assert len(fake_client.opened_ios) == 1
-            assert fake_client.opened_ios[0].closed is True
-            assert fake_client.opened_ios[0].reads == 0
-            assert (await client.get("/api/streams")).json()[0]["viewer_count"] == 0
-
-            # Case 1b: send raises OSError on http.response.start under ASGI spec_version 2.4
-            async def send_raises_oserror(message: dict[str, object]) -> None:
-                if message.get("type") == "http.response.start":
-                    raise OSError("broken pipe")
-
-            with pytest.raises(ClientDisconnect):
-                await app(_make_scope("2.4"), receive_never, send_raises_oserror)
-
-            assert len(fake_client.opened_ios) == 2
-            assert fake_client.opened_ios[1].closed is True
-            assert fake_client.opened_ios[1].reads == 0
-            assert (await client.get("/api/streams")).json()[0]["viewer_count"] == 0
-
-            # Case 2: request.is_disconnected() returns True immediately after open_viewer_stream
-            fake_client.open_entered = threading.Event()
-            fake_client.open_gate = threading.Event()
-            disconnect_now = asyncio.Event()
-            sent_messages: list[dict[str, object]] = []
-
-            async def receive_after_open() -> dict[str, object]:
-                await disconnect_now.wait()
-                return {"type": "http.disconnect"}
-
-            async def send_capture(message: dict[str, object]) -> None:
-                sent_messages.append(message)
-
-            asgi_task = asyncio.create_task(
-                app(_make_scope("2.0"), receive_after_open, send_capture)
-            )
-            assert await asyncio.to_thread(fake_client.open_entered.wait, 1.0) is True
-            disconnect_now.set()
-            fake_client.open_gate.set()
-
-            await asyncio.wait_for(asgi_task, timeout=2.0)
-            assert sent_messages[0]["type"] == "http.response.start"
-            assert sent_messages[0]["status"] == 204
-            assert len(fake_client.opened_ios) == 3
-            assert fake_client.opened_ios[2].closed is True
-            assert fake_client.opened_ios[2].reads == 0
-            assert (await client.get("/api/streams")).json()[0]["viewer_count"] == 0
-
-
-@pytest.mark.asyncio
-async def test_media_viewer_disconnect_decrements_viewer_count(tmp_path: Path) -> None:
-    loop = asyncio.get_running_loop()
-    second_read_reached = asyncio.Event()
-    fake_client = BlockingFakeClient(loop, second_read_reached)
-    app = create_app(
-        config=AppConfig(data_dir=tmp_path),
-        streamlink_client=fake_client,
-        static_dir=tmp_path / "empty_static",
-        pipelines=_raw_pipeline_registry(),
-    )
-
-    async with app.router.lifespan_context(app):
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            created = await client.post(
-                "/api/streams",
-                json={
-                    "name": "ViewerTest",
-                    "url": "https://twitch.tv/bob",
-                    "quality": "best",
-                },
-            )
-            sid = created.json()["id"]
-
-            disconnect_event = asyncio.Event()
-            first_chunk_sent = asyncio.Event()
-
-            async def receive() -> dict[str, object]:
-                await disconnect_event.wait()
-                return {"type": "http.disconnect"}
-
-            async def send(message: dict[str, object]) -> None:
-                if message.get("type") == "http.response.body" and message.get("body"):
-                    first_chunk_sent.set()
-
-            scope = {
-                "type": "http",
-                "asgi": {"version": "3.0"},
-                "http_version": "1.1",
-                "method": "GET",
-                "scheme": "http",
-                "path": f"/streams/{sid}/stream.ts",
-                "raw_path": f"/streams/{sid}/stream.ts".encode(),
-                "query_string": b"",
-                "headers": [],
-                "server": ("test", 80),
-                "client": ("127.0.0.1", 12345),
-            }
-
-            asgi_task = asyncio.create_task(app(scope, receive, send))
-            await asyncio.wait_for(first_chunk_sent.wait(), timeout=2.0)
-
-            streams_while_connected = (await client.get("/api/streams")).json()
-            assert streams_while_connected[0]["viewer_count"] == 1
-
-            disconnect_event.set()
-            await asyncio.wait_for(asgi_task, timeout=2.0)
-
-            assert fake_client.opened_ios[0].closed is True
-            streams_after_disconnect = (await client.get("/api/streams")).json()
-            assert streams_after_disconnect[0]["viewer_count"] == 0
-
-
-@pytest.mark.asyncio
-async def test_http_disconnect_while_ws_broadcast_yields_still_delivers_viewer_count_zero(
-    tmp_path: Path,
-) -> None:
-    loop = asyncio.get_running_loop()
-    second_read_reached = asyncio.Event()
-    fake_client = BlockingFakeClient(loop, second_read_reached)
-    app = create_app(
-        config=AppConfig(data_dir=tmp_path),
-        streamlink_client=fake_client,
-        static_dir=tmp_path / "empty_static",
-        pipelines=_raw_pipeline_registry(),
-    )
-
-    async with app.router.lifespan_context(app):
-        ws_in: asyncio.Queue[dict[str, object]] = asyncio.Queue()
-        ws_out: asyncio.Queue[dict[str, object]] = asyncio.Queue()
-        await ws_in.put({"type": "websocket.connect"})
-
-        async def ws_receive() -> dict[str, object]:
-            return await ws_in.get()
-
-        async def ws_send(message: dict[str, object]) -> None:
-            if message.get("type") == "websocket.send":
-                # Force ConnectionManager.broadcast() to yield on every send_json()
-                # so an unshielded cleanup block would be cancelled by AnyIO.
-                await asyncio.sleep(0.01)
-            await ws_out.put(message)
-
-        ws_scope = {
-            "type": "websocket",
-            "asgi": {"version": "3.0"},
-            "http_version": "1.1",
-            "scheme": "ws",
-            "path": "/ws",
-            "raw_path": b"/ws",
-            "query_string": b"",
-            "headers": [],
-            "server": ("test", 80),
-            "client": ("127.0.0.1", 12346),
-        }
-        ws_task = asyncio.create_task(app(ws_scope, ws_receive, ws_send))
-
-        accept_msg = await asyncio.wait_for(ws_out.get(), timeout=2.0)
-        assert accept_msg["type"] == "websocket.accept"
-        snapshot_msg = await asyncio.wait_for(ws_out.get(), timeout=2.0)
-        snapshot_text = snapshot_msg["text"]
-        assert isinstance(snapshot_text, str)
-        assert json.loads(snapshot_text) == {"type": "snapshot", "streams": []}
-
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            created = await client.post(
-                "/api/streams",
-                json={
-                    "name": "ViewerWsTest",
-                    "url": "https://twitch.tv/bob",
-                    "quality": "best",
-                },
-            )
-            sid = created.json()["id"]
-
-            async def next_ws_event() -> dict[str, object]:
-                msg = await asyncio.wait_for(ws_out.get(), timeout=2.0)
-                text = msg["text"]
-                assert isinstance(text, str)
-                return json.loads(text)
-
-            created_ev = await next_ws_event()
-            assert created_ev["type"] == "stream_updated"
-            assert created_ev["stream"]["id"] == sid
-
-            disconnect_event = asyncio.Event()
-            first_chunk_sent = asyncio.Event()
-
-            async def http_receive() -> dict[str, object]:
-                await disconnect_event.wait()
-                return {"type": "http.disconnect"}
-
-            async def http_send(message: dict[str, object]) -> None:
-                if message.get("type") == "http.response.body" and message.get("body"):
-                    first_chunk_sent.set()
-
-            http_scope = {
-                "type": "http",
-                "asgi": {"version": "3.0"},
-                "http_version": "1.1",
-                "method": "GET",
-                "scheme": "http",
-                "path": f"/streams/{sid}/stream.ts",
-                "raw_path": f"/streams/{sid}/stream.ts".encode(),
-                "query_string": b"",
-                "headers": [],
-                "server": ("test", 80),
-                "client": ("127.0.0.1", 12345),
-            }
-
-            http_task = asyncio.create_task(app(http_scope, http_receive, http_send))
-            await asyncio.wait_for(first_chunk_sent.wait(), timeout=2.0)
-
-            ev_one = await next_ws_event()
-            assert ev_one["type"] == "stream_updated"
-            assert ev_one["stream"]["viewer_count"] == 1
-
-            disconnect_event.set()
-            await asyncio.wait_for(http_task, timeout=2.0)
-
-            ev_zero = await next_ws_event()
-            assert ev_zero["type"] == "stream_updated"
-            assert ev_zero["stream"]["id"] == sid
-            assert ev_zero["stream"]["viewer_count"] == 0
-
-        await ws_in.put({"type": "websocket.disconnect", "code": 1000})
-        await asyncio.wait_for(ws_task, timeout=2.0)
 
 
 def test_api_crud_and_probe(tmp_path: Path) -> None:
@@ -829,7 +447,7 @@ def test_quick_play_creates_ephemeral_and_delete_removes_it(tmp_path: Path) -> N
         deleted = client.delete(f"/api/streams/{qp_id}")
         assert deleted.status_code == 204
         assert deleted.content == b""
-        assert client.get(f"/streams/{qp_id}/stream.ts").status_code == 404
+        assert client.get(f"/streams/{qp_id}/index.m3u8").status_code == 404
 
 
 def test_domain_error_mapping(tmp_path: Path) -> None:
@@ -851,20 +469,13 @@ def test_domain_error_mapping(tmp_path: Path) -> None:
         assert client.patch("/api/streams/missing", json={"name": "X"}).status_code == 404
         assert client.delete("/api/streams/missing").status_code == 404
         assert client.post("/api/streams/missing/probe").status_code == 404
-        assert client.get("/streams/missing/stream.ts").status_code == 404
+        assert client.get("/streams/missing/index.m3u8").status_code == 404
 
         # Removed /start and /stop routes (GET -> 404; POST -> 405 via SPA catch-all)
         assert client.get("/api/streams/missing/start").status_code == 404
         assert client.get("/api/streams/missing/stop").status_code == 404
         assert client.post("/api/streams/missing/start").status_code == 405
         assert client.post("/api/streams/missing/stop").status_code == 405
-
-        # Unknown pipeline -> 400
-        bad_pipe = client.post(
-            "/api/streams",
-            json={"name": "BadPipe", "url": "https://twitch.tv/alice", "pipeline": "nonexistent"},
-        )
-        assert bad_pipe.status_code == 400
 
         # Domain probe errors on /api/probe
         assert (
@@ -896,7 +507,7 @@ def test_media_options_and_static_serving_safety(tmp_path: Path) -> None:
 
     with TestClient(app) as client:
         # OPTIONS preflight on media route
-        opt = client.options("/streams/any-id/stream.ts")
+        opt = client.options("/streams/any-id/index.m3u8")
         assert opt.status_code == 204
         assert opt.headers["access-control-allow-origin"] == "*"
 
@@ -959,14 +570,13 @@ def test_cli_main_prints_urls_and_runs_uvicorn(
 
 def test_offline_state_rest_and_ws_lifecycle(tmp_path: Path) -> None:
     url = "https://twitch.tv/offline_api_test"
-    fake_client = ApiFakeClient(
+    fake_client = _PayloadFakeClient(
+        default_payload=_generate_real_mpegts_sample(_require_ffmpeg()),
         error_by_url={url: StreamOfflineError("Stream is offline")},
-        eof_immediately=True,
     )
     app = create_app(
         config=AppConfig(data_dir=tmp_path),
         streamlink_client=fake_client,
-        pipelines=_raw_pipeline_registry(),
     )
 
     with TestClient(app) as client:
@@ -994,8 +604,8 @@ def test_offline_state_rest_and_ws_lifecycle(tmp_path: Path) -> None:
             assert listed.json()[0]["is_offline"] is True
 
             # Stream comes back online and viewer opens stream -> HTTP 200 and WS clears is_offline
-            fake_client.error_by_url.clear()
-            media_res = client.get(f"/streams/{stream_id}/stream.ts")
+            fake_client._error_by_url.clear()
+            media_res = client.get(f"/streams/{stream_id}/index.m3u8")
             assert media_res.status_code == 200
 
             online_event = ws.receive_json()
@@ -1109,9 +719,7 @@ class _PayloadFakeClient:
             stream_io: object = _BlockingEmptyFakeIO()
         else:
             payload = self._payload_by_url.get(url, self._default_payload)
-            stream_io = (
-                io.BytesIO(payload) if self._eof_immediately else _KeepAliveFakeIO(payload)
-            )
+            stream_io = io.BytesIO(payload) if self._eof_immediately else _KeepAliveFakeIO(payload)
         self.opened_ios.append(stream_io)
         return OpenedStream(
             stream_io,  # type: ignore[arg-type]
@@ -1269,9 +877,11 @@ async def test_hls_route_semantic_error_codes(tmp_path: Path) -> None:
     )
     with TestClient(missing_ffmpeg_app) as client:
         stream_json = client.post("/api/streams", json={"url": "https://twitch.tv/alice"}).json()
-        assert stream_json["hls_live_sync_seconds"] is None
+        assert stream_json["hls_live_sync_seconds"] == 6
         sid = stream_json["id"]
-        assert client.get(f"/streams/{sid}/index.m3u8").status_code == 503
+        response = client.get(f"/streams/{sid}/index.m3u8")
+        assert response.status_code == 503
+        assert "ffmpeg" in response.json()["detail"]
 
     # 504 when open_stream itself exceeds probe_timeout_seconds
     slow_open_client = BlockingFakeClient()
@@ -1478,3 +1088,25 @@ def test_channel_overflow_rejects_the_entire_patch(tmp_path: Path) -> None:
         )
         assert response.status_code == 400
         assert client.get("/api/streams").json() == before
+
+
+def test_hls_only_legacy_favorites(tmp_path: Path) -> None:
+
+    favorite = {
+        "id": "old",
+        "name": "Alice",
+        "url": "https://twitch.tv/alice",
+        "pipeline": "direct_ts",
+        "quality": "720p",
+        "channel_number": 12,
+    }
+    (tmp_path / "state.json").write_text(json.dumps({"streams": [favorite]}))
+    cfg = AppConfig(data_dir=tmp_path, default_pipeline="direct_ts")
+    with TestClient(create_app(config=cfg, streamlink_client=ApiFakeClient())) as client:
+        view = client.get("/api/streams").json()[0]
+        assert view["quality"] == "720p" and view["channel_number"] == 12
+        assert view["hls_url"] == "/streams/old/index.m3u8"
+        assert view["hls_live_sync_seconds"] == 6
+        assert {"stream_url", "pipeline", "player_mode"}.isdisjoint(view)
+        assert "default_pipeline" not in cfg.model_dump()
+        assert client.get("/streams/old/stream.ts").status_code == 404

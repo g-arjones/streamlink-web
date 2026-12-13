@@ -16,7 +16,6 @@ class AppConfig(BaseSettings):
     host: str = "0.0.0.0"
     port: int = 8000
     data_dir: Path = Path("./data")
-    default_pipeline: str = "direct_ts"
     default_quality: str = "best"
     probe_timeout_seconds: float = 15.0
     ffmpeg_path: str | None = None

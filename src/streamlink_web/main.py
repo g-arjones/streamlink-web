@@ -9,7 +9,6 @@ from fastapi.responses import FileResponse
 
 from streamlink_web.config import AppConfig, load_config
 from streamlink_web.manager import StreamManager
-from streamlink_web.pipelines.base import PipelineRegistry, create_default_registry
 from streamlink_web.pipelines.hls_remux import HlsRemuxManager
 from streamlink_web.routes.api import router as api_router
 from streamlink_web.routes.media import router as media_router
@@ -26,7 +25,6 @@ def create_app(
     config: AppConfig | None = None,
     streamlink_client: StreamlinkClient | None = None,
     static_dir: Path | None = None,
-    pipelines: PipelineRegistry | None = None,
     hls_manager: HlsRemuxManager | None = None,
 ) -> FastAPI:
     """Create and wire the FastAPI application instance."""
@@ -35,17 +33,11 @@ def create_app(
     resolved_static_dir = (static_dir or (Path(__file__).parent / "static")).resolve()
 
     store = StateStore(resolved_config.data_dir / "state.json")
-    resolved_pipelines = (
-        pipelines
-        if pipelines is not None
-        else create_default_registry(ffmpeg_path=resolved_config.ffmpeg_path)
-    )
     ws_manager = ConnectionManager()
     manager = StreamManager(
         config=resolved_config,
         store=store,
         client=resolved_client,
-        pipelines=resolved_pipelines,
         ws_manager=ws_manager,
     )
     resolved_hls_manager = (
@@ -77,7 +69,6 @@ def create_app(
     app.state.config = resolved_config
     app.state.manager = manager
     app.state.ws_manager = ws_manager
-    app.state.pipelines = resolved_pipelines
     app.state.hls_manager = resolved_hls_manager
 
     app.include_router(api_router)

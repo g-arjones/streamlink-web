@@ -4,8 +4,7 @@ export const INITIAL_RECONNECT_DELAY_MS = 1000;
 export const MAX_RECONNECT_DELAY_MS = 15000;
 export const MAX_RECONNECT_ATTEMPTS = 5;
 export const HEALTHY_PLAYBACK_RESET_MS = 10000;
-export const STARTUP_STALL_TIMEOUT_MS = 20000;
-export const HLS_STARTUP_STALL_TIMEOUT_MS = 25000;
+export const STARTUP_STALL_TIMEOUT_MS = 25000;
 export const ACTIVE_STALL_TIMEOUT_MS = 10000;
 
 export type TerminalErrorKind =
@@ -45,53 +44,6 @@ export function findNextBufferedRangeStart(
   }
 
   return null;
-}
-
-export function formatMpegtsError(errorType: unknown, errorDetail: unknown, info: unknown): string {
-  const detailMsg =
-    typeof info === "object" &&
-    info !== null &&
-    "msg" in info &&
-    typeof (info as { msg: unknown }).msg === "string"
-      ? (info as { msg: string }).msg
-      : null;
-
-  const parts = [
-    errorType ? String(errorType) : null,
-    errorDetail ? String(errorDetail) : null,
-    detailMsg,
-  ].filter((part): part is string => Boolean(part));
-
-  return parts.length > 0 ? parts.join(" — ") : "Playback error";
-}
-
-function getHttpStatusCode(info: unknown): number | null {
-  if (
-    typeof info === "object" &&
-    info !== null &&
-    "code" in info &&
-    typeof (info as { code: unknown }).code === "number" &&
-    Number.isFinite((info as { code: number }).code)
-  ) {
-    return (info as { code: number }).code;
-  }
-  return null;
-}
-
-export function classifyMpegtsError(
-  errorType: unknown,
-  errorDetail: unknown,
-  info: unknown,
-  selectedQuality: string,
-): TerminalPlayerError | null {
-  if (
-    (errorType !== undefined && errorType !== null && errorType !== "NetworkError") ||
-    errorDetail !== "HttpStatusCodeInvalid"
-  ) {
-    return null;
-  }
-
-  return classifyPlaybackHttpStatus(getHttpStatusCode(info), selectedQuality);
 }
 
 export function classifyPlaybackHttpStatus(
