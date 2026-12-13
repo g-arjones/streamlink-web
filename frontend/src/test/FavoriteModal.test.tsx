@@ -13,12 +13,10 @@ const existingFavorite: StreamView = {
   name: "Existing Channel",
   url: "https://twitch.tv/existing",
   quality: "720p60",
-  pipeline: "direct_ts",
   is_favorite: true,
   viewer_count: 0,
-  stream_url: "/streams/fav-1/stream.ts",
   hls_url: "/streams/fav-1/index.m3u8",
-  player_mode: "mpegts",
+  hls_live_sync_seconds: 6,
   is_offline: false,
   last_metadata: {
     plugin: "twitch",

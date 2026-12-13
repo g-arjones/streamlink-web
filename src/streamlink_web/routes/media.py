@@ -1,16 +1,11 @@
-"""Media streaming endpoints for per-viewer MPEG-TS and on-demand HLS playback."""
+"""Media streaming endpoints for on-demand HLS playback."""
 
 import asyncio
-import contextlib
-import logging
-from collections.abc import AsyncIterator
-from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request, Response, status
-from fastapi.responses import FileResponse, StreamingResponse
-from starlette.types import Receive, Scope, Send
+from fastapi.responses import FileResponse
 
-from streamlink_web.manager import StreamManager, ViewerSession
+from streamlink_web.manager import StreamManager
 from streamlink_web.pipelines.hls_remux import (
     HlsRemuxManager,
     HlsRemuxUnavailableError,
@@ -23,8 +18,6 @@ from streamlink_web.streamlink_client import (
     StreamOfflineError,
     StreamProbeError,
 )
-
-logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -111,79 +104,6 @@ def _translate_media_exception(exc: Exception, stream_id: str) -> HTTPException:
     )
 
 
-class _ManagedStreamingResponse(StreamingResponse):
-    """StreamingResponse that guarantees per-viewer cleanup on any ASGI exit path."""
-
-    def __init__(self, viewer: ViewerSession, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self._viewer = viewer
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        try:
-            await super().__call__(scope, receive, send)
-        finally:
-            try:
-                await self._viewer.aclose()
-            finally:
-                body_aclose = getattr(self.body_iterator, "aclose", None)
-                if callable(body_aclose):
-                    await body_aclose()
-
-
-@router.options("/streams/{stream_id}/stream.ts")
-async def stream_options(stream_id: str) -> Response:
-    """Respond to CORS preflight requests for media playback."""
-    return Response(
-        status_code=status.HTTP_204_NO_CONTENT,
-        headers=_CORS_PREFLIGHT_HEADERS,
-    )
-
-
-@router.get("/streams/{stream_id}/stream.ts")
-async def stream_media(
-    stream_id: str,
-    request: Request,
-    quality: str | None = None,
-) -> Response:
-    """Open a per-viewer Streamlink session and stream live media bytes over HTTP."""
-    manager: StreamManager = request.app.state.manager
-    try:
-        viewer = await manager.open_viewer_stream(stream_id, quality=quality)
-    except _MEDIA_ERROR_TYPES as exc:
-        raise _translate_media_exception(exc, stream_id) from exc
-
-    try:
-        if await request.is_disconnected():
-            await viewer.aclose()
-            return Response(status_code=status.HTTP_204_NO_CONTENT)
-
-        async def chunk_generator() -> AsyncIterator[bytes]:
-            try:
-                async with contextlib.aclosing(
-                    viewer.pipeline.stream_chunks(viewer.opened, viewer.stop_event)
-                ) as chunks:
-                    async for chunk in chunks:
-                        yield chunk
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.warning(
-                    "Stream %s ended with upstream error",
-                    stream_id,
-                    exc_info=True,
-                )
-
-        return _ManagedStreamingResponse(
-            viewer,
-            chunk_generator(),
-            media_type=viewer.pipeline.content_type,
-            headers=_MEDIA_STREAM_HEADERS,
-        )
-    except BaseException:
-        await viewer.aclose()
-        raise
-
-
 @router.options("/streams/{stream_id}/index.m3u8")
 async def hls_playlist_options(stream_id: str) -> Response:
     """Respond to CORS preflight requests for HLS playlists."""
@@ -226,7 +146,7 @@ async def hls_playlist(
 
 @router.options("/streams/{stream_id}/hls/{session_id}/{filename}")
 async def hls_segment_options(stream_id: str, session_id: str, filename: str) -> Response:
-    """Respond to CORS preflight requests for HLS MPEG-TS segments."""
+    """Respond to CORS preflight requests for fragmented MP4 resources."""
     return Response(
         status_code=status.HTTP_204_NO_CONTENT,
         headers=_CORS_PREFLIGHT_HEADERS,
@@ -240,7 +160,7 @@ async def hls_segment(
     filename: str,
     request: Request,
 ) -> Response:
-    """Serve an individual MPEG-TS segment from an active HLS remux session."""
+    """Serve a fragmented MP4 resource from an active HLS remux session."""
     hls_manager: HlsRemuxManager = request.app.state.hls_manager
     segment_path = hls_manager.get_segment_path(stream_id, session_id, filename)
     if segment_path is None:
@@ -258,7 +178,7 @@ async def hls_segment(
 
     return FileResponse(
         segment_path,
-        media_type="video/mp2t",
+        media_type="video/mp4",
         headers=_MEDIA_STREAM_HEADERS,
         stat_result=stat_result,
     )

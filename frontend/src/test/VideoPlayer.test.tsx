@@ -9,33 +9,35 @@ type Listener = (...args: unknown[]) => void;
 
 const listeners = new Map<string, Listener[]>();
 
-const mockPlayer = {
-  attachMediaElement: vi.fn(),
-  load: vi.fn(),
-  play: vi.fn(),
-  pause: vi.fn(),
-  unload: vi.fn(),
-  detachMediaElement: vi.fn(),
-  destroy: vi.fn(),
-  on: vi.fn((event: string, cb: Listener) => {
-    const existing = listeners.get(event) ?? [];
-    listeners.set(event, [...existing, cb]);
-  }),
-  off: vi.fn(),
-};
-
-const createPlayerMock = vi.fn((..._args: unknown[]) => mockPlayer);
-const getFeatureListMock = vi.fn(() => ({ mseLivePlayback: true }));
-
-vi.mock("mpegts.js", () => ({
-  default: {
-    getFeatureList: () => getFeatureListMock(),
-    createPlayer: (...args: unknown[]) => createPlayerMock(...args),
-    Events: {
-      ERROR: "error",
-      LOADING_COMPLETE: "loading_complete",
-      STATISTICS_INFO: "statistics_info",
-    },
+const supportHls = vi.fn(() => true);
+const loadSource = vi.fn();
+const destroyHls = vi.fn();
+class FakeHls {
+  static current: FakeHls;
+  static isSupported = supportHls;
+  static Events = { ERROR: "error" };
+  static ErrorDetails = {
+    MANIFEST_LOAD_ERROR: "manifestLoadError",
+    LEVEL_LOAD_ERROR: "levelLoadError",
+  };
+  config: Record<string, number>;
+  liveSyncPosition = 42;
+  latency = 6.1;
+  latestLevelDetails = { fragmentStart: 0 };
+  loadSource = loadSource;
+  attachMedia = vi.fn();
+  destroy = destroyHls;
+  on(event: string, cb: Listener) {
+    listeners.set(event, [cb]);
+  }
+  constructor(public userConfig: Record<string, number>) {
+    this.config = { ...userConfig };
+    FakeHls.current = this;
+  }
+}
+vi.mock("hls.js", () => ({
+  get default() {
+    return FakeHls;
   },
 }));
 
@@ -55,13 +57,11 @@ const runningStream: StreamView = {
   name: "Channel One",
   url: "https://twitch.tv/one",
   quality: "1080p60",
-  pipeline: "direct_ts",
   channel_number: 100,
   is_favorite: true,
   viewer_count: 1,
-  stream_url: "/streams/s1/stream.ts",
   hls_url: "/streams/s1/index.m3u8",
-  player_mode: "mpegts",
+  hls_live_sync_seconds: 6,
   is_offline: false,
   last_metadata: {
     plugin: "twitch",
@@ -79,13 +79,11 @@ const favoriteTwo: StreamView = {
   name: "Channel Two",
   url: "https://kick.com/two",
   quality: "720p60",
-  pipeline: "direct_ts",
   channel_number: 200,
   is_favorite: true,
   viewer_count: 2,
-  stream_url: "/streams/s2/stream.ts",
   hls_url: "/streams/s2/index.m3u8",
-  player_mode: "mpegts",
+  hls_live_sync_seconds: 6,
   is_offline: false,
   last_metadata: {
     plugin: "kick",
@@ -103,13 +101,11 @@ const quickPlayStream: StreamView = {
   name: "Quick Play Live",
   url: "https://youtube.com/watch?v=qp1",
   quality: "best",
-  pipeline: "direct_ts",
   channel_number: null,
   is_favorite: false,
   viewer_count: 1,
-  stream_url: "/streams/qp1/stream.ts",
   hls_url: "/streams/qp1/index.m3u8",
-  player_mode: "mpegts",
+  hls_live_sync_seconds: 6,
   is_offline: false,
   last_metadata: {
     plugin: "youtube",
@@ -124,11 +120,6 @@ const quickPlayStream: StreamView = {
 
 const IOS_SAFARI_UA =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1";
-const LG_WEBOS_UA =
-  "Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/68.0.3440.106 Safari/537.36 WebAppManager";
-const DESKTOP_CHROME_UA =
-  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
-
 const originalUserAgentDescriptor = Object.getOwnPropertyDescriptor(navigator, "userAgent");
 const originalMaxTouchPointsDescriptor = Object.getOwnPropertyDescriptor(
   navigator,
@@ -177,7 +168,7 @@ describe("VideoPlayer", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     listeners.clear();
-    getFeatureListMock.mockReturnValue({ mseLivePlayback: true });
+    supportHls.mockReturnValue(true);
     vi.mocked(api.probeStream).mockResolvedValue(runningStream);
     HTMLMediaElement.prototype.play = vi.fn().mockResolvedValue(undefined);
     HTMLMediaElement.prototype.pause = vi.fn();
@@ -205,35 +196,118 @@ describe("VideoPlayer", () => {
     }
   });
 
-  it("initializes mpegts.js with liveBufferLatencyChasing=false and autoCleanupSourceBuffer=true", () => {
+  function startHls(target = 6) {
+    const result = renderPlayer({ ...runningStream, hls_live_sync_seconds: target });
+    const video = result.container.querySelector("video")!;
+    expect(loadSource).toHaveBeenCalledWith(
+      expect.stringContaining("index.m3u8?quality=1080p60&client="),
+    );
+    video.currentTime = 12;
+    fireEvent.playing(video);
+    return { ...result, video };
+  }
+
+  it("protects a pause during catch-up across Play and buffering until remote Go Live", () => {
+    const { video, unmount } = startHls(3.5);
+    expect(FakeHls.current.config).toMatchObject({
+      liveSyncDuration: 3.5,
+      liveMaxLatencyDuration: 7.5,
+      maxLiveSyncPlaybackRate: 1.1,
+      liveSyncOnStallIncrease: 0,
+    });
+    fireEvent.waiting(video);
+    act(() => listeners.get("error")![0]("error", { fatal: false, details: "bufferStalledError" }));
+    expect(FakeHls.current.config.liveMaxLatencyDuration).toBe(7.5);
+    video.playbackRate = 1.1;
+    fireEvent.pause(video);
+    expect(video.playbackRate).toBe(1);
+    expect(FakeHls.current.config.maxLiveSyncPlaybackRate).toBe(1);
+    fireEvent.play(video);
+    fireEvent.waiting(video);
+    fireEvent.playing(video);
+    fireEvent.timeUpdate(video);
+    expect(screen.getByText(/DELAYED.*6.1s/)).toBeInTheDocument();
+    expect(video.currentTime).toBe(12);
+    expect(FakeHls.current.config.liveMaxLatencyDuration).toBe(Infinity);
+    fireEvent.pause(video);
+    fireEvent.keyDown(document, { key: "ArrowRight" });
+    fireEvent.keyDown(document, { key: "ArrowRight" });
+    expect(screen.getByRole("button", { name: "Go Live" })).toHaveFocus();
+    fireEvent.keyDown(document, { key: "Enter" });
+    expect(video.currentTime).toBe(42);
+    expect(FakeHls.current.config.liveMaxLatencyDuration).toBe(7.5);
+    expect(FakeHls.current.config.maxLiveSyncPlaybackRate).toBe(1.1);
+    expect(loadSource).toHaveBeenCalledTimes(1);
+    unmount();
+    expect(destroyHls).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [22, 12],
+    [19, 42],
+  ])("checks whether buffered video to %ss bridges the live window", (end, expected) => {
+    const { video } = startHls();
+    fireEvent.pause(video);
+    FakeHls.current.latestLevelDetails.fragmentStart = 20;
+    Object.defineProperty(video, "buffered", {
+      value: { length: 1, start: () => 10, end: () => end },
+    });
+    fireEvent.play(video);
+    expect(video.currentTime).toBe(expected);
+    expect(FakeHls.current.config.liveMaxLatencyDuration).toBe(expected === 12 ? Infinity : 10);
+  });
+
+  it("never seeks backward on Go Live and releases once after fatal manifest failure", () => {
+    const sendBeacon = vi.fn(() => true);
+    Object.defineProperty(navigator, "sendBeacon", { value: sendBeacon, configurable: true });
+    const { video, unmount } = startHls();
+    fireEvent.pause(video);
+    FakeHls.current.liveSyncPosition = 10;
+    fireEvent.click(screen.getByRole("button", { name: "Go Live" }));
+    expect(video.currentTime).toBe(12);
+    act(() =>
+      listeners.get("error")![0]("error", {
+        fatal: true,
+        details: "manifestLoadError",
+        response: { code: 410 },
+      }),
+    );
+    expect(screen.getByText("Stream is offline")).toBeInTheDocument();
+    expect(api.probeStream).not.toHaveBeenCalled();
+    unmount();
+    expect(sendBeacon).toHaveBeenCalledTimes(1);
+    expect(destroyHls).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([true, false])(
+    "reports missing server FFmpeg without retrying (hls.js %s)",
+    (supported) => {
+      supportHls.mockReturnValue(supported);
+      mockCanPlayType({ "application/vnd.apple.mpegurl": "maybe" });
+      renderPlayer({ ...runningStream, ffmpeg_available: false });
+      expect(screen.getByText(/FFmpeg is unavailable/)).toBeVisible();
+      expect(loadSource).not.toHaveBeenCalled();
+      expect(HTMLMediaElement.prototype.play).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps the video paused when connectivity returns after a fatal error", () => {
+    const { video } = startHls();
+    fireEvent.pause(video);
+    act(() => listeners.get("error")![0]("error", { fatal: true, details: "fragLoadError" }));
+    fireEvent(window, new Event("online"));
+    expect(loadSource).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/PAUSED/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Play" }));
+    expect(loadSource).toHaveBeenCalledTimes(2);
+  });
+
+  it("reports browsers without any HLS support", () => {
+    supportHls.mockReturnValue(false);
+    mockCanPlayType({});
     renderPlayer();
-
-    expect(createPlayerMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        type: "mpegts",
-        isLive: true,
-        url: "/streams/s1/stream.ts?quality=1080p60",
-      }),
-      expect.objectContaining({
-        enableWorker: false,
-        enableStashBuffer: true,
-        stashInitialSize: 384 * 1024,
-        liveBufferLatencyChasing: false,
-        autoCleanupSourceBuffer: true,
-        autoCleanupMaxBackwardDuration: 30,
-        autoCleanupMinBackwardDuration: 15,
-      }),
-    );
-    expect(mockPlayer.attachMediaElement).toHaveBeenCalled();
-    expect(mockPlayer.load).toHaveBeenCalled();
-
-    renderPlayer(runningStream, vi.fn(), "720p60");
-    expect(createPlayerMock).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        url: "/streams/s1/stream.ts?quality=720p60",
-      }),
-      expect.any(Object),
-    );
+    expect(screen.getByText("HLS playback is unavailable")).toBeVisible();
+    expect(loadSource).not.toHaveBeenCalled();
   });
 
   it("renders video without native controls, shows bottom-docked Cinema OSD, and keeps top scrim non-interactive", async () => {
@@ -373,8 +447,8 @@ describe("VideoPlayer", () => {
     expect(controls).toBeVisible();
 
     act(() => {
-      const cbs = listeners.get("loading_complete") ?? [];
-      cbs[cbs.length - 1]();
+      const cbs = listeners.get("error") ?? [];
+      cbs[cbs.length - 1]("error", { fatal: true, details: "fragLoadError" });
     });
     act(() => {
       vi.advanceTimersByTime(10000);
@@ -425,11 +499,10 @@ describe("VideoPlayer", () => {
     fireEvent.keyDown(window, { key: "Enter", code: "Enter", keyCode: 13 });
 
     expect(screen.queryByRole("group", { name: /stream quality/i })).not.toBeInTheDocument();
-    expect(mockPlayer.destroy).toHaveBeenCalledTimes(1);
-    expect(createPlayerMock).toHaveBeenCalledTimes(2);
-    expect(createPlayerMock).toHaveBeenLastCalledWith(
-      expect.objectContaining({ url: "/streams/s1/stream.ts?quality=720p60" }),
-      expect.any(Object),
+    expect(destroyHls).toHaveBeenCalledTimes(1);
+    expect(loadSource).toHaveBeenCalledTimes(2);
+    expect(loadSource).toHaveBeenLastCalledWith(
+      expect.stringContaining("/streams/s1/index.m3u8?quality=720p60&client="),
     );
     expect(api.updateStream).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: /quality/i })).toHaveTextContent("720p60");
@@ -437,7 +510,7 @@ describe("VideoPlayer", () => {
 
   it("does not reset playback or selectedQuality when favorite default quality or last_metadata updates over WebSocket", () => {
     const { rerender, unmount } = renderPlayer();
-    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+    expect(loadSource).toHaveBeenCalledTimes(1);
 
     rerender(
       <VideoPlayer
@@ -453,15 +526,12 @@ describe("VideoPlayer", () => {
       />,
     );
 
-    expect(createPlayerMock).toHaveBeenCalledTimes(1);
-    expect(mockPlayer.destroy).not.toHaveBeenCalled();
+    expect(loadSource).toHaveBeenCalledTimes(1);
+    expect(destroyHls).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: /quality/i })).toHaveTextContent("1080p60");
 
     unmount();
-    expect(mockPlayer.pause).toHaveBeenCalledTimes(1);
-    expect(mockPlayer.unload).toHaveBeenCalledTimes(1);
-    expect(mockPlayer.detachMediaElement).toHaveBeenCalledTimes(1);
-    expect(mockPlayer.destroy).toHaveBeenCalledTimes(1);
+    expect(destroyHls).toHaveBeenCalledTimes(1);
   });
 
   it("opens Quick-Switch Channel Strip ordered Quick Play first then Favorites and supports CH+/CH- wrap-around", () => {
@@ -582,17 +652,17 @@ describe("VideoPlayer", () => {
     single.unmount();
 
     // 2 streams while reconnect timer is pending: switching via ChannelStrip or CH+ clears pending timer
-    createPlayerMock.mockClear();
+    loadSource.mockClear();
     renderPlayer(runningStream, vi.fn(), null, {
       streams: [runningStream, favoriteTwo],
       tvMode: true,
       onSwitchStream,
     });
-    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+    expect(loadSource).toHaveBeenCalledTimes(1);
 
     act(() => {
-      const cbs = listeners.get("loading_complete") ?? [];
-      cbs[cbs.length - 1]();
+      const cbs = listeners.get("error") ?? [];
+      cbs[cbs.length - 1]("error", { fatal: true, details: "fragLoadError" });
     });
     expect(screen.getByText(/reconnecting \(attempt 1 of 5\)/i)).toBeInTheDocument();
 
@@ -612,12 +682,12 @@ describe("VideoPlayer", () => {
     act(() => {
       vi.advanceTimersByTime(10000);
     });
-    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+    expect(loadSource).toHaveBeenCalledTimes(1);
 
     // Also verify CH+ clears a pending timer cleanly
     act(() => {
-      const cbs = listeners.get("loading_complete") ?? [];
-      cbs[cbs.length - 1]();
+      const cbs = listeners.get("error") ?? [];
+      cbs[cbs.length - 1]("error", { fatal: true, details: "fragLoadError" });
     });
     act(() => {
       fireEvent.keyDown(window, { key: "Unidentified", code: "", keyCode: 427 });
@@ -627,7 +697,7 @@ describe("VideoPlayer", () => {
     act(() => {
       vi.advanceTimersByTime(10000);
     });
-    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+    expect(loadSource).toHaveBeenCalledTimes(1);
   });
 
   it("retries muted on NotAllowedError autoplay block and hides unmute prompt on click or volumechange", async () => {
@@ -815,20 +885,6 @@ describe("VideoPlayer", () => {
     }
   });
 
-  it("displays live speed stats from mpegts STATISTICS_INFO", () => {
-    renderPlayer();
-
-    const statsListeners = listeners.get("statistics_info") ?? [];
-    expect(statsListeners.length).toBeGreaterThan(0);
-
-    act(() => {
-      for (const cb of statsListeners) {
-        cb({ speed: 512.4 });
-      }
-    });
-    expect(screen.getByText(/512 KB\/s/i)).toBeInTheDocument();
-  });
-
   it("auto-focuses unmute button and unmutes on Enter without hijacking other buttons", async () => {
     const notAllowed = new DOMException("Autoplay blocked", "NotAllowedError");
     HTMLMediaElement.prototype.play = vi
@@ -880,32 +936,33 @@ describe("VideoPlayer", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("surfaces native fallback playback error when mseLivePlayback is unavailable", async () => {
-    getFeatureListMock.mockReturnValue({ mseLivePlayback: false });
+  it("surfaces native fallback playback error when hls.js is unavailable", async () => {
+    supportHls.mockReturnValue(false);
+    mockCanPlayType({ "application/vnd.apple.mpegurl": "maybe" });
     const { container } = renderPlayer();
 
-    expect(createPlayerMock).not.toHaveBeenCalled();
+    expect(loadSource).not.toHaveBeenCalled();
     const video = container.querySelector("video") as HTMLVideoElement;
-    expect(video.getAttribute("src")).toBe("/streams/s1/stream.ts?quality=1080p60");
+    expect(video.getAttribute("src")).toContain("/streams/s1/index.m3u8?quality=1080p60");
 
     fireEvent(video, new Event("error"));
     expect(await screen.findByText(/stream playback failed/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /reconnect/i })).toBeInTheDocument();
   });
 
-  it("auto-reconnects with escalating backoff on mpegts LOADING_COMPLETE and resets backoff after healthy playback", () => {
+  it("auto-reconnects with escalating backoff on fatal HLS errors and resets backoff after healthy playback", () => {
     vi.useFakeTimers();
     const { container } = renderPlayer();
     const video = container.querySelector("video") as HTMLVideoElement;
     Object.defineProperty(video, "paused", { configurable: true, writable: true, value: false });
 
     const emitLoadingComplete = () => {
-      const cbs = listeners.get("loading_complete") ?? [];
+      const cbs = listeners.get("error") ?? [];
       expect(cbs.length).toBeGreaterThan(0);
-      cbs[cbs.length - 1]();
+      cbs[cbs.length - 1]("error", { fatal: true, details: "fragLoadError" });
     };
 
-    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+    expect(loadSource).toHaveBeenCalledTimes(1);
 
     // First disconnect -> attempt 1 after 1000ms
     act(() => {
@@ -916,12 +973,12 @@ describe("VideoPlayer", () => {
     act(() => {
       vi.advanceTimersByTime(999);
     });
-    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+    expect(loadSource).toHaveBeenCalledTimes(1);
 
     act(() => {
       vi.advanceTimersByTime(1);
     });
-    expect(createPlayerMock).toHaveBeenCalledTimes(2);
+    expect(loadSource).toHaveBeenCalledTimes(2);
 
     // Second disconnect before healthy playback -> attempt 2 after 2000ms (true escalation)
     act(() => {
@@ -932,12 +989,12 @@ describe("VideoPlayer", () => {
     act(() => {
       vi.advanceTimersByTime(1999);
     });
-    expect(createPlayerMock).toHaveBeenCalledTimes(2);
+    expect(loadSource).toHaveBeenCalledTimes(2);
 
     act(() => {
       vi.advanceTimersByTime(1);
     });
-    expect(createPlayerMock).toHaveBeenCalledTimes(3);
+    expect(loadSource).toHaveBeenCalledTimes(3);
 
     // Sustained advancing playback across 10s clears banner and resets backoff to attempt 1 (1000ms)
     let fakeTime = 1;
@@ -970,23 +1027,21 @@ describe("VideoPlayer", () => {
     act(() => {
       vi.advanceTimersByTime(1000);
     });
-    expect(createPlayerMock).toHaveBeenCalledTimes(4);
+    expect(loadSource).toHaveBeenCalledTimes(4);
   });
 
-  it("auto-reconnects on mpegts ERROR and native ended, and retries immediately on window online", () => {
+  it("auto-reconnects on HLS ERROR and native ended, and retries immediately on window online", () => {
     vi.useFakeTimers();
     renderPlayer();
-    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+    expect(loadSource).toHaveBeenCalledTimes(1);
 
     const errorCbs = listeners.get("error") ?? [];
     expect(errorCbs.length).toBeGreaterThan(0);
 
     act(() => {
-      errorCbs[errorCbs.length - 1]("NetworkError", "NetworkUnrecoverableEarlyEof", {
-        msg: "Fetch stream meet Early-EOF",
-      });
+      errorCbs[errorCbs.length - 1]("error", { fatal: true, details: "fragLoadError" });
     });
-    expect(screen.getByText(/NetworkUnrecoverableEarlyEof/i)).toBeInTheDocument();
+    expect(screen.getByText(/fragLoadError/i)).toBeInTheDocument();
     expect(screen.getByText(/reconnecting \(attempt 1 of 5\)/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /reconnect now/i })).toBeInTheDocument();
 
@@ -995,10 +1050,11 @@ describe("VideoPlayer", () => {
       vi.advanceTimersByTime(200);
       fireEvent(window, new Event("online"));
     });
-    expect(createPlayerMock).toHaveBeenCalledTimes(2);
+    expect(loadSource).toHaveBeenCalledTimes(2);
 
     // Native mode ended event schedules reconnect and reloads video.src
-    getFeatureListMock.mockReturnValue({ mseLivePlayback: false });
+    supportHls.mockReturnValue(false);
+    mockCanPlayType({ "application/vnd.apple.mpegurl": "maybe" });
     const loadSpy = vi.mocked(HTMLMediaElement.prototype.load);
     loadSpy.mockClear();
 
@@ -1056,64 +1112,64 @@ describe("VideoPlayer", () => {
       fireEvent(video, new Event("timeupdate"));
     });
 
-    // Freeze at 5s for 10s -> watchdog jumps gap to 7.05 without recreating player
+    // Freeze at 5s for 25s -> watchdog jumps gap to 7.05 without recreating player
     act(() => {
-      vi.advanceTimersByTime(10000);
+      vi.advanceTimersByTime(25000);
     });
     expect(currentTime).toBeCloseTo(7.05, 2);
-    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+    expect(loadSource).toHaveBeenCalledTimes(1);
 
-    // Stay stuck at 7.05 for another 10s -> does NOT re-jump same gap; schedules reconnect -> reloads after 1s
+    // Stay stuck at 7.05 for another 25s -> does NOT re-jump same gap; schedules reconnect -> reloads after 1s
     act(() => {
-      vi.advanceTimersByTime(10000);
+      vi.advanceTimersByTime(25000);
     });
     expect(screen.getByText(/reconnecting \(attempt 1 of 5\)/i)).toBeInTheDocument();
 
     act(() => {
       vi.advanceTimersByTime(1000);
     });
-    expect(createPlayerMock).toHaveBeenCalledTimes(2);
+    expect(loadSource).toHaveBeenCalledTimes(2);
 
     // Paused video must NEVER trigger stall watchdog (even after 30s)
     paused = true;
     act(() => {
       vi.advanceTimersByTime(30000);
     });
-    expect(createPlayerMock).toHaveBeenCalledTimes(2);
+    expect(loadSource).toHaveBeenCalledTimes(2);
   });
 
   it("intercepts Play / MediaPlay on dead session and supports manual Reload button", () => {
     vi.useFakeTimers();
     const { container } = renderPlayer();
     const video = container.querySelector("video") as HTMLVideoElement;
-    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+    expect(loadSource).toHaveBeenCalledTimes(1);
 
     // Native play event on a dead session (after LOADING_COMPLETE) immediately reconnects
     act(() => {
-      const cbs = listeners.get("loading_complete") ?? [];
-      cbs[cbs.length - 1]();
+      const cbs = listeners.get("error") ?? [];
+      cbs[cbs.length - 1]("error", { fatal: true, details: "fragLoadError" });
     });
     act(() => {
       fireEvent(video, new Event("play"));
     });
-    expect(createPlayerMock).toHaveBeenCalledTimes(2);
+    expect(loadSource).toHaveBeenCalledTimes(2);
 
     // MediaPlay (415) on a dead session immediately reconnects
     act(() => {
-      const cbs = listeners.get("loading_complete") ?? [];
-      cbs[cbs.length - 1]();
+      const cbs = listeners.get("error") ?? [];
+      cbs[cbs.length - 1]("error", { fatal: true, details: "fragLoadError" });
     });
     act(() => {
       fireEvent.keyDown(document, { keyCode: 415 });
     });
-    expect(createPlayerMock).toHaveBeenCalledTimes(3);
+    expect(loadSource).toHaveBeenCalledTimes(3);
 
     // Manual Reload button in bottom player-controls bar reconnects immediately and resets backoff
     const reloadBtn = screen.getByRole("button", { name: /^reload$/i });
     act(() => {
       fireEvent.click(reloadBtn);
     });
-    expect(createPlayerMock).toHaveBeenCalledTimes(4);
+    expect(loadSource).toHaveBeenCalledTimes(4);
   });
 
   it.each([410, 422])(
@@ -1137,10 +1193,14 @@ describe("VideoPlayer", () => {
 
       act(() => {
         const handlers = listeners.get("error") ?? [];
-        handlers[handlers.length - 1]("NetworkError", "HttpStatusCodeInvalid", { code });
+        handlers[handlers.length - 1]("error", {
+          fatal: true,
+          details: "manifestLoadError",
+          response: { code },
+        });
       });
       expect(screen.getByRole("dialog")).toBeVisible();
-      expect(createPlayerMock).toHaveBeenCalledTimes(1);
+      expect(loadSource).toHaveBeenCalledTimes(1);
 
       // 0 recalls the previous stream immediately
       fireEvent.keyDown(window, { key: "0" });
@@ -1164,7 +1224,7 @@ describe("VideoPlayer", () => {
       expect(screen.getByRole("status")).toHaveTextContent("CH 1");
       fireEvent.keyDown(window, { key: "Enter", code: "Enter", keyCode: 13 });
       expect(onSwitchStream).toHaveBeenLastCalledWith("short");
-      expect(createPlayerMock).toHaveBeenCalledTimes(1);
+      expect(loadSource).toHaveBeenCalledTimes(1);
 
       // CH+ / CH- zap across orderedChannels [short (1), runningStream (100), favoriteTwo (200)]
       onSwitchStream.mockClear();
@@ -1195,7 +1255,11 @@ describe("VideoPlayer", () => {
     expect(screen.getByRole("status")).toHaveTextContent("CH 1");
     act(() => {
       const handlers = listeners.get("error") ?? [];
-      handlers[handlers.length - 1]("NetworkError", "HttpStatusCodeInvalid", { code: 410 });
+      handlers[handlers.length - 1]("error", {
+        fatal: true,
+        details: "manifestLoadError",
+        response: { code: 410 },
+      });
     });
     expect(screen.getByText(/stream is offline/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /^retry$/i })).toHaveFocus();
@@ -1243,69 +1307,81 @@ describe("VideoPlayer", () => {
     expect(onSwitchStream).toHaveBeenCalledWith("s2");
   });
 
-  it("stops immediately with zero retries on terminal mpegts HTTP codes (410, 422, 400, 404) and allows Retry / inline quality pills on 422", () => {
+  it("stops immediately with zero retries on terminal HLS HTTP codes (410, 422, 400, 404) and allows Retry / inline quality pills on 422", () => {
     vi.useFakeTimers();
     const { rerender, unmount } = renderPlayer();
-    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+    expect(loadSource).toHaveBeenCalledTimes(1);
 
     // 410 Gone -> offline
     act(() => {
       const errorCbs = listeners.get("error") ?? [];
-      errorCbs[errorCbs.length - 1]("NetworkError", "HttpStatusCodeInvalid", {
-        code: 410,
-        msg: "Gone",
+      errorCbs[errorCbs.length - 1]("error", {
+        fatal: true,
+        details: "manifestLoadError",
+        response: {
+          code: 410,
+          msg: "Gone",
+        },
       });
     });
-    expect(mockPlayer.destroy).toHaveBeenCalledTimes(1);
+    expect(destroyHls).toHaveBeenCalledTimes(1);
     expect(screen.getByText(/stream is offline/i)).toBeInTheDocument();
     act(() => {
       vi.advanceTimersByTime(60000);
     });
-    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+    expect(loadSource).toHaveBeenCalledTimes(1);
 
     // Clicking Retry recreates player
     act(() => {
       fireEvent.click(screen.getByRole("button", { name: /^retry$/i }));
     });
-    expect(createPlayerMock).toHaveBeenCalledTimes(2);
+    expect(loadSource).toHaveBeenCalledTimes(2);
 
     // 400 Bad Request -> unsupported
     act(() => {
       const errorCbs = listeners.get("error") ?? [];
-      errorCbs[errorCbs.length - 1]("NetworkError", "HttpStatusCodeInvalid", {
-        code: 400,
-        msg: "Bad Request",
+      errorCbs[errorCbs.length - 1]("error", {
+        fatal: true,
+        details: "manifestLoadError",
+        response: {
+          code: 400,
+          msg: "Bad Request",
+        },
       });
     });
     expect(screen.getByText(/unsupported stream url/i)).toBeInTheDocument();
     act(() => {
       vi.advanceTimersByTime(60000);
     });
-    expect(createPlayerMock).toHaveBeenCalledTimes(2);
+    expect(loadSource).toHaveBeenCalledTimes(2);
 
     // Retry -> 404 Not Found
     act(() => {
       fireEvent.click(screen.getByRole("button", { name: /^retry$/i }));
     });
-    expect(createPlayerMock).toHaveBeenCalledTimes(3);
+    expect(loadSource).toHaveBeenCalledTimes(3);
     act(() => {
       const errorCbs = listeners.get("error") ?? [];
-      errorCbs[errorCbs.length - 1]("NetworkError", "HttpStatusCodeInvalid", {
-        code: 404,
-        msg: "Not Found",
+      errorCbs[errorCbs.length - 1]("error", {
+        fatal: true,
+        details: "manifestLoadError",
+        response: {
+          code: 404,
+          msg: "Not Found",
+        },
       });
     });
     expect(screen.getByText(/stream not found/i)).toBeInTheDocument();
     act(() => {
       vi.advanceTimersByTime(60000);
     });
-    expect(createPlayerMock).toHaveBeenCalledTimes(3);
+    expect(loadSource).toHaveBeenCalledTimes(3);
 
     // Retry -> 422 Quality unavailable with refreshed last_metadata over WS
     act(() => {
       fireEvent.click(screen.getByRole("button", { name: /^retry$/i }));
     });
-    expect(createPlayerMock).toHaveBeenCalledTimes(4);
+    expect(loadSource).toHaveBeenCalledTimes(4);
 
     rerender(
       <VideoPlayer
@@ -1322,16 +1398,20 @@ describe("VideoPlayer", () => {
 
     act(() => {
       const errorCbs = listeners.get("error") ?? [];
-      errorCbs[errorCbs.length - 1]("NetworkError", "HttpStatusCodeInvalid", {
-        code: 422,
-        msg: "Unprocessable Content",
+      errorCbs[errorCbs.length - 1]("error", {
+        fatal: true,
+        details: "manifestLoadError",
+        response: {
+          code: 422,
+          msg: "Unprocessable Content",
+        },
       });
     });
     expect(screen.getByText(/quality unavailable/i)).toBeInTheDocument();
     act(() => {
       vi.advanceTimersByTime(60000);
     });
-    expect(createPlayerMock).toHaveBeenCalledTimes(4);
+    expect(loadSource).toHaveBeenCalledTimes(4);
 
     // Inline D-pad PillSelector inside Terminal Error Overlay switches quality via ArrowLeft + Enter
     const terminalQualityGroup = screen.getByRole("group", { name: /stream quality/i });
@@ -1343,10 +1423,9 @@ describe("VideoPlayer", () => {
     fireEvent.keyDown(window, { key: "ArrowLeft", code: "ArrowLeft", keyCode: 37 });
     expect(pill720).toHaveFocus();
     fireEvent.keyDown(window, { key: "Enter", code: "Enter", keyCode: 13 });
-    expect(createPlayerMock).toHaveBeenCalledTimes(5);
-    expect(createPlayerMock).toHaveBeenLastCalledWith(
-      expect.objectContaining({ url: "/streams/s1/stream.ts?quality=720p60" }),
-      expect.any(Object),
+    expect(loadSource).toHaveBeenCalledTimes(5);
+    expect(loadSource).toHaveBeenLastCalledWith(
+      expect.stringContaining("/streams/s1/index.m3u8?quality=720p60&client="),
     );
     expect(screen.queryByText(/quality unavailable/i)).not.toBeInTheDocument();
     unmount();
@@ -1358,9 +1437,13 @@ describe("VideoPlayer", () => {
 
     act(() => {
       const errorCbs = listeners.get("error") ?? [];
-      errorCbs[errorCbs.length - 1]("NetworkError", "HttpStatusCodeInvalid", {
-        code: 410,
-        msg: "Gone",
+      errorCbs[errorCbs.length - 1]("error", {
+        fatal: true,
+        details: "manifestLoadError",
+        response: {
+          code: 410,
+          msg: "Gone",
+        },
       });
     });
 
@@ -1377,24 +1460,28 @@ describe("VideoPlayer", () => {
   it("stops immediately when mid-stream EOF reconnect returns 410 offline", () => {
     vi.useFakeTimers();
     renderPlayer();
-    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+    expect(loadSource).toHaveBeenCalledTimes(1);
 
     act(() => {
-      const cbs = listeners.get("loading_complete") ?? [];
-      cbs[cbs.length - 1]();
+      const cbs = listeners.get("error") ?? [];
+      cbs[cbs.length - 1]("error", { fatal: true, details: "fragLoadError" });
     });
     expect(screen.getByText(/reconnecting \(attempt 1 of 5\)/i)).toBeInTheDocument();
 
     act(() => {
       vi.advanceTimersByTime(1000);
     });
-    expect(createPlayerMock).toHaveBeenCalledTimes(2);
+    expect(loadSource).toHaveBeenCalledTimes(2);
 
     act(() => {
       const errorCbs = listeners.get("error") ?? [];
-      errorCbs[errorCbs.length - 1]("NetworkError", "HttpStatusCodeInvalid", {
-        code: 410,
-        msg: "Gone",
+      errorCbs[errorCbs.length - 1]("error", {
+        fatal: true,
+        details: "manifestLoadError",
+        response: {
+          code: 410,
+          msg: "Gone",
+        },
       });
     });
     expect(screen.getByText(/stream is offline/i)).toBeInTheDocument();
@@ -1402,19 +1489,19 @@ describe("VideoPlayer", () => {
     act(() => {
       vi.advanceTimersByTime(60000);
     });
-    expect(createPlayerMock).toHaveBeenCalledTimes(2);
+    expect(loadSource).toHaveBeenCalledTimes(2);
   });
 
   it("caps transient reconnects at 5 attempts (1s, 2s, 4s, 8s, 15s) and auto-recovers on window online", () => {
     vi.useFakeTimers();
     renderPlayer();
-    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+    expect(loadSource).toHaveBeenCalledTimes(1);
 
     const delays = [1000, 2000, 4000, 8000, 15000];
     for (let i = 0; i < delays.length; i += 1) {
       act(() => {
-        const cbs = listeners.get("loading_complete") ?? [];
-        cbs[cbs.length - 1]();
+        const cbs = listeners.get("error") ?? [];
+        cbs[cbs.length - 1]("error", { fatal: true, details: "fragLoadError" });
       });
       expect(
         screen.getByText(new RegExp(`reconnecting \\(attempt ${i + 1} of 5\\)`, "i")),
@@ -1422,17 +1509,17 @@ describe("VideoPlayer", () => {
       act(() => {
         vi.advanceTimersByTime(delays[i] - 1);
       });
-      expect(createPlayerMock).toHaveBeenCalledTimes(i + 1);
+      expect(loadSource).toHaveBeenCalledTimes(i + 1);
       act(() => {
         vi.advanceTimersByTime(1);
       });
-      expect(createPlayerMock).toHaveBeenCalledTimes(i + 2);
+      expect(loadSource).toHaveBeenCalledTimes(i + 2);
     }
 
     // 6th failure hits the 5-attempt retry cap -> stops retrying
     act(() => {
-      const cbs = listeners.get("loading_complete") ?? [];
-      cbs[cbs.length - 1]();
+      const cbs = listeners.get("error") ?? [];
+      cbs[cbs.length - 1]("error", { fatal: true, details: "fragLoadError" });
     });
     expect(screen.getByText(/could not connect to stream/i)).toBeInTheDocument();
     expect(screen.getByText(/stopped retrying after 5 attempts/i)).toBeInTheDocument();
@@ -1440,31 +1527,36 @@ describe("VideoPlayer", () => {
     act(() => {
       vi.advanceTimersByTime(60000);
     });
-    expect(createPlayerMock).toHaveBeenCalledTimes(6);
+    expect(loadSource).toHaveBeenCalledTimes(6);
 
     // Window "online" recovers from retry_exhausted
     act(() => {
       fireEvent(window, new Event("online"));
     });
-    expect(createPlayerMock).toHaveBeenCalledTimes(7);
+    expect(loadSource).toHaveBeenCalledTimes(7);
 
     // Terminal 410 offline must NOT auto-retry on window "online"
     act(() => {
       const errorCbs = listeners.get("error") ?? [];
-      errorCbs[errorCbs.length - 1]("NetworkError", "HttpStatusCodeInvalid", {
-        code: 410,
-        msg: "Gone",
+      errorCbs[errorCbs.length - 1]("error", {
+        fatal: true,
+        details: "manifestLoadError",
+        response: {
+          code: 410,
+          msg: "Gone",
+        },
       });
     });
     expect(screen.getByText(/stream is offline/i)).toBeInTheDocument();
     act(() => {
       fireEvent(window, new Event("online"));
     });
-    expect(createPlayerMock).toHaveBeenCalledTimes(7);
+    expect(loadSource).toHaveBeenCalledTimes(7);
   });
 
   it("probes once on first native video error to detect offline or bad quality immediately, and falls back to 5-attempt cap on transient errors", async () => {
-    getFeatureListMock.mockReturnValue({ mseLivePlayback: false });
+    supportHls.mockReturnValue(false);
+    mockCanPlayType({ "application/vnd.apple.mpegurl": "maybe" });
     vi.useFakeTimers();
 
     // 1. Offline 503 from probeStream stops immediately with 0 retries
@@ -1552,7 +1644,7 @@ describe("VideoPlayer", () => {
     third.unmount();
   });
 
-  it("does not trigger startup stall timeout while paused before first playback, and times out 20s after unpausing", () => {
+  it("does not trigger startup stall timeout while paused before first playback, and times out 25s after unpausing", () => {
     vi.useFakeTimers();
     const { container } = renderPlayer();
     const video = container.querySelector("video") as HTMLVideoElement;
@@ -1562,13 +1654,13 @@ describe("VideoPlayer", () => {
       configurable: true,
       get: () => paused,
     });
-    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+    expect(loadSource).toHaveBeenCalledTimes(1);
 
-    // Stay paused for 25s (> 20s startup timeout) before playback ever starts
+    // Stay paused for 25s (> 25s startup timeout) before playback ever starts
     act(() => {
       vi.advanceTimersByTime(25000);
     });
-    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+    expect(loadSource).toHaveBeenCalledTimes(1);
 
     // User clicks Play -> must NOT immediately trigger startup timeout on the next 1s tick
     paused = false;
@@ -1576,19 +1668,19 @@ describe("VideoPlayer", () => {
       fireEvent(video, new Event("play"));
       vi.advanceTimersByTime(1000);
     });
-    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+    expect(loadSource).toHaveBeenCalledTimes(1);
     expect(screen.queryByText(/reconnecting \(attempt/i)).not.toBeInTheDocument();
 
-    // If still no frames arrive after 20s of active unpaused waiting, startup timeout triggers reconnect
+    // If still no frames arrive after 25s of active unpaused waiting, startup timeout triggers reconnect
     act(() => {
-      vi.advanceTimersByTime(19000);
+      vi.advanceTimersByTime(24000);
     });
     expect(screen.getByText(/reconnecting \(attempt 1 of 5\)/i)).toBeInTheDocument();
 
     act(() => {
       vi.advanceTimersByTime(1000);
     });
-    expect(createPlayerMock).toHaveBeenCalledTimes(2);
+    expect(loadSource).toHaveBeenCalledTimes(2);
   });
 
   it("does not trigger a false active stall when the user scrubs backward in the live buffer", () => {
@@ -1605,7 +1697,7 @@ describe("VideoPlayer", () => {
         currentTime = val;
       },
     });
-    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+    expect(loadSource).toHaveBeenCalledTimes(1);
 
     // Advance playback to 25s
     act(() => {
@@ -1628,15 +1720,15 @@ describe("VideoPlayer", () => {
       });
     }
 
-    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+    expect(loadSource).toHaveBeenCalledTimes(1);
     expect(screen.queryByText(/reconnecting \(attempt/i)).not.toBeInTheDocument();
   });
 
-  it("auto-reconnects on HTMLVideoElement decode error even in mpegts MSE mode", () => {
+  it("auto-reconnects on HTMLVideoElement decode error even in HLS MSE mode", () => {
     vi.useFakeTimers();
     const { container } = renderPlayer();
     const video = container.querySelector("video") as HTMLVideoElement;
-    expect(createPlayerMock).toHaveBeenCalledTimes(1);
+    expect(loadSource).toHaveBeenCalledTimes(1);
 
     Object.defineProperty(video, "error", {
       configurable: true,
@@ -1652,7 +1744,7 @@ describe("VideoPlayer", () => {
     act(() => {
       vi.advanceTimersByTime(1000);
     });
-    expect(createPlayerMock).toHaveBeenCalledTimes(2);
+    expect(loadSource).toHaveBeenCalledTimes(2);
   });
 
   it("vertically centers the spinner/icon inside the Cinema reconnecting banner", () => {
@@ -1660,8 +1752,8 @@ describe("VideoPlayer", () => {
     renderPlayer();
 
     act(() => {
-      const cbs = listeners.get("loading_complete") ?? [];
-      cbs[cbs.length - 1]();
+      const cbs = listeners.get("error") ?? [];
+      cbs[cbs.length - 1]("error", { fatal: true, details: "fragLoadError" });
     });
 
     const alert = screen.getByRole("alert");
@@ -1710,7 +1802,7 @@ describe("VideoPlayer", () => {
     const reloadBtn = screen.getByRole("button", { name: /^reload$/i });
     await user.click(reloadBtn);
     expect(reloadBtn).toHaveClass("is-focused");
-    expect(createPlayerMock).toHaveBeenCalledTimes(2);
+    expect(loadSource).toHaveBeenCalledTimes(2);
 
     // 4. Tabbing/focusing second card in ChannelStrip syncs focusedIndex and Enter switches stream
     fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown", keyCode: 40 });
@@ -1726,9 +1818,13 @@ describe("VideoPlayer", () => {
     // 5. Terminal Error Overlay (422): focusing Back to Home syncs row/index, and focusing a quality pill re-activates pills
     act(() => {
       const errorCbs = listeners.get("error") ?? [];
-      errorCbs[errorCbs.length - 1]("NetworkError", "HttpStatusCodeInvalid", {
-        code: 422,
-        msg: "Unprocessable Content",
+      errorCbs[errorCbs.length - 1]("error", {
+        fatal: true,
+        details: "manifestLoadError",
+        response: {
+          code: 422,
+          msg: "Unprocessable Content",
+        },
       });
     });
 
@@ -1749,9 +1845,8 @@ describe("VideoPlayer", () => {
     expect(backToHomeBtn).not.toHaveClass("is-focused");
 
     fireEvent.keyDown(pill720, { key: "Enter", code: "Enter", keyCode: 13 });
-    expect(createPlayerMock).toHaveBeenLastCalledWith(
-      expect.objectContaining({ url: "/streams/s1/stream.ts?quality=720p60" }),
-      expect.any(Object),
+    expect(loadSource).toHaveBeenLastCalledWith(
+      expect.stringContaining("/streams/s1/index.m3u8?quality=720p60&client="),
     );
     unmount();
   });
@@ -1762,8 +1857,8 @@ describe("VideoPlayer", () => {
     const video = container.querySelector("video") as HTMLVideoElement;
 
     act(() => {
-      const cbs = listeners.get("loading_complete") ?? [];
-      cbs[cbs.length - 1]();
+      const cbs = listeners.get("error") ?? [];
+      cbs[cbs.length - 1]("error", { fatal: true, details: "fragLoadError" });
     });
 
     const reconnectBtn = screen.getByRole("button", { name: /reconnect now/i });
@@ -1829,8 +1924,8 @@ describe("VideoPlayer", () => {
     });
 
     act(() => {
-      const cbs = listeners.get("loading_complete") ?? [];
-      cbs[cbs.length - 1]();
+      const cbs = listeners.get("error") ?? [];
+      cbs[cbs.length - 1]("error", { fatal: true, details: "fragLoadError" });
     });
 
     // Open Channel Strip while reconnect banner is active
@@ -1868,10 +1963,10 @@ describe("VideoPlayer", () => {
     ).not.toBeNull();
   });
 
-  it("auto-selects native_hls on iOS Safari UA (even when mseLivePlayback is true), uses 25000ms startup timeout, and releases HLS session on quality change, pagehide, and unmount", () => {
+  it("auto-selects native_hls on iOS Safari UA (when hls.js is unsupported), uses 25000ms startup timeout, and releases HLS session on quality change, pagehide, and unmount", () => {
     vi.useFakeTimers();
     mockNavigatorCapabilities(IOS_SAFARI_UA, 5);
-    getFeatureListMock.mockReturnValue({ mseLivePlayback: true });
+    supportHls.mockReturnValue(false);
     mockCanPlayType({ "application/vnd.apple.mpegurl": "maybe" });
     const sendBeaconMock = vi.fn(() => true);
     Object.defineProperty(navigator, "sendBeacon", {
@@ -1880,7 +1975,7 @@ describe("VideoPlayer", () => {
     });
 
     const { container, unmount } = renderPlayer(runningStream, vi.fn(), null, { tvMode: true });
-    expect(createPlayerMock).not.toHaveBeenCalled();
+    expect(loadSource).not.toHaveBeenCalled();
 
     const video = container.querySelector("video") as HTMLVideoElement;
     Object.defineProperty(video, "paused", { configurable: true, value: false });
@@ -1944,7 +2039,7 @@ describe("VideoPlayer", () => {
 
   it("releases HLS session on unmount via sendBeacon and falls back to keepalive POST when sendBeacon fails", () => {
     mockNavigatorCapabilities(IOS_SAFARI_UA, 5);
-    getFeatureListMock.mockReturnValue({ mseLivePlayback: true });
+    supportHls.mockReturnValue(false);
     mockCanPlayType({ "application/vnd.apple.mpegurl": "maybe" });
     const sendBeaconMock = vi.fn(() => false);
     Object.defineProperty(navigator, "sendBeacon", {
@@ -1969,49 +2064,5 @@ describe("VideoPlayer", () => {
       method: "POST",
       keepalive: true,
     });
-  });
-
-  it("auto-selects native_ts on real LG webOS UA with canPlayType('video/mp2t') === 'maybe'", () => {
-    mockNavigatorCapabilities(LG_WEBOS_UA, 0);
-    getFeatureListMock.mockReturnValue({ mseLivePlayback: true });
-    mockCanPlayType({ "video/mp2t": "maybe" });
-    const sendBeaconMock = vi.fn(() => true);
-    Object.defineProperty(navigator, "sendBeacon", {
-      configurable: true,
-      value: sendBeaconMock,
-    });
-
-    const { container, unmount } = renderPlayer();
-    expect(createPlayerMock).not.toHaveBeenCalled();
-
-    const video = container.querySelector("video") as HTMLVideoElement;
-    expect(video.getAttribute("src")).toBe("/streams/s1/stream.ts?quality=1080p60");
-
-    unmount();
-    expect(sendBeaconMock).not.toHaveBeenCalled();
-  });
-
-  it("auto-selects mpegts on desktop UA when mseLivePlayback is true with expected live config", () => {
-    mockNavigatorCapabilities(DESKTOP_CHROME_UA, 0);
-    getFeatureListMock.mockReturnValue({ mseLivePlayback: true });
-    mockCanPlayType({});
-
-    renderPlayer();
-    expect(createPlayerMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        type: "mpegts",
-        isLive: true,
-        url: "/streams/s1/stream.ts?quality=1080p60",
-      }),
-      expect.objectContaining({
-        enableWorker: false,
-        enableStashBuffer: true,
-        stashInitialSize: 384 * 1024,
-        liveBufferLatencyChasing: false,
-        autoCleanupSourceBuffer: true,
-        autoCleanupMaxBackwardDuration: 30,
-        autoCleanupMinBackwardDuration: 15,
-      }),
-    );
   });
 });

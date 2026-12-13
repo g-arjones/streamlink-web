@@ -15,8 +15,6 @@ from pydantic import (
 MAX_CHANNEL = 9999
 ChannelNumber = Annotated[int, Field(strict=True, ge=1, le=MAX_CHANNEL)]
 
-PlayerMode = Literal["mpegts", "native", "hls"]
-
 
 def validate_http_url(value: str) -> str:
     """Trim whitespace and enforce an http:// or https:// URL with a non-empty host."""
@@ -59,7 +57,6 @@ class PersistedStream(BaseModel):
     name: str
     url: HttpUrlStr
     quality: str = "best"
-    pipeline: str = "direct_ts"
     is_offline: bool = False
     last_metadata: StreamMetadata | None = None
 
@@ -79,19 +76,16 @@ class StreamView(BaseModel):
     name: str
     url: str
     quality: str
-    pipeline: str
     is_favorite: bool
     viewer_count: int
-    stream_url: str = ""
     hls_url: str = ""
-    player_mode: PlayerMode
+    hls_live_sync_seconds: float = 6.0
+    ffmpeg_available: bool = True
     is_offline: bool = False
     last_metadata: StreamMetadata | None = None
 
     @model_validator(mode="after")
-    def _populate_stream_url(self) -> Self:
-        if not self.stream_url:
-            self.stream_url = f"/streams/{self.id}/stream.ts"
+    def _populate_hls_url(self) -> Self:
         if not self.hls_url:
             self.hls_url = f"/streams/{self.id}/index.m3u8"
         return self
@@ -115,7 +109,6 @@ class CreateStreamRequest(ChannelAssignment):
     name: OptionalNameStr = None
     url: HttpUrlStr
     quality: str = "best"
-    pipeline: str = "direct_ts"
 
 
 class UpdateStreamRequest(ChannelAssignment):
@@ -124,7 +117,6 @@ class UpdateStreamRequest(ChannelAssignment):
     name: OptionalNameStr = None
     url: HttpUrlStr | None = None
     quality: str | None = None
-    pipeline: str | None = None
     is_favorite: bool | None = None
 
 

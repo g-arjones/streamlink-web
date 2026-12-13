@@ -16,7 +16,6 @@ from streamlink_web.models import (
     AppState,
     CreateStreamRequest,
     PersistedStream,
-    PlayerMode,
     QuickPlayRequest,
     StreamMetadata,
     StreamView,
@@ -25,7 +24,7 @@ from streamlink_web.models import (
     WsStreamDeletedEvent,
     WsStreamUpdatedEvent,
 )
-from streamlink_web.pipelines.base import PipelineRegistry, StreamPipeline
+from streamlink_web.pipelines._ffmpeg import resolve_ffmpeg_binary
 from streamlink_web.store import StateStore
 from streamlink_web.streamlink_client import (
     OpenedStream,
@@ -50,7 +49,6 @@ class ViewerSession:
     """Active per-viewer Streamlink session and its lifecycle cleanup handle."""
 
     opened: OpenedStream
-    pipeline: StreamPipeline
     stop_event: threading.Event
     _entry: _StreamEntry
     _manager: StreamManager
@@ -85,7 +83,6 @@ class _StreamEntry:
     name: str
     url: str
     quality: str
-    pipeline: str
     channel_number: int | None = None
     is_favorite: bool = True
     is_offline: bool = False
@@ -124,14 +121,13 @@ class StreamManager:
         config: AppConfig,
         store: StateStore,
         client: StreamlinkClient,
-        pipelines: PipelineRegistry,
         ws_manager: ConnectionManager,
         on_stream_invalidated: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         self._config = config
+        self._ffmpeg_available = resolve_ffmpeg_binary(config.ffmpeg_path) is not None
         self._store = store
         self._client = client
-        self._pipelines = pipelines
         self._ws_manager = ws_manager
         self._on_stream_invalidated = on_stream_invalidated
 
@@ -178,7 +174,6 @@ class StreamManager:
                 name=persisted.name,
                 url=persisted.url,
                 quality=persisted.quality,
-                pipeline=persisted.pipeline,
                 is_favorite=True,
                 is_offline=persisted.is_offline,
                 last_metadata=persisted.last_metadata,
@@ -256,16 +251,8 @@ class StreamManager:
         if self._shutting_down:
             raise RuntimeError("StreamManager is shutting down")
 
-        pipeline_name = (
-            req.pipeline
-            if "pipeline" in req.model_fields_set
-            else self._config.default_pipeline
-        )
-        self._require_pipeline(pipeline_name)
         raw_quality = (
-            req.quality
-            if "quality" in req.model_fields_set
-            else self._config.default_quality
+            req.quality if "quality" in req.model_fields_set else self._config.default_quality
         )
         quality = _normalize_quality(raw_quality, self._config.default_quality)
 
@@ -274,7 +261,6 @@ class StreamManager:
             name=req.name or _default_name(req.url),
             url=req.url,
             quality=quality,
-            pipeline=pipeline_name,
             is_favorite=True,
         )
         async with entry.lock:
@@ -288,9 +274,7 @@ class StreamManager:
 
             return await self._broadcast_entry(entry, snapshot=len(channels) > 1)
 
-    def _plan_channels(
-        self, entry: _StreamEntry, requested: int | None
-    ) -> dict[str, int]:
+    def _plan_channels(self, entry: _StreamEntry, requested: int | None) -> dict[str, int]:
         """Plan a single contiguous shift, treating the edited slot as vacant."""
         occupied = {
             other.channel_number: other.id
@@ -320,8 +304,6 @@ class StreamManager:
             if self._entries.get(stream_id) is not entry:
                 raise KeyError(stream_id)
 
-            pipeline = req.pipeline if req.pipeline is not None else entry.pipeline
-            self._require_pipeline(pipeline)
             favorite = req.is_favorite if req.is_favorite is not None else entry.is_favorite
             if not favorite and req.channel_number is not None:
                 raise ValueError("Only favorites can have a channel number")
@@ -344,7 +326,6 @@ class StreamManager:
                     name_is_auto=entry.name_is_auto and req.name is None,
                     url=req.url if req.url is not None else entry.url,
                     quality=_normalize_quality(req.quality, entry.quality),
-                    pipeline=pipeline,
                     is_favorite=favorite,
                     channel_number=channels.get(entry.id, entry.channel_number)
                     if favorite
@@ -358,7 +339,6 @@ class StreamManager:
                 entry.name_is_auto = updated.name_is_auto
                 entry.url = updated.url
                 entry.quality = updated.quality
-                entry.pipeline = updated.pipeline
                 entry.is_favorite = updated.is_favorite
                 entry.channel_number = updated.channel_number
                 entry.is_offline = updated.is_offline
@@ -398,8 +378,6 @@ class StreamManager:
         """Create an ephemeral non-persisted stream without probing upstream."""
         if self._shutting_down:
             raise RuntimeError("StreamManager is shutting down")
-        pipeline_name = self._config.default_pipeline
-        self._require_pipeline(pipeline_name)
         quality = _normalize_quality(req.quality, self._config.default_quality)
 
         name_is_auto = req.name is None
@@ -410,7 +388,6 @@ class StreamManager:
             name=name,
             url=req.url,
             quality=quality,
-            pipeline=pipeline_name,
             is_favorite=False,
             name_is_auto=name_is_auto,
         )
@@ -431,7 +408,6 @@ class StreamManager:
         entry = self._require_entry(stream_id)
         url = entry.url
         target_quality = _normalize_quality(quality, entry.quality)
-        pipeline = self._require_pipeline(entry.pipeline)
 
         try:
             opened = await self._open_stream_with_cancel(url, target_quality)
@@ -459,7 +435,6 @@ class StreamManager:
 
                 viewer = ViewerSession(
                     opened=opened,
-                    pipeline=pipeline,
                     stop_event=threading.Event(),
                     _entry=entry,
                     _manager=self,
@@ -653,18 +628,6 @@ class StreamManager:
             raise KeyError(stream_id)
         return entry
 
-    def _require_pipeline(self, name: str) -> StreamPipeline:
-        try:
-            return self._pipelines.get(name)
-        except KeyError as exc:
-            raise ValueError(f"Unknown pipeline: {name}") from exc
-
-    def _resolve_player_mode(self, pipeline_name: str) -> PlayerMode:
-        try:
-            return self._pipelines.get(pipeline_name).player_mode
-        except KeyError:
-            return "mpegts"
-
     def _generate_id(self) -> str:
         stream_id = uuid.uuid4().hex[:12]
         while stream_id in self._entries:
@@ -678,10 +641,10 @@ class StreamManager:
             name=entry.name,
             url=entry.url,
             quality=entry.quality,
-            pipeline=entry.pipeline,
             is_favorite=entry.is_favorite,
             viewer_count=len(entry.active_viewers),
-            player_mode=self._resolve_player_mode(entry.pipeline),
+            hls_live_sync_seconds=self._config.hls_live_sync_seconds,
+            ffmpeg_available=self._ffmpeg_available,
             is_offline=entry.is_offline,
             last_metadata=entry.last_metadata,
         )
@@ -705,9 +668,7 @@ class StreamManager:
         for stream_id, number in channels.items():
             entries[stream_id].channel_number = number
 
-    async def _broadcast_entry(
-        self, entry: _StreamEntry, *, snapshot: bool = False
-    ) -> StreamView:
+    async def _broadcast_entry(self, entry: _StreamEntry, *, snapshot: bool = False) -> StreamView:
         async with self._broadcast_lock:
             view = self._build_view(entry)
             if not self._shutting_down and self._entries.get(entry.id) is entry:

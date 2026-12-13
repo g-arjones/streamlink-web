@@ -157,6 +157,7 @@ async function startE2eServer(port: number, dataDir: string): Promise<RunningSer
 test("TV-first Cinema Spotlight & Standard Mode: D-pad navigation, live WS sync, per-viewer quality, channel strip, quick play handoff, offline detection, persistence, and mode toggle", async ({
   browser,
 }) => {
+  test.setTimeout(120_000);
   const port = await getFreePort();
   const dataDir = mkdtempSync(join(tmpdir(), "streamlink-web-e2e-"));
   let server: RunningServer | null = null;
@@ -274,12 +275,13 @@ test("TV-first Cinema Spotlight & Standard Mode: D-pad navigation, live WS sync,
     ).toBeFocused();
 
     const qualitySwitchResponsePromise = page2.waitForResponse(
-      (res) => res.url().includes("/stream.ts") && res.url().includes("quality=1080p60"),
+      (res) => res.url().includes("/index.m3u8") && res.url().includes("quality=1080p60"),
     );
     await page2.keyboard.press("Enter");
     const switchResponse = await qualitySwitchResponsePromise;
     expect(switchResponse.status()).toBe(200);
 
+    await page2.keyboard.press("ArrowUp");
     await expect(page2.getByRole("button", { name: "Quality: 1080p60" })).toBeVisible();
     await page1.keyboard.press("ArrowUp");
     await expect(page1.getByRole("button", { name: "Quality: 720p60" })).toBeVisible();
@@ -411,7 +413,7 @@ test("TV-first Cinema Spotlight & Standard Mode: D-pad navigation, live WS sync,
     // 9. Offline detection, restart server persistence, and TV Mode switch toggle on Page 1.
     let offlineStreamRequests = 0;
     const countOfflineStreamRequests = (req: Request) => {
-      if (req.url().includes("/stream.ts")) {
+      if (req.url().includes("/index.m3u8")) {
         offlineStreamRequests += 1;
       }
     };
@@ -498,37 +500,36 @@ test("TV-first Cinema Spotlight & Standard Mode: D-pad navigation, live WS sync,
     );
     await expect(page1.getByRole("button", { name: "Add Favorite" })).toBeVisible();
 
-    // 10. Verify desktop & webOS-UA playback via live FfmpegTsRemuxPipeline (/stream.ts)
-    //     and exercise the live on-demand HLS endpoints (/index.m3u8, segment, /hls/release).
+    // 10. Both players share one HLS session for the same stream and quality.
     const streamsRes = await fetch(`${baseUrl}/api/streams`);
     expect(streamsRes.ok).toBe(true);
     const persistedStreams = (await streamsRes.json()) as Array<{
       id: string;
       name: string;
-      stream_url: string;
+      hls_live_sync_seconds: number;
       hls_url: string;
     }>;
     const targetStream = persistedStreams.find((s) => s.name === "e2echan");
     expect(targetStream).toBeDefined();
     const targetId = targetStream!.id;
-    expect(targetStream!.stream_url).toBe(`/streams/${targetId}/stream.ts`);
+    expect(targetStream!.hls_live_sync_seconds).toBe(6);
     expect(targetStream!.hls_url).toBe(`/streams/${targetId}/index.m3u8`);
 
     const page1StreamResponses: number[] = [];
     const page2StreamResponses: number[] = [];
-    let unexpectedHlsRequests = 0;
+    let unexpectedTsRequests = 0;
     const onPage1Response = (res: Response) => {
-      if (res.url().includes(`/streams/${targetId}/stream.ts`)) {
+      if (res.url().includes(`/streams/${targetId}/index.m3u8`)) {
         page1StreamResponses.push(res.status());
-      } else if (res.url().includes(`/streams/${targetId}/index.m3u8`)) {
-        unexpectedHlsRequests += 1;
+      } else if (res.url().includes(`/streams/${targetId}/stream.ts`)) {
+        unexpectedTsRequests += 1;
       }
     };
     const onPage2Response = (res: Response) => {
-      if (res.url().includes(`/streams/${targetId}/stream.ts`)) {
+      if (res.url().includes(`/streams/${targetId}/index.m3u8`)) {
         page2StreamResponses.push(res.status());
-      } else if (res.url().includes(`/streams/${targetId}/index.m3u8`)) {
-        unexpectedHlsRequests += 1;
+      } else if (res.url().includes(`/streams/${targetId}/stream.ts`)) {
+        unexpectedTsRequests += 1;
       }
     };
     page1.on("response", onPage1Response);
@@ -541,8 +542,8 @@ test("TV-first Cinema Spotlight & Standard Mode: D-pad navigation, live WS sync,
     ]);
 
     await Promise.all([
-      waitForVideoPlayback(page1, "Page 1 remux TS playback"),
-      waitForVideoPlayback(page2, "Page 2 webOS-UA remux TS playback"),
+      waitForVideoPlayback(page1, "Page 1 fMP4 HLS playback"),
+      waitForVideoPlayback(page2, "Page 2 webOS-UA fMP4 HLS playback"),
     ]);
 
     page1.off("response", onPage1Response);
@@ -550,12 +551,16 @@ test("TV-first Cinema Spotlight & Standard Mode: D-pad navigation, live WS sync,
 
     expect(page1StreamResponses).toContain(200);
     expect(page2StreamResponses).toContain(200);
-    expect(unexpectedHlsRequests).toBe(0);
-    await expect.poll(async () => await fetchStreamViewerCount(baseUrl, "e2echan")).toBe(2);
-    await expect.poll(async () => (await fetchE2eStats(baseUrl)).active_processes).toBe(2);
+    expect(unexpectedTsRequests).toBe(0);
+    await expect.poll(async () => await fetchStreamViewerCount(baseUrl, "e2echan")).toBe(1);
+    await expect.poll(async () => (await fetchE2eStats(baseUrl)).active_processes).toBe(1);
 
     await page1.keyboard.press("ArrowUp");
     await page1.getByRole("button", { name: "Home" }).click();
+    await expect.poll(async () => (await fetchE2eStats(baseUrl)).active_processes).toBe(1);
+    const stillPlaying = page2.locator("video");
+    const lastTime = await stillPlaying.evaluate((video: HTMLVideoElement) => video.currentTime);
+    await waitForVideoPlayback(page2, "second viewer after first exits", lastTime + 1);
     await page2.keyboard.press("ArrowUp");
     await expect(page2.getByTestId("player-controls")).toHaveAttribute("aria-hidden", "false");
     await page2.keyboard.press("Escape");
@@ -566,14 +571,18 @@ test("TV-first Cinema Spotlight & Standard Mode: D-pad navigation, live WS sync,
     await expect.poll(async () => await fetchStreamViewerCount(baseUrl, "e2echan")).toBe(0);
     await expect.poll(async () => (await fetchE2eStats(baseUrl)).active_processes).toBe(0);
 
-    // Exercise live on-demand HLS playlist, MPEG-TS segment, viewer_count, and release cleanup.
+    // Exercise live on-demand HLS playlist, initialization file, media fragment, viewer_count, and release cleanup.
     const hlsPlaylistRes = await fetch(
       `${baseUrl}/streams/${targetId}/index.m3u8?quality=1080p60&client=e2e-ios`,
     );
     expect(hlsPlaylistRes.status).toBe(200);
     const playlistText = await hlsPlaylistRes.text();
     expect(playlistText).toContain("#EXT-X-START:");
-    const segmentMatch = playlistText.match(/^(hls\/[^/\s]+\/seg_00000\.ts)$/m);
+    const initPath = playlistText.match(/#EXT-X-MAP:URI="([^"]+init\.mp4)"/)?.[1];
+    expect(initPath).toBeTruthy();
+    const init = await fetch(`${baseUrl}/streams/${targetId}/${initPath}`);
+    expect(Buffer.from(await init.arrayBuffer()).toString("ascii", 4, 8)).toBe("ftyp");
+    const segmentMatch = playlistText.match(/^(hls\/[^/\s]+\/seg_00000\.m4s)$/m);
     expect(segmentMatch).not.toBeNull();
     const firstSegmentPath = segmentMatch![1];
 
@@ -581,7 +590,7 @@ test("TV-first Cinema Spotlight & Standard Mode: D-pad navigation, live WS sync,
     expect(segRes.status).toBe(200);
     const segBytes = new Uint8Array(await segRes.arrayBuffer());
     expect(segBytes.length).toBeGreaterThanOrEqual(188);
-    expect(segBytes[0]).toBe(0x47);
+    expect(Buffer.from(segBytes).includes("moof")).toBe(true);
 
     await expect.poll(async () => await fetchStreamViewerCount(baseUrl, "e2echan")).toBe(1);
     await expect.poll(async () => (await fetchE2eStats(baseUrl)).active_processes).toBe(1);
@@ -671,5 +680,105 @@ test("numeric TV tuning and live channel edits preserve playback and focus", asy
     await Promise.all([desktop.close(), tv.close()]);
     await server.stop();
     rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("HLS catches up after starvation and preserves a deliberate pause until Go Live or expiry", async ({
+  page,
+}) => {
+  test.setTimeout(100_000);
+  const dir = mkdtempSync(join(tmpdir(), "streamlink-web-sync-"));
+  const server = await startE2eServer(await getFreePort(), dir);
+  const { baseUrl } = server;
+  let gate: Promise<void> | undefined;
+  let releaseFragments: () => void = () => {};
+  const holdFragments = () => {
+    gate = new Promise<void>((resolve) => {
+      releaseFragments = resolve;
+    });
+  };
+  await page.route("**/*.m4s", async (route) => {
+    await gate;
+    // Catch-up seeks can abort requests that are no longer relevant.
+    if (!route.request().failure()) await route.continue();
+  });
+  try {
+    const created = await page.request.post(baseUrl + "/api/streams", {
+      data: { name: "Live", url: "https://twitch.tv/live" },
+    });
+    const { id } = await created.json();
+    await page.goto(baseUrl + "/watch/" + id);
+    await waitForVideoPlayback(page, "Live");
+    const video = page.locator("video");
+    const time = () => video.evaluate((v: HTMLVideoElement) => v.currentTime);
+    const source = () => video.evaluate((v: HTMLVideoElement) => v.currentSrc);
+    const initialSource = await source();
+    expect(initialSource).toMatch(/^blob:/);
+    const status = page.locator(".cinema-player__stats-pill");
+
+    holdFragments();
+    await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.readyState)).toBeLessThan(3);
+    const stalledAt = await time();
+    // Exceed the ten-second threshold while playlist refreshes still arrive.
+    await expect.poll(time, { timeout: 16_000 }).toBeGreaterThan(stalledAt + 3);
+    const jumpedTo = await time();
+    releaseFragments();
+    await waitForVideoPlayback(page, "Automatic catch-up", jumpedTo + 0.5);
+    await expect(status).toContainText("LIVE");
+    expect(await source()).toBe(initialSource);
+
+    await page.keyboard.press("ArrowUp");
+    await page.getByRole("button", { name: "Pause", exact: true }).click();
+    await expect(status).toContainText("PAUSED");
+    const pausedAt = await time();
+    await page.waitForTimeout(11_000);
+    expect(await time()).toBeCloseTo(pausedAt, 1);
+    await page.getByRole("button", { name: "Play", exact: true }).click();
+    await waitForVideoPlayback(page, "Resume at 1×", pausedAt + 2);
+    expect(await time()).toBeLessThan(pausedAt + 4);
+    expect(await video.evaluate((v: HTMLVideoElement) => v.playbackRate)).toBe(1);
+    await expect(status).toContainText("DELAYED");
+    const beforeLive = await time();
+    await page.getByRole("button", { name: "Go Live" }).click();
+    await waitForVideoPlayback(page, "Go Live", beforeLive + 5);
+    await expect(status).toContainText("LIVE");
+
+    // Shorten only the test playlist to simulate a pause past retained history.
+    holdFragments();
+    await page.keyboard.press("ArrowUp");
+    await page.getByRole("button", { name: "Pause", exact: true }).click();
+    const oldPosition = await time();
+    const bufferEnd = await video.evaluate((v: HTMLVideoElement) =>
+      v.buffered.end(v.buffered.length - 1),
+    );
+    let start = 0;
+    await page.route("**/index.m3u8?*", async (route) => {
+      const response = await route.fetch();
+      const [header, ...segments] = (await response.text()).split("#EXTINF:");
+      const sequence = Number(header.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/)?.[1]);
+      const first = sequence + segments.length - 3;
+      // Test source has two-second segments and starts at sequence zero.
+      start = first * 2;
+      const body =
+        header.replace(/#EXT-X-MEDIA-SEQUENCE:\d+/, "#EXT-X-MEDIA-SEQUENCE:" + first) +
+        "#EXTINF:" +
+        segments.slice(-3).join("#EXTINF:");
+      await route.fulfill({ response, body });
+    });
+    await expect.poll(() => start).toBeGreaterThan(bufferEnd + 1);
+    // Keep the last requested fragment blocked until Play checks availability.
+    // Otherwise that fragment can bridge the gap before the play event.
+    await page.getByRole("button", { name: "Play", exact: true }).click();
+    await expect(status).toContainText("LIVE", { timeout: 3000 });
+    releaseFragments();
+    await waitForVideoPlayback(page, "Expired pause", oldPosition + 4);
+    await expect(status).toContainText("LIVE");
+    expect(await source()).toBe(initialSource);
+    expect((await fetchE2eStats(baseUrl)).open_count).toBe(1);
+  } finally {
+    releaseFragments();
+    await page.close();
+    await server.stop();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

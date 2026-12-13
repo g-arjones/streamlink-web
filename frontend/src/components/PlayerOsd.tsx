@@ -2,6 +2,7 @@ import "../styles/primitives.css";
 import "../styles/video-player.css";
 import {
   Home,
+  Radio,
   Maximize,
   Minimize,
   Pause,
@@ -24,6 +25,7 @@ export type OsdButtonId =
   | "home"
   | "play_pause"
   | "mute"
+  | "go_live"
   | "reload"
   | "quality"
   | "channels"
@@ -53,6 +55,7 @@ export interface PlayerOsdProps {
   onTogglePlayPause: () => void;
   onToggleMute: () => void;
   onVolumeChange: (nextVolume: number) => void;
+  onGoLive?: () => void;
   onReload: () => void;
   onToggleQualityPicker: () => void;
   onSelectQuality: (quality: string) => void;
@@ -70,8 +73,10 @@ export interface PlayerOsdProps {
 export function buildOsdButtonOrder(
   canSwitchChannels: boolean,
   canFullscreen: boolean,
+  delayed = false,
 ): OsdButtonId[] {
   const buttons: OsdButtonId[] = ["home", "play_pause", "mute", "reload", "quality"];
+  if (delayed) buttons.splice(3, 0, "go_live");
   if (canSwitchChannels) {
     buttons.push("channels");
   }
@@ -109,6 +114,7 @@ export function PlayerOsd({
   onTogglePlayPause,
   onToggleMute,
   onVolumeChange,
+  onGoLive,
   onReload,
   onToggleQualityPicker,
   onSelectQuality,
@@ -122,8 +128,8 @@ export function PlayerOsd({
   const theme = useMemo(() => resolvePlatformTheme(stream), [stream]);
   const canSwitchChannels = channels.length > 1;
   const buttonOrder = useMemo(
-    () => buildOsdButtonOrder(canSwitchChannels, canFullscreen),
-    [canSwitchChannels, canFullscreen],
+    () => buildOsdButtonOrder(canSwitchChannels, canFullscreen, Boolean(onGoLive)),
+    [canSwitchChannels, canFullscreen, onGoLive],
   );
   const clampedIndex = Math.max(0, Math.min(focusedButtonIndex, buttonOrder.length - 1));
   const buttonRefs = useRef<Partial<Record<OsdButtonId, HTMLButtonElement | null>>>({});
@@ -155,13 +161,12 @@ export function PlayerOsd({
   if (stats.width > 0 && stats.height > 0) {
     statsItems.push(`${stats.width}x${stats.height}`);
   }
+  if (stats.latencySeconds != null) {
+    statsItems.push(`delay ${stats.latencySeconds.toFixed(1)}s`);
+  }
   if (stats.bufferedSeconds !== null) {
     statsItems.push(`buf ${stats.bufferedSeconds.toFixed(1)}s`);
   }
-  if (stats.speedKbps !== null) {
-    statsItems.push(`${stats.speedKbps} KB/s`);
-  }
-
   const indexOf = (id: OsdButtonId): number => buttonOrder.indexOf(id);
   const isButtonFocused = (id: OsdButtonId): boolean =>
     mainRowFocusActive && buttonOrder[clampedIndex] === id;
@@ -187,7 +192,7 @@ export function PlayerOsd({
         <div className={`cinema-player__stats-pill${isPaused ? " is-paused" : ""}`}>
           <span className="cinema-player__live-dot" aria-hidden="true" />
           <span>
-            {isPaused ? "PAUSED" : "LIVE"}
+            {isPaused ? "PAUSED" : onGoLive ? "DELAYED" : "LIVE"}
             {statsItems.length > 0 ? ` · ${statsItems.join(" · ")}` : ""}
           </span>
         </div>
@@ -329,6 +334,28 @@ export function PlayerOsd({
                 </label>
               )}
 
+              {onGoLive && (
+                <button
+                  ref={(el) => {
+                    buttonRefs.current.go_live = el;
+                  }}
+                  type="button"
+                  tabIndex={visible ? 0 : -1}
+                  className={`cinema-osd-btn cinema-focusable${isButtonFocused("go_live") ? " is-focused" : ""}`}
+                  onFocus={() => {
+                    onFocusedButtonIndexChange(indexOf("go_live"));
+                    onUserActivity();
+                  }}
+                  onMouseEnter={() => {
+                    onFocusedButtonIndexChange(indexOf("go_live"));
+                    onUserActivity();
+                  }}
+                  onClick={onGoLive}
+                >
+                  <Radio size={18} aria-hidden="true" />
+                  <span>Go Live</span>
+                </button>
+              )}
               <button
                 ref={(el) => {
                   buttonRefs.current.reload = el;

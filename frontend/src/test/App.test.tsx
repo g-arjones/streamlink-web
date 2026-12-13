@@ -5,27 +5,23 @@ import * as api from "../api/client";
 import type { StreamView } from "../api/types";
 import * as socketHook from "../api/useStreamsSocket";
 
-const createPlayerMock = vi.fn((..._args: unknown[]) => ({
-  attachMediaElement: vi.fn(),
-  load: vi.fn(),
-  play: vi.fn(),
-  pause: vi.fn(),
-  unload: vi.fn(),
-  detachMediaElement: vi.fn(),
+const loadSource = vi.fn();
+const createPlayerMock = vi.fn(() => ({
+  attachMedia: vi.fn(),
+  loadSource,
   destroy: vi.fn(),
   on: vi.fn(),
-  off: vi.fn(),
 }));
-
-vi.mock("mpegts.js", () => ({
-  default: {
-    getFeatureList: () => ({ mseLivePlayback: true }),
-    createPlayer: (...args: unknown[]) => createPlayerMock(...args),
-    Events: {
-      ERROR: "error",
-      LOADING_COMPLETE: "loading_complete",
-      STATISTICS_INFO: "statistics_info",
-    },
+vi.mock("hls.js", () => ({
+  default: class {
+    static isSupported() {
+      return true;
+    }
+    static Events = { ERROR: "error" };
+    static ErrorDetails = { MANIFEST_LOAD_ERROR: "manifestLoadError" };
+    constructor() {
+      return createPlayerMock();
+    }
   },
 }));
 
@@ -43,13 +39,11 @@ const runningStream: StreamView = {
   name: "Channel One",
   url: "https://twitch.tv/one",
   quality: "1080p60",
-  pipeline: "direct_ts",
   channel_number: 100,
   is_favorite: true,
   viewer_count: 1,
-  stream_url: "/streams/s1/stream.ts",
   hls_url: "/streams/s1/index.m3u8",
-  player_mode: "mpegts",
+  hls_live_sync_seconds: 6,
   is_offline: false,
   last_metadata: {
     plugin: "twitch",
@@ -67,13 +61,11 @@ const secondStream: StreamView = {
   name: "Channel Two",
   url: "https://kick.com/two",
   quality: "720p",
-  pipeline: "direct_ts",
   channel_number: 200,
   is_favorite: true,
   viewer_count: 0,
-  stream_url: "/streams/s2/stream.ts",
   hls_url: "/streams/s2/index.m3u8",
-  player_mode: "mpegts",
+  hls_live_sync_seconds: 6,
   is_offline: false,
   last_metadata: {
     plugin: "kick",
@@ -91,13 +83,11 @@ const quickPlayArrivalStream: StreamView = {
   name: "Quick Play Live",
   url: "https://twitch.tv/qplive",
   quality: "best",
-  pipeline: "direct_ts",
   channel_number: null,
   is_favorite: false,
   viewer_count: 0,
-  stream_url: "/streams/qp1/stream.ts",
   hls_url: "/streams/qp1/index.m3u8",
-  player_mode: "mpegts",
+  hls_live_sync_seconds: 6,
   is_offline: false,
   last_metadata: null,
 };
@@ -293,9 +283,8 @@ describe("App routing and state wiring", () => {
 
     expect(screen.getByTestId("player-controls")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /quality/i })).toHaveTextContent("720p60");
-    expect(createPlayerMock).toHaveBeenCalledWith(
-      expect.objectContaining({ url: "/streams/s1/stream.ts?quality=720p60" }),
-      expect.any(Object),
+    expect(loadSource).toHaveBeenLastCalledWith(
+      expect.stringContaining("/streams/s1/index.m3u8?quality=720p60&client="),
     );
 
     await user.click(screen.getByRole("button", { name: /^home$/i }));
@@ -461,9 +450,13 @@ describe("App routing and state wiring", () => {
       const errorCall = latestPlayer.on.mock.calls.find((call: unknown[]) => call[0] === "error");
       expect(errorCall).toBeDefined();
       act(() => {
-        (errorCall[1] as (...args: unknown[]) => void)("NetworkError", "HttpStatusCodeInvalid", {
-          code: 410,
-          msg: "Gone",
+        (errorCall[1] as (...args: unknown[]) => void)("error", {
+          fatal: true,
+          details: "manifestLoadError",
+          response: {
+            code: 410,
+            msg: "Gone",
+          },
         });
       });
     };
@@ -516,9 +509,8 @@ describe("App routing and state wiring", () => {
 
     expect(screen.getByTestId("player-controls")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /quality/i })).toHaveTextContent("720p60");
-    expect(createPlayerMock).toHaveBeenLastCalledWith(
-      expect.objectContaining({ url: "/streams/s1/stream.ts?quality=720p60" }),
-      expect.any(Object),
+    expect(loadSource).toHaveBeenLastCalledWith(
+      expect.stringContaining("/streams/s1/index.m3u8?quality=720p60&client="),
     );
 
     // Zap to s2 via ChannelStrip (ArrowDown -> ArrowRight -> Enter)
@@ -534,9 +526,8 @@ describe("App routing and state wiring", () => {
 
     // New channel starts at its saved default quality ("720p") rather than stale 720p60
     expect(screen.getByRole("button", { name: /quality/i })).toHaveTextContent("720p");
-    expect(createPlayerMock).toHaveBeenLastCalledWith(
-      expect.objectContaining({ url: "/streams/s2/stream.ts?quality=720p" }),
-      expect.any(Object),
+    expect(loadSource).toHaveBeenLastCalledWith(
+      expect.stringContaining("/streams/s2/index.m3u8?quality=720p&client="),
     );
 
     // Zap back to s1 via CH+ (keyCode 427) — still uses replaceState without pushing history
@@ -625,13 +616,11 @@ describe("App routing and state wiring", () => {
       name: "Quick Play Race",
       url: "https://twitch.tv/qprace",
       quality: "best",
-      pipeline: "direct_ts",
       channel_number: null,
       is_favorite: false,
       viewer_count: 0,
-      stream_url: "/streams/qp-race/stream.ts",
       hls_url: "/streams/qp-race/index.m3u8",
-      player_mode: "mpegts",
+      hls_live_sync_seconds: 6,
       is_offline: false,
       last_metadata: null,
     };

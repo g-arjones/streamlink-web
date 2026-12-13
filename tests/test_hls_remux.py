@@ -27,7 +27,7 @@ from streamlink_web.pipelines.hls_remux import (
 )
 from streamlink_web.streamlink_client import OpenedStream
 
-_SESSION_URI_RE = re.compile(r"hls/([a-f0-9]+)/seg_\d+\.ts")
+_SESSION_URI_RE = re.compile(r"hls/([a-f0-9]+)/seg_\d+\.m4s")
 
 
 def _require_ffmpeg() -> str:
@@ -41,6 +41,7 @@ def _generate_mpegts_sample(
     ffmpeg: str,
     *,
     include_video: bool,
+    audio_codec: str = "aac",
     duration_seconds: int = 6,
 ) -> bytes:
     cmd = [ffmpeg, "-hide_banner", "-loglevel", "error"]
@@ -49,12 +50,12 @@ def _generate_mpegts_sample(
     cmd.extend(["-f", "lavfi", "-i", "sine=frequency=440", "-t", str(duration_seconds)])
     if include_video:
         cmd.extend(["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "30"])
-    cmd.extend(["-c:a", "aac", "-f", "mpegts", "pipe:1"])
+    cmd.extend(["-c:a", audio_codec, "-f", "mpegts", "pipe:1"])
     result = subprocess.run(cmd, check=True, capture_output=True)
     return result.stdout
 
 
-def _probe_mpegts_file(path: Path) -> dict[str, object]:
+def _probe_fragment(path: Path) -> dict[str, object]:
     ffprobe = shutil.which("ffprobe")
     if ffprobe is None:
         pytest.skip("ffprobe binary not available on PATH")
@@ -67,8 +68,9 @@ def _probe_mpegts_file(path: Path) -> dict[str, object]:
             "-print_format",
             "json",
             "-show_streams",
-            str(path),
+            "pipe:0",
         ],
+        input=(path.parent / "init.mp4").read_bytes() + path.read_bytes(),
         check=True,
         capture_output=True,
     )
@@ -171,8 +173,9 @@ def test_inject_ext_x_start_scales_with_target_duration() -> None:
         "#EXT-X-VERSION:3\n"
         "#EXT-X-TARGETDURATION:2\n"
         "#EXTINF:2.0,\n"
-        "hls/abc/seg_00000.ts\n"
+        "hls/abc/seg_00000.m4s\n"
     )
+    assert "TIME-OFFSET=-3.25," in inject_ext_x_start(playlist_2s, 3.25)
     injected_2s = inject_ext_x_start(playlist_2s)
     lines_2s = injected_2s.splitlines()
     assert lines_2s[0] == "#EXTM3U"
@@ -184,7 +187,7 @@ def test_inject_ext_x_start_scales_with_target_duration() -> None:
         "#EXT-X-VERSION:3\n"
         "#EXT-X-TARGETDURATION:5\n"
         "#EXTINF:5.0,\n"
-        "hls/abc/seg_00000.ts\n"
+        "hls/abc/seg_00000.m4s\n"
     )
     injected_5s = inject_ext_x_start(playlist_5s)
     lines_5s = injected_5s.splitlines()
@@ -233,18 +236,22 @@ async def test_hls_manager_produces_playlist_segments_and_rejects_traversal(
         match = _SESSION_URI_RE.search(playlist)
         assert match is not None
         session_id = match.group(1)
-        assert f"hls/{session_id}/seg_00000.ts" in playlist
+        assert f"hls/{session_id}/seg_00000.m4s" in playlist
 
-        seg_path = mgr.get_segment_path("s1", session_id, "seg_00000.ts")
+        seg_path = mgr.get_segment_path("s1", session_id, "seg_00000.m4s")
         assert seg_path is not None
         assert seg_path.is_file()
-        assert seg_path.read_bytes()[:1] == b"\x47"
+        assert f'#EXT-X-MAP:URI="hls/{session_id}/init.mp4"' in playlist
+        init = mgr.get_segment_path("s1", session_id, "init.mp4")
+        assert init is not None and init.read_bytes()[4:8] == b"ftyp"
+        assert {s["codec_name"] for s in _probe_fragment(seg_path)["streams"]} == {"h264", "aac"}
+        assert mgr.get_segment_path("s1", session_id, "../init.mp4") is None
 
         assert mgr.get_segment_path("s1", session_id, "../index.m3u8") is None
         assert mgr.get_segment_path("s1", session_id, "seg_00000.txt") is None
-        assert mgr.get_segment_path("s1", session_id, "seg_00000.ts\n") is None
-        assert mgr.get_segment_path("s1", "unknown_session", "seg_00000.ts") is None
-        assert mgr.get_segment_path("other_stream", session_id, "seg_00000.ts") is None
+        assert mgr.get_segment_path("s1", session_id, "seg_00000.m4s\n") is None
+        assert mgr.get_segment_path("s1", "unknown_session", "seg_00000.m4s") is None
+        assert mgr.get_segment_path("other_stream", session_id, "seg_00000.m4s") is None
     finally:
         await mgr.shutdown()
 
@@ -255,9 +262,10 @@ async def test_hls_manager_produces_playlist_segments_and_rejects_traversal(
 
 
 @pytest.mark.asyncio
-async def test_hls_manager_handles_audio_only_stream() -> None:
+@pytest.mark.parametrize("codec", ["aac", "mp3"])
+async def test_hls_manager_handles_audio_only_stream(codec: str) -> None:
     ffmpeg = _require_ffmpeg()
-    sample = _generate_mpegts_sample(ffmpeg, include_video=False, duration_seconds=6)
+    sample = _generate_mpegts_sample(ffmpeg, include_video=False, audio_codec=codec)
 
     async def open_viewer(stream_id: str, quality: str | None) -> _FakeViewerSession:
         fd = _TrackingBytesIO(sample)
@@ -278,13 +286,13 @@ async def test_hls_manager_handles_audio_only_stream() -> None:
         match = _SESSION_URI_RE.search(playlist)
         assert match is not None
         session_id = match.group(1)
-        seg_path = mgr.get_segment_path("s1", session_id, "seg_00000.ts")
+        seg_path = mgr.get_segment_path("s1", session_id, "seg_00000.m4s")
         assert seg_path is not None
         assert seg_path.is_file()
 
-        probed = _probe_mpegts_file(seg_path)
+        probed = _probe_fragment(seg_path)
         codecs = {stream.get("codec_name") for stream in probed.get("streams", [])}
-        assert "aac" in codecs
+        assert codec in codecs
     finally:
         await mgr.shutdown()
 
@@ -448,7 +456,7 @@ async def test_hls_manager_multi_client_release_and_fast_cleanup(
 
         await mgr.release_client("s1", "1080p60", client_id="a")
         assert viewers[0].closed is False
-        assert mgr.get_segment_path("s1", session_id, "seg_00000.ts") is not None
+        assert mgr.get_segment_path("s1", session_id, "seg_00000.m4s") is not None
 
         await mgr.release_client("s1", "1080p60", client_id="b")
         assert viewers[0].closed is True
@@ -457,7 +465,7 @@ async def test_hls_manager_multi_client_release_and_fast_cleanup(
         assert spawned_procs[0].poll() is not None
         assert len(created_dirs) == 1
         assert not created_dirs[0].exists()
-        assert mgr.get_segment_path("s1", session_id, "seg_00000.ts") is None
+        assert mgr.get_segment_path("s1", session_id, "seg_00000.m4s") is None
     finally:
         await mgr.shutdown()
         terminate_and_reap_process(source, terminate_timeout=1.0, kill_timeout=1.0)
@@ -643,7 +651,7 @@ async def test_hls_manager_idle_reaper_and_close_stream_cleanup(
         await mgr_close.close_stream("s1")
         assert viewers_by_stream["s1"].closed is True
         assert viewers_by_stream["s2"].closed is False
-        assert mgr_close.get_segment_path("s2", s2_session_id, "seg_00000.ts") is not None
+        assert mgr_close.get_segment_path("s2", s2_session_id, "seg_00000.m4s") is not None
     finally:
         await mgr_close.shutdown()
 

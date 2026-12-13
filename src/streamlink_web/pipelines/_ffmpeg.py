@@ -8,7 +8,7 @@ import threading
 from collections import deque
 from pathlib import Path
 
-from streamlink_web.pipelines.direct_ts import MpegTsAligner
+from streamlink_web.pipelines._ts_alignment import MpegTsAligner
 from streamlink_web.streamlink_client import OpenedStream
 
 logger = logging.getLogger(__name__)
