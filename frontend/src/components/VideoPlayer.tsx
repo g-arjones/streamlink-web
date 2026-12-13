@@ -1,6 +1,13 @@
 import "../styles/primitives.css";
 import "../styles/video-player.css";
 import { AlertCircle, ArrowLeft, Loader2, RotateCw, Volume2 } from "lucide-react";
+import Hls from "hls.js";
+import {
+  liveSyncConfig,
+  suspendLiveSync,
+  restoreLiveSync,
+  pauseExpired,
+} from "../playback/liveSync";
 import mpegts from "mpegts.js";
 import {
   useCallback,
@@ -29,6 +36,7 @@ import {
   STARTUP_STALL_TIMEOUT_MS,
   type TerminalPlayerError,
   classifyMpegtsError,
+  classifyPlaybackHttpStatus,
   classifyNativeProbeError,
   classifyNativeProbeQuality,
   computeReconnectDelayMs,
@@ -46,6 +54,7 @@ const DEFAULT_OSD_FOCUS_INDEX = 1; // Pause / Play
 export interface PlaybackStats {
   width: number;
   height: number;
+  latencySeconds?: number;
   bufferedSeconds: number | null;
   speedKbps: number | null;
 }
@@ -171,6 +180,9 @@ export function VideoPlayer({
   const [bannerFocused, setBannerFocused] = useState(false);
   const [osdActivityTick, setOsdActivityTick] = useState(0);
 
+  const [delayed, setDelayed] = useState(false);
+  const goLiveRef = useRef<(() => void) | null>(null);
+  const handleGoLive = useCallback(() => goLiveRef.current?.(), []);
   const [isPaused, setIsPaused] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
   const [volume, setVolume] = useState(1);
@@ -211,8 +223,8 @@ export function VideoPlayer({
   const canSwitchChannels = orderedChannels.length > 1;
   const canFullscreen = fullscreenEnabled || !tvMode;
   const osdButtonOrder = useMemo(
-    () => buildOsdButtonOrder(canSwitchChannels, canFullscreen),
-    [canSwitchChannels, canFullscreen],
+    () => buildOsdButtonOrder(canSwitchChannels, canFullscreen, delayed),
+    [canSwitchChannels, canFullscreen, delayed],
   );
 
   const bumpOsdActivity = useCallback(() => {
@@ -377,6 +389,9 @@ export function VideoPlayer({
     }
 
     let disposed = false;
+    let hlsPlayer: Hls | null = null;
+    let timeShifted = false;
+    let pausePosition: number | null = null;
     let mpegtsPlayer: MpegtsPlayer | null = null;
     let statsTimer: number | null = null;
     let probingNativeError = false;
@@ -388,10 +403,16 @@ export function VideoPlayer({
     const engine: PlaybackEngine = detectBrowserPlaybackEngine(
       video,
       Boolean(mpegts.getFeatureList?.().mseLivePlayback),
+      stream.hls_live_sync_seconds === undefined
+        ? undefined
+        : stream.hls_live_sync_seconds !== null,
+      Hls.isSupported(),
     );
     const isMpegtsEngine = engine === "mpegts";
     const startupStallTimeoutMs =
-      engine === "native_hls" ? HLS_STARTUP_STALL_TIMEOUT_MS : STARTUP_STALL_TIMEOUT_MS;
+      engine === "native_hls" || engine === "hlsjs"
+        ? HLS_STARTUP_STALL_TIMEOUT_MS
+        : STARTUP_STALL_TIMEOUT_MS;
     const encodedQuality = encodeURIComponent(selectedQuality);
     const tsStreamUrl = `${stream.stream_url}${stream.stream_url.includes("?") ? "&" : "?"}quality=${encodedQuality}`;
 
@@ -429,6 +450,7 @@ export function VideoPlayer({
         width: video.videoWidth || prev.width,
         height: video.videoHeight || prev.height,
         bufferedSeconds,
+        latencySeconds: hlsPlayer?.latency,
       }));
     };
 
@@ -444,7 +466,10 @@ export function VideoPlayer({
       sessionDeadRef.current = true;
       terminalErrorRef.current = err;
       healthySince = null;
-      if (mpegtsPlayer) {
+      if (hlsPlayer) {
+        hlsPlayer.destroy();
+        hlsPlayer = null;
+      } else if (mpegtsPlayer) {
         const active = mpegtsPlayer;
         mpegtsPlayer = null;
         destroyMpegtsPlayer(active);
@@ -468,6 +493,7 @@ export function VideoPlayer({
       }
       sessionDeadRef.current = true;
       healthySince = null;
+      if (pausePosition !== null && video.paused) return;
       if (reconnectTimerRef.current !== null) {
         if (fatalErrorMessage) {
           setPlayerError(fatalErrorMessage);
@@ -532,7 +558,7 @@ export function VideoPlayer({
       if (disposed || terminalErrorRef.current !== null) {
         return;
       }
-      if (!isMpegtsEngine) {
+      if (!isMpegtsEngine && engine !== "hlsjs") {
         const errorMsg = "Stream playback failed. Try reloading or switching quality.";
         if (probingNativeError) {
           return;
@@ -603,6 +629,24 @@ export function VideoPlayer({
       scheduleReconnect("Stream ended unexpectedly");
     };
 
+    const returnToLive = () => {
+      if (!hlsPlayer || disposed) return;
+      timeShifted = false;
+      pausePosition = null;
+      setDelayed(false);
+      restoreLiveSync(hlsPlayer, video);
+      lastProgressAt = Date.now();
+    };
+
+    goLiveRef.current = () => {
+      if (sessionDeadRef.current) {
+        triggerImmediateReconnect();
+        return;
+      }
+      returnToLive();
+      if (video.paused) void video.play().catch(() => {});
+    };
+
     const handleVideoPlay = () => {
       if (disposed || terminalErrorRef.current !== null) {
         return;
@@ -611,6 +655,13 @@ export function VideoPlayer({
       if (sessionDeadRef.current || video.ended || reconnectTimerRef.current !== null) {
         triggerImmediateReconnect();
         return;
+      }
+      if (hlsPlayer && timeShifted && pausePosition !== null) {
+        // hls.js may already have moved an expired playhead on playlist refresh.
+        if (Math.abs(video.currentTime - pausePosition) > 0.5 || pauseExpired(hlsPlayer, video)) {
+          returnToLive();
+        }
+        pausePosition = null;
       }
       lastProgressAt = Date.now();
     };
@@ -634,6 +685,12 @@ export function VideoPlayer({
     const handleVideoPause = () => {
       if (disposed || terminalErrorRef.current !== null) {
         return;
+      }
+      if (hlsPlayer && hasPlayed && !sessionDeadRef.current && !video.ended && !video.error) {
+        timeShifted = true;
+        pausePosition = video.currentTime;
+        suspendLiveSync(hlsPlayer, video);
+        setDelayed(true);
       }
       setIsPaused(true);
       healthySince = null;
@@ -676,6 +733,8 @@ export function VideoPlayer({
     setNeedsUnmute(false);
     setIsMuted(false);
     setIsPaused(false);
+    setDelayed(false);
+    video.playbackRate = 1;
     setStats({ width: 0, height: 0, bufferedSeconds: null, speedKbps: null });
 
     video.addEventListener("volumechange", handleVolumeChange);
@@ -716,7 +775,10 @@ export function VideoPlayer({
         }
         return;
       }
-      if (now - lastProgressAt >= ACTIVE_STALL_TIMEOUT_MS) {
+      if (
+        now - lastProgressAt >=
+        (hlsPlayer ? HLS_STARTUP_STALL_TIMEOUT_MS : ACTIVE_STALL_TIMEOUT_MS)
+      ) {
         healthySince = null;
         const nextStart = findNextBufferedRangeStart(video.buffered, currentTime);
         if (nextStart !== null && lastGapJumpStart !== nextStart) {
@@ -826,15 +888,46 @@ export function VideoPlayer({
       mpegtsPlayer.load();
       const activePlayer = mpegtsPlayer;
       void startPlayback(() => activePlayer.play());
-    } else if (engine === "native_hls") {
+    } else if (engine === "native_hls" || engine === "hlsjs") {
       const clientId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
       const encodedClientId = encodeURIComponent(clientId);
       const hlsBase = stream.hls_url || `/streams/${encodeURIComponent(stream.id)}/index.m3u8`;
       const hlsUrl = `${hlsBase}${hlsBase.includes("?") ? "&" : "?"}quality=${encodedQuality}&client=${encodedClientId}`;
       releaseUrl = `/streams/${encodeURIComponent(stream.id)}/hls/release?quality=${encodedQuality}&client=${encodedClientId}`;
       window.addEventListener("pagehide", releaseHls);
-      video.src = hlsUrl;
-      video.load();
+      if (engine === "hlsjs") {
+        hlsPlayer = new Hls({
+          ...liveSyncConfig(stream.hls_live_sync_seconds ?? 6),
+          manifestLoadPolicy: {
+            default: {
+              maxTimeToFirstByteMs: HLS_STARTUP_STALL_TIMEOUT_MS,
+              maxLoadTimeMs: HLS_STARTUP_STALL_TIMEOUT_MS,
+              timeoutRetry: null,
+              errorRetry: null,
+            },
+          },
+        });
+        hlsPlayer.on(Hls.Events.ERROR, (_event, data) => {
+          if (disposed || !data.fatal || terminalErrorRef.current) return;
+          // A missing fragment can expire normally. Only classify playlist responses.
+          if (
+            data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR ||
+            data.details === Hls.ErrorDetails.LEVEL_LOAD_ERROR
+          ) {
+            const terminal = classifyPlaybackHttpStatus(data.response?.code, selectedQuality);
+            if (terminal) {
+              handleTerminalError(terminal);
+              return;
+            }
+          }
+          scheduleReconnect("Playback error", data.details);
+        });
+        hlsPlayer.loadSource(hlsUrl);
+        hlsPlayer.attachMedia(video);
+      } else {
+        video.src = hlsUrl;
+        video.load();
+      }
       void startPlayback(() => video.play());
     } else {
       video.src = tsStreamUrl;
@@ -844,6 +937,7 @@ export function VideoPlayer({
 
     return () => {
       disposed = true;
+      goLiveRef.current = null;
       clearReconnectTimer();
       if (statsTimer !== null) {
         window.clearInterval(statsTimer);
@@ -863,7 +957,10 @@ export function VideoPlayer({
       window.removeEventListener("online", handleWindowOnline);
       window.removeEventListener("pagehide", releaseHls);
 
-      if (mpegtsPlayer) {
+      if (hlsPlayer) {
+        hlsPlayer.destroy();
+        hlsPlayer = null;
+      } else if (mpegtsPlayer) {
         destroyMpegtsPlayer(mpegtsPlayer);
         mpegtsPlayer = null;
       } else if (terminalErrorRef.current === null) {
@@ -877,6 +974,7 @@ export function VideoPlayer({
     stream.id,
     stream.stream_url,
     stream.hls_url,
+    stream.hls_live_sync_seconds,
     selectedQuality,
     reloadNonce,
     clearReconnectTimer,
@@ -1019,6 +1117,9 @@ export function VideoPlayer({
         case "mute":
           handleToggleMute();
           return;
+        case "go_live":
+          handleGoLive();
+          return;
         case "reload":
           triggerImmediateReconnect();
           return;
@@ -1042,6 +1143,7 @@ export function VideoPlayer({
       onBack,
       handleTogglePlayPause,
       handleToggleMute,
+      handleGoLive,
       triggerImmediateReconnect,
       canSwitchChannels,
       toggleFullscreen,
@@ -1640,6 +1742,7 @@ export function VideoPlayer({
           onTogglePlayPause={handleTogglePlayPause}
           onToggleMute={handleToggleMute}
           onVolumeChange={handleVolumeChange}
+          onGoLive={delayed ? handleGoLive : undefined}
           onReload={triggerImmediateReconnect}
           onToggleQualityPicker={() => {
             setChannelStripOpen(false);

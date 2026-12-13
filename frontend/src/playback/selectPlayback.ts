@@ -1,9 +1,11 @@
-export type PlaybackEngine = "native_ts" | "native_hls" | "mpegts";
+export type PlaybackEngine = "hlsjs" | "native_ts" | "native_hls" | "mpegts";
 
 export interface PlaybackCapabilities {
   userAgent: string;
   maxTouchPoints: number;
   mseLivePlayback: boolean;
+  localHlsAvailable?: boolean;
+  hlsJsSupported?: boolean;
   canPlayNativeTs: boolean;
   canPlayNativeHls: boolean;
   platform?: string;
@@ -38,9 +40,14 @@ function isDesktopOrAutomatedBrowser(caps: PlaybackCapabilities): boolean {
  * Choose the optimal playback engine from probed browser and media capabilities.
  */
 export function selectPlaybackEngine(caps: PlaybackCapabilities): PlaybackEngine {
-  // Check iOS before MSE because iOS 17.1+ exposes ManagedMediaSource (mseLivePlayback: true)
-  // while native HLS remains the reliable live playback path.
-  if (isIosDevice(caps.userAgent, caps.maxTouchPoints) && caps.canPlayNativeHls) {
+  if (caps.localHlsAvailable) {
+    if (caps.hlsJsSupported) return "hlsjs";
+    if (caps.canPlayNativeHls) return "native_hls";
+  }
+
+  // Older servers only advertise the HLS URL. Keep their existing routing.
+  const nativeHls = caps.localHlsAvailable !== false && caps.canPlayNativeHls;
+  if (isIosDevice(caps.userAgent, caps.maxTouchPoints) && nativeHls) {
     return "native_hls";
   }
 
@@ -57,7 +64,7 @@ export function selectPlaybackEngine(caps: PlaybackCapabilities): PlaybackEngine
     return "mpegts";
   }
 
-  if (caps.canPlayNativeHls) {
+  if (nativeHls) {
     return "native_hls";
   }
 
@@ -70,6 +77,8 @@ export function selectPlaybackEngine(caps: PlaybackCapabilities): PlaybackEngine
 export function detectBrowserPlaybackEngine(
   video: HTMLVideoElement | null,
   mseLivePlayback: boolean,
+  localHlsAvailable?: boolean,
+  hlsJsSupported?: boolean,
 ): PlaybackEngine {
   const userAgent = typeof navigator !== "undefined" ? navigator.userAgent : "";
   const maxTouchPoints = typeof navigator !== "undefined" ? (navigator.maxTouchPoints ?? 0) : 0;
@@ -82,6 +91,8 @@ export function detectBrowserPlaybackEngine(
     userAgent,
     maxTouchPoints,
     mseLivePlayback,
+    localHlsAvailable,
+    hlsJsSupported,
     canPlayNativeTs,
     canPlayNativeHls,
     platform,

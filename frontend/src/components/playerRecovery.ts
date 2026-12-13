@@ -91,7 +91,13 @@ export function classifyMpegtsError(
     return null;
   }
 
-  const code = getHttpStatusCode(info);
+  return classifyPlaybackHttpStatus(getHttpStatusCode(info), selectedQuality);
+}
+
+export function classifyPlaybackHttpStatus(
+  code: number | null | undefined,
+  selectedQuality: string,
+): TerminalPlayerError | null {
   switch (code) {
     case 410:
       return {

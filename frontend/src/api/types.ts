@@ -21,6 +21,7 @@ export interface StreamView {
   viewer_count: number;
   stream_url: string;
   hls_url: string;
+  hls_live_sync_seconds?: number | null;
   player_mode: PlayerMode;
   is_offline: boolean;
   last_metadata: StreamMetadata | null;

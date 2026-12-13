@@ -9,6 +9,38 @@ type Listener = (...args: unknown[]) => void;
 
 const listeners = new Map<string, Listener[]>();
 
+const supportHls = vi.fn(() => true);
+const loadSource = vi.fn();
+const destroyHls = vi.fn();
+class FakeHls {
+  static isSupported = supportHls;
+  static Events = { ERROR: "error" };
+  static ErrorDetails = {
+    MANIFEST_LOAD_ERROR: "manifestLoadError",
+    LEVEL_LOAD_ERROR: "levelLoadError",
+  };
+  config: Record<string, number>;
+  liveSyncPosition = 42;
+  latency = 6.1;
+  latestLevelDetails = { fragmentStart: 0 };
+  loadSource = loadSource;
+  attachMedia = vi.fn();
+  destroy = destroyHls;
+  on(event: string, cb: Listener) {
+    listeners.set(event, [cb]);
+  }
+  constructor(public userConfig: Record<string, number>) {
+    this.config = { ...userConfig };
+    hls = this;
+  }
+}
+let hls: FakeHls;
+vi.mock("hls.js", () => ({
+  get default() {
+    return FakeHls;
+  },
+}));
+
 const mockPlayer = {
   attachMediaElement: vi.fn(),
   load: vi.fn(),
@@ -203,6 +235,89 @@ describe("VideoPlayer", () => {
     } else {
       delete (navigator as unknown as Record<string, unknown>).sendBeacon;
     }
+  });
+
+  function startHls(target = 6) {
+    const result = renderPlayer({ ...runningStream, hls_live_sync_seconds: target });
+    const video = result.container.querySelector("video")!;
+    expect(loadSource).toHaveBeenCalledWith(
+      expect.stringContaining("index.m3u8?quality=1080p60&client="),
+    );
+    video.currentTime = 12;
+    fireEvent.playing(video);
+    return { ...result, video };
+  }
+
+  it("protects a pause during catch-up across Play and buffering until remote Go Live", () => {
+    const { video, unmount } = startHls(3.5);
+    expect(hls.config).toMatchObject({
+      liveSyncDuration: 3.5,
+      liveMaxLatencyDuration: 7.5,
+      maxLiveSyncPlaybackRate: 1.1,
+      liveSyncOnStallIncrease: 0,
+    });
+    fireEvent.waiting(video);
+    act(() => listeners.get("error")![0]("error", { fatal: false, details: "bufferStalledError" }));
+    expect(hls.config.liveMaxLatencyDuration).toBe(7.5);
+    video.playbackRate = 1.1;
+    fireEvent.pause(video);
+    expect(video.playbackRate).toBe(1);
+    expect(hls.config.maxLiveSyncPlaybackRate).toBe(1);
+    fireEvent.play(video);
+    fireEvent.waiting(video);
+    fireEvent.playing(video);
+    fireEvent.timeUpdate(video);
+    expect(screen.getByText(/DELAYED.*6.1s/)).toBeInTheDocument();
+    expect(video.currentTime).toBe(12);
+    expect(hls.config.liveMaxLatencyDuration).toBe(Infinity);
+    fireEvent.pause(video);
+    fireEvent.keyDown(document, { key: "ArrowRight" });
+    fireEvent.keyDown(document, { key: "ArrowRight" });
+    expect(screen.getByRole("button", { name: "Go Live" })).toHaveFocus();
+    fireEvent.keyDown(document, { key: "Enter" });
+    expect(video.currentTime).toBe(42);
+    expect(hls.config.liveMaxLatencyDuration).toBe(7.5);
+    expect(hls.config.maxLiveSyncPlaybackRate).toBe(1.1);
+    expect(loadSource).toHaveBeenCalledTimes(1);
+    unmount();
+    expect(destroyHls).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [22, 12],
+    [19, 42],
+  ])("checks whether buffered video to %ss bridges the live window", (end, expected) => {
+    const { video } = startHls();
+    fireEvent.pause(video);
+    hls.latestLevelDetails.fragmentStart = 20;
+    Object.defineProperty(video, "buffered", {
+      value: { length: 1, start: () => 10, end: () => end },
+    });
+    fireEvent.play(video);
+    expect(video.currentTime).toBe(expected);
+    expect(hls.config.liveMaxLatencyDuration).toBe(expected === 12 ? Infinity : 10);
+  });
+
+  it("never seeks backward on Go Live and releases once after fatal manifest failure", () => {
+    const sendBeacon = vi.fn(() => true);
+    Object.defineProperty(navigator, "sendBeacon", { value: sendBeacon, configurable: true });
+    const { video, unmount } = startHls();
+    fireEvent.pause(video);
+    hls.liveSyncPosition = 10;
+    fireEvent.click(screen.getByRole("button", { name: "Go Live" }));
+    expect(video.currentTime).toBe(12);
+    act(() =>
+      listeners.get("error")![0]("error", {
+        fatal: true,
+        details: "manifestLoadError",
+        response: { code: 410 },
+      }),
+    );
+    expect(screen.getByText("Stream is offline")).toBeInTheDocument();
+    expect(api.probeStream).not.toHaveBeenCalled();
+    unmount();
+    expect(sendBeacon).toHaveBeenCalledTimes(1);
+    expect(destroyHls).toHaveBeenCalledTimes(1);
   });
 
   it("initializes mpegts.js with liveBufferLatencyChasing=false and autoCleanupSourceBuffer=true", () => {

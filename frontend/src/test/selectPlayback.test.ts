@@ -270,3 +270,19 @@ describe("selectPlayback", () => {
     });
   });
 });
+
+it.each([LG_WEBOS_56_UA, IPHONE_IOS17_UA, DESKTOP_CHROME_UA])(
+  "prefers local fMP4 HLS on %s",
+  (userAgent) => {
+    const caps = {
+      userAgent,
+      maxTouchPoints: 1,
+      canPlayNativeHls: true,
+      canPlayNativeTs: true,
+      mseLivePlayback: true,
+      localHlsAvailable: true,
+    };
+    expect(selectPlaybackEngine({ ...caps, hlsJsSupported: true })).toBe("hlsjs");
+    expect(selectPlaybackEngine({ ...caps, hlsJsSupported: false })).toBe("native_hls");
+  },
+);
