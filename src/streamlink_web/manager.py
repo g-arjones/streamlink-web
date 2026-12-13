@@ -24,6 +24,7 @@ from streamlink_web.models import (
     WsStreamDeletedEvent,
     WsStreamUpdatedEvent,
 )
+from streamlink_web.pipelines._ffmpeg import resolve_ffmpeg_binary
 from streamlink_web.store import StateStore
 from streamlink_web.streamlink_client import (
     OpenedStream,
@@ -124,6 +125,7 @@ class StreamManager:
         on_stream_invalidated: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         self._config = config
+        self._ffmpeg_available = resolve_ffmpeg_binary(config.ffmpeg_path) is not None
         self._store = store
         self._client = client
         self._ws_manager = ws_manager
@@ -642,6 +644,7 @@ class StreamManager:
             is_favorite=entry.is_favorite,
             viewer_count=len(entry.active_viewers),
             hls_live_sync_seconds=self._config.hls_live_sync_seconds,
+            ffmpeg_available=self._ffmpeg_available,
             is_offline=entry.is_offline,
             last_metadata=entry.last_metadata,
         )

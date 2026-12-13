@@ -279,6 +279,29 @@ describe("VideoPlayer", () => {
     expect(destroyHls).toHaveBeenCalledTimes(1);
   });
 
+  it.each([true, false])(
+    "reports missing server FFmpeg without retrying (hls.js %s)",
+    (supported) => {
+      supportHls.mockReturnValue(supported);
+      mockCanPlayType({ "application/vnd.apple.mpegurl": "maybe" });
+      renderPlayer({ ...runningStream, ffmpeg_available: false });
+      expect(screen.getByText(/FFmpeg is unavailable/)).toBeVisible();
+      expect(loadSource).not.toHaveBeenCalled();
+      expect(HTMLMediaElement.prototype.play).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps the video paused when connectivity returns after a fatal error", () => {
+    const { video } = startHls();
+    fireEvent.pause(video);
+    act(() => listeners.get("error")![0]("error", { fatal: true, details: "fragLoadError" }));
+    fireEvent(window, new Event("online"));
+    expect(loadSource).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/PAUSED/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Play" }));
+    expect(loadSource).toHaveBeenCalledTimes(2);
+  });
+
   it("reports browsers without any HLS support", () => {
     supportHls.mockReturnValue(false);
     mockCanPlayType({});

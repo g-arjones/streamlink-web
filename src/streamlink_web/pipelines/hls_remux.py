@@ -41,6 +41,10 @@ class HlsStartupError(RuntimeError):
     """Raised when ``ffmpeg`` exits before the HLS playlist becomes ready."""
 
 
+class _NonAacAudio(HlsStartupError):
+    """FFmpeg rejected the ADTS filter for the selected audio codec."""
+
+
 class HlsStartupTimeoutError(TimeoutError):
     """Raised when waiting for initial HLS segments exceeds the startup timeout."""
 
@@ -242,14 +246,26 @@ class HlsRemuxManager:
         cleaned_client = _normalize_client_id(client_id)
         key = (stream_id, effective_quality)
 
-        for _attempt in range(2):
-            result = await self._get_playlist_once(
-                stream_id=stream_id,
-                effective_quality=effective_quality,
-                key=key,
-                client_id=cleaned_client,
-                is_disconnected=is_disconnected,
-            )
+        # The HLS muxer needs an explicit ADTS filter on AAC. Streamlink
+        # does not supply the codec, so only retry for a confirmed mismatch.
+        convert_aac = True
+        for attempt in range(2):
+            try:
+                result = await self._get_playlist_once(
+                    stream_id=stream_id,
+                    effective_quality=effective_quality,
+                    key=key,
+                    client_id=cleaned_client,
+                    is_disconnected=is_disconnected,
+                    convert_aac=convert_aac,
+                )
+            except _NonAacAudio:
+                if attempt > 0:
+                    raise
+                if is_disconnected is not None and await is_disconnected():
+                    return None
+                convert_aac = False
+                continue
             if result is not _RETRY_CLOSED_SESSION:
                 return result
 
@@ -261,6 +277,7 @@ class HlsRemuxManager:
         stream_id: str,
         effective_quality: str,
         key: tuple[str, str],
+        convert_aac: bool,
         client_id: str | None,
         is_disconnected: Callable[[], Awaitable[bool]] | None,
     ) -> str | None | object:
@@ -306,6 +323,7 @@ class HlsRemuxManager:
                             effective_quality=effective_quality,
                             ffmpeg_binary=ffmpeg_binary,
                             viewer=viewer,
+                            convert_aac=convert_aac,
                         )
                     except BaseException:
                         await self._safe_close_viewer(viewer)
@@ -463,6 +481,7 @@ class HlsRemuxManager:
         effective_quality: str,
         ffmpeg_binary: str,
         viewer: ViewerSessionLike,
+        convert_aac: bool,
     ) -> HlsSession:
         session_id = uuid.uuid4().hex[:12]
         safe_prefix = _SAFE_PREFIX_RE.sub("", stream_id)[:16] or "stream"
@@ -477,6 +496,7 @@ class HlsRemuxManager:
                 ffmpeg_binary=ffmpeg_binary,
                 session_id=session_id,
                 temp_dir=temp_dir,
+                convert_aac=convert_aac,
             )
             proc = subprocess.Popen(
                 cmd,
@@ -542,6 +562,7 @@ class HlsRemuxManager:
         ffmpeg_binary: str,
         session_id: str,
         temp_dir: Path,
+        convert_aac: bool,
     ) -> list[str]:
         return [
             ffmpeg_binary,
@@ -564,8 +585,7 @@ class HlsRemuxManager:
             "0:a:0?",
             "-c",
             "copy",
-            "-bsf:a",
-            "aac_adtstoasc",
+            *(["-bsf:a", "aac_adtstoasc"] if convert_aac else []),
             "-f",
             "hls",
             "-hls_segment_type",
@@ -598,6 +618,11 @@ class HlsRemuxManager:
                 returncode = session.proc.poll()
                 if returncode is not None:
                     await asyncio.to_thread(session.stderr_thread.join, 0.5)
+                    if any(
+                        "is not supported by the bitstream filter 'aac_adtstoasc'" in line
+                        for line in session.stderr_tail
+                    ):
+                        raise _NonAacAudio("Cannot apply the ADTS filter to non-AAC audio")
                     tail = (
                         " | ".join(session.stderr_tail[-5:])
                         if session.stderr_tail

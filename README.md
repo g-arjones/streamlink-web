@@ -17,7 +17,7 @@ Self-hosted web interface for managing and watching live streams via [Streamlink
 
 - Python `>=3.12` and [`uv`](https://docs.astral.sh/uv/)
 - Node.js and `npm`
-- `ffmpeg` (required for playback, included in the Docker image)
+- `ffmpeg` (required for playback, included in the Docker image). Restart the server after installing FFmpeg or changing its path.
 
 ## Setup
 

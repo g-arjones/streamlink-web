@@ -80,6 +80,7 @@ class StreamView(BaseModel):
     viewer_count: int
     hls_url: str = ""
     hls_live_sync_seconds: float = 6.0
+    ffmpeg_available: bool = True
     is_offline: bool = False
     last_metadata: StreamMetadata | None = None
 

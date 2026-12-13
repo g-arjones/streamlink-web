@@ -18,6 +18,7 @@ export interface StreamView {
   viewer_count: number;
   hls_url: string;
   hls_live_sync_seconds: number;
+  ffmpeg_available?: boolean;
   is_offline: boolean;
   last_metadata: StreamMetadata | null;
 }

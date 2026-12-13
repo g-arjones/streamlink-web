@@ -261,7 +261,7 @@ export function VideoPlayer({
 
   useEffect(() => {
     resetRecoveryState();
-  }, [stream.id, stream.hls_url, selectedQuality, resetRecoveryState]);
+  }, [stream.id, stream.hls_url, stream.ffmpeg_available, selectedQuality, resetRecoveryState]);
 
   // Reset sub-drawers when OSD hides or terminal error takes over.
   useEffect(() => {
@@ -666,7 +666,7 @@ export function VideoPlayer({
     };
 
     const handleWindowOnline = () => {
-      if (disposed) {
+      if (disposed || (pausePosition !== null && video.paused)) {
         return;
       }
       if (
@@ -777,7 +777,14 @@ export function VideoPlayer({
       }
     };
 
-    if (engine === "unsupported") {
+    if (stream.ffmpeg_available === false) {
+      handleTerminalError({
+        kind: "unsupported",
+        headline: "FFmpeg is unavailable",
+        message:
+          "Install FFmpeg on the server or correct ffmpeg_path, then restart Streamlink Web.",
+      });
+    } else if (engine === "unsupported") {
       handleTerminalError({
         kind: "unsupported",
         headline: "HLS playback is unavailable",
@@ -862,6 +869,7 @@ export function VideoPlayer({
     stream.id,
     stream.hls_url,
     stream.hls_live_sync_seconds,
+    stream.ffmpeg_available,
     selectedQuality,
     reloadNonce,
     clearReconnectTimer,

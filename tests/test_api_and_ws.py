@@ -878,6 +878,7 @@ async def test_hls_route_semantic_error_codes(tmp_path: Path) -> None:
     with TestClient(missing_ffmpeg_app) as client:
         stream_json = client.post("/api/streams", json={"url": "https://twitch.tv/alice"}).json()
         assert stream_json["hls_live_sync_seconds"] == 6
+        assert stream_json["ffmpeg_available"] is False
         sid = stream_json["id"]
         response = client.get(f"/streams/{sid}/index.m3u8")
         assert response.status_code == 503

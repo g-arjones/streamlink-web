@@ -41,6 +41,7 @@ def _generate_mpegts_sample(
     ffmpeg: str,
     *,
     include_video: bool,
+    audio_codec: str = "aac",
     duration_seconds: int = 6,
 ) -> bytes:
     cmd = [ffmpeg, "-hide_banner", "-loglevel", "error"]
@@ -49,7 +50,7 @@ def _generate_mpegts_sample(
     cmd.extend(["-f", "lavfi", "-i", "sine=frequency=440", "-t", str(duration_seconds)])
     if include_video:
         cmd.extend(["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "30"])
-    cmd.extend(["-c:a", "aac", "-f", "mpegts", "pipe:1"])
+    cmd.extend(["-c:a", audio_codec, "-f", "mpegts", "pipe:1"])
     result = subprocess.run(cmd, check=True, capture_output=True)
     return result.stdout
 
@@ -261,9 +262,10 @@ async def test_hls_manager_produces_playlist_segments_and_rejects_traversal(
 
 
 @pytest.mark.asyncio
-async def test_hls_manager_handles_audio_only_stream() -> None:
+@pytest.mark.parametrize("codec", ["aac", "mp3"])
+async def test_hls_manager_handles_audio_only_stream(codec: str) -> None:
     ffmpeg = _require_ffmpeg()
-    sample = _generate_mpegts_sample(ffmpeg, include_video=False, duration_seconds=6)
+    sample = _generate_mpegts_sample(ffmpeg, include_video=False, audio_codec=codec)
 
     async def open_viewer(stream_id: str, quality: str | None) -> _FakeViewerSession:
         fd = _TrackingBytesIO(sample)
@@ -290,7 +292,7 @@ async def test_hls_manager_handles_audio_only_stream() -> None:
 
         probed = _probe_fragment(seg_path)
         codecs = {stream.get("codec_name") for stream in probed.get("streams", [])}
-        assert "aac" in codecs
+        assert codec in codecs
     finally:
         await mgr.shutdown()
 
