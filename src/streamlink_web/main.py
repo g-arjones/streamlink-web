@@ -54,6 +54,7 @@ def create_app(
         else HlsRemuxManager(
             manager.open_viewer_stream,
             ffmpeg_path=resolved_config.ffmpeg_path,
+            live_sync_seconds=resolved_config.hls_live_sync_seconds,
             idle_timeout_seconds=resolved_config.hls_idle_timeout_seconds,
             startup_timeout_seconds=resolved_config.hls_startup_timeout_seconds,
         )

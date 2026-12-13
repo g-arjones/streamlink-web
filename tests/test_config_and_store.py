@@ -27,10 +27,13 @@ def test_load_config_creates_default_file_and_applies_env_override(tmp_path, mon
     assert (tmp_path / "config.json").exists()
     assert cfg.port == 8000
     assert cfg.default_pipeline == "direct_ts"
+    assert cfg.hls_live_sync_seconds == 6
 
     (tmp_path / "config.json").write_text(json.dumps({"port": 9000, "default_quality": "720p"}))
     monkeypatch.setenv("STREAMLINK_WEB_PORT", "9123")
+    monkeypatch.setenv("STREAMLINK_WEB_HLS_LIVE_SYNC_SECONDS", "3.5")
     cfg2 = load_config(data_dir=tmp_path)
+    assert cfg2.hls_live_sync_seconds == 3.5
     assert cfg2.port == 9123  # env wins over file
     assert cfg2.default_quality == "720p"  # file wins over default
 
@@ -279,3 +282,9 @@ async def test_state_store_backs_up_schema_invalid_json_and_recovers(tmp_path):
     backups = list(tmp_path.glob("state.json.corrupt.*"))
     assert len(backups) == 1
     assert backups[0].read_text() == bad_payload
+
+
+@pytest.mark.parametrize("target", [0, -1, float("nan"), float("inf")])
+def test_hls_sync_target_must_be_positive_and_finite(target):
+    with pytest.raises(ValidationError):
+        AppConfig(hls_live_sync_seconds=target)

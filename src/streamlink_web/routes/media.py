@@ -240,7 +240,7 @@ async def hls_segment(
     filename: str,
     request: Request,
 ) -> Response:
-    """Serve an individual MPEG-TS segment from an active HLS remux session."""
+    """Serve a fragmented MP4 resource from an active HLS remux session."""
     hls_manager: HlsRemuxManager = request.app.state.hls_manager
     segment_path = hls_manager.get_segment_path(stream_id, session_id, filename)
     if segment_path is None:
@@ -258,7 +258,7 @@ async def hls_segment(
 
     return FileResponse(
         segment_path,
-        media_type="video/mp2t",
+        media_type="video/mp4",
         headers=_MEDIA_STREAM_HEADERS,
         stat_result=stat_result,
     )

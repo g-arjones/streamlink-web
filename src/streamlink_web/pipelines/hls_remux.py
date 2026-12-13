@@ -27,7 +27,7 @@ from streamlink_web.streamlink_client import OpenedStream
 
 logger = logging.getLogger(__name__)
 
-_SEG_RE = re.compile(r"^seg_\d+\.ts\Z")
+_SEG_RE = re.compile(r"^(?:init\.mp4|seg_\d+\.m4s)\Z")
 _TARGET_DUR_RE = re.compile(r"#EXT-X-TARGETDURATION:(\d+)")
 _SAFE_PREFIX_RE = re.compile(r"[^A-Za-z0-9_-]+")
 _STARTUP_POLL_INTERVAL_SECONDS = 0.1
@@ -56,15 +56,15 @@ class ViewerSessionLike(Protocol):
         ...
 
 
-def inject_ext_x_start(playlist_text: str) -> str:
-    """Inject ``#EXT-X-START`` scaled to ``#EXT-X-TARGETDURATION`` after ``#EXTM3U``."""
+def inject_ext_x_start(playlist_text: str, live_sync_seconds: float | None = None) -> str:
+    """Insert the configured live offset or derive it from the target duration."""
     if "#EXT-X-START:" in playlist_text:
         return playlist_text
 
     match = _TARGET_DUR_RE.search(playlist_text)
     target_duration = int(match.group(1)) if match else 2
-    offset = max(4.0, target_duration * 1.5)
-    start_tag = f"#EXT-X-START:TIME-OFFSET=-{offset:.1f},PRECISE=NO"
+    offset = live_sync_seconds or max(4.0, target_duration * 1.5)
+    start_tag = f"#EXT-X-START:TIME-OFFSET=-{offset},PRECISE=NO"
 
     lines = playlist_text.splitlines(keepends=True)
     for idx, line in enumerate(lines):
@@ -158,6 +158,7 @@ class HlsRemuxManager:
         open_viewer: Callable[[str, str | None], Awaitable[ViewerSessionLike]],
         *,
         ffmpeg_path: str | None = None,
+        live_sync_seconds: float = 6.0,
         idle_timeout_seconds: float = 25.0,
         startup_timeout_seconds: float = 20.0,
         reaper_interval_seconds: float = 5.0,
@@ -171,6 +172,7 @@ class HlsRemuxManager:
 
         self._open_viewer = open_viewer
         self._ffmpeg_path = ffmpeg_path
+        self._live_sync_seconds = live_sync_seconds
         self._idle_timeout_seconds = idle_timeout_seconds
         self._startup_timeout_seconds = startup_timeout_seconds
         self._reaper_interval_seconds = reaper_interval_seconds
@@ -363,7 +365,13 @@ class HlsRemuxManager:
                 )
 
             session.touch_client(client_id, time.monotonic())
-            return inject_ext_x_start(playlist_text)
+            # FFmpeg applies hls_base_url to media fragments only. The init
+            # file must resolve in the same per-session directory.
+            playlist_text = playlist_text.replace(
+                '#EXT-X-MAP:URI="init.mp4"',
+                f'#EXT-X-MAP:URI="hls/{session.session_id}/init.mp4"',
+            )
+            return inject_ext_x_start(playlist_text, self._live_sync_seconds)
         except BaseException as exc:
             if waiter_registered and session is not None:
                 session.startup_waiters -= 1
@@ -378,7 +386,7 @@ class HlsRemuxManager:
                 session.startup_waiters -= 1
 
     def get_segment_path(self, stream_id: str, session_id: str, filename: str) -> Path | None:
-        """Validate ``filename`` and ``session_id`` and return the active ``.ts`` segment path."""
+        """Validate ``filename`` and ``session_id`` and return the active fMP4 resource."""
         if not _SEG_RE.match(filename):
             return None
 
@@ -556,12 +564,17 @@ class HlsRemuxManager:
             "0:a:0?",
             "-c",
             "copy",
+            "-bsf:a",
+            "aac_adtstoasc",
             "-f",
             "hls",
+            "-hls_segment_type",
+            "fmp4",
             "-hls_time",
             "2",
+            # Keep about one minute of history for deliberate pauses.
             "-hls_list_size",
-            "6",
+            "30",
             "-hls_delete_threshold",
             "2",
             "-hls_flags",
@@ -569,7 +582,7 @@ class HlsRemuxManager:
             "-hls_base_url",
             f"hls/{session_id}/",
             "-hls_segment_filename",
-            str(temp_dir / "seg_%05d.ts"),
+            str(temp_dir / "seg_%05d.m4s"),
             str(temp_dir / "index.m3u8"),
         ]
 

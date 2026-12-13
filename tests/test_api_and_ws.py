@@ -1008,7 +1008,7 @@ def test_offline_state_rest_and_ws_lifecycle(tmp_path: Path) -> None:
             assert listed_after.json()[0]["is_offline"] is False
 
 
-_HLS_SEG_RE = re.compile(r"^(hls/[a-f0-9]+/seg_\d+\.ts)$", re.MULTILINE)
+_HLS_SEG_RE = re.compile(r"^(hls/[a-f0-9]+/seg_\d+\.m4s)$", re.MULTILINE)
 
 
 def _require_ffmpeg() -> str:
@@ -1130,7 +1130,7 @@ def test_hls_playlist_segments_and_release_routes(tmp_path: Path) -> None:
     sample = _generate_real_mpegts_sample(ffmpeg)
     fake_client = _PayloadFakeClient(default_payload=sample)
     app = create_app(
-        config=AppConfig(data_dir=tmp_path, ffmpeg_path=ffmpeg),
+        config=AppConfig(data_dir=tmp_path, ffmpeg_path=ffmpeg, hls_live_sync_seconds=3.5),
         streamlink_client=fake_client,
         static_dir=tmp_path / "empty_static",
     )
@@ -1143,6 +1143,7 @@ def test_hls_playlist_segments_and_release_routes(tmp_path: Path) -> None:
         assert created.status_code == 201
         stream_json = created.json()
         sid = stream_json["id"]
+        assert stream_json["hls_live_sync_seconds"] == 3.5
         assert stream_json["hls_url"] == f"/streams/{sid}/index.m3u8"
 
         opt_playlist = client.options(f"/streams/{sid}/index.m3u8")
@@ -1159,7 +1160,7 @@ def test_hls_playlist_segments_and_release_routes(tmp_path: Path) -> None:
         assert playlist_resp.headers["content-type"].startswith("application/vnd.apple.mpegurl")
         assert playlist_resp.headers["access-control-allow-origin"] == "*"
         assert playlist_resp.headers["cache-control"] == "no-cache, no-store"
-        assert "#EXT-X-START:" in playlist_resp.text
+        assert "#EXT-X-START:TIME-OFFSET=-3.5," in playlist_resp.text
 
         listed = client.get("/api/streams").json()
         assert listed[0]["viewer_count"] == 1
@@ -1171,10 +1172,13 @@ def test_hls_playlist_segments_and_release_routes(tmp_path: Path) -> None:
 
         seg_resp = client.get(f"/streams/{sid}/{seg_rel}")
         assert seg_resp.status_code == 200
-        assert seg_resp.headers["content-type"].startswith("video/mp2t")
+        init = client.get(f"/streams/{sid}/hls/{session_id}/init.mp4")
+        assert init.status_code == 200
+        assert init.headers["content-type"].startswith("video/mp4")
+        assert init.content[4:8] == b"ftyp"
+        assert seg_resp.headers["content-type"].startswith("video/mp4")
         assert seg_resp.headers["access-control-allow-origin"] == "*"
-        assert seg_resp.content[:1] == b"\x47"
-        assert len(seg_resp.content) % 188 == 0
+        assert b"moof" in seg_resp.content and b"mdat" in seg_resp.content
 
         range_resp = client.get(
             f"/streams/{sid}/{seg_rel}",
@@ -1182,10 +1186,10 @@ def test_hls_playlist_segments_and_release_routes(tmp_path: Path) -> None:
         )
         assert range_resp.status_code == 206
         assert len(range_resp.content) == 188
-        assert range_resp.content[:1] == b"\x47"
+        assert range_resp.content == seg_resp.content[:188]
 
         assert client.get(f"/streams/{sid}/hls/{session_id}/..%2Findex.m3u8").status_code == 404
-        assert client.get(f"/streams/{sid}/hls/{session_id}/seg_99999.ts").status_code == 404
+        assert client.get(f"/streams/{sid}/hls/{session_id}/seg_99999.m4s").status_code == 404
         assert client.get(f"/streams/{sid}/hls/{session_id}/seg_00000.txt").status_code == 404
 
         release_resp = client.post(f"/streams/{sid}/hls/release?quality=best&client=c1")
@@ -1264,7 +1268,9 @@ async def test_hls_route_semantic_error_codes(tmp_path: Path) -> None:
         static_dir=tmp_path / "empty_static",
     )
     with TestClient(missing_ffmpeg_app) as client:
-        sid = client.post("/api/streams", json={"url": "https://twitch.tv/alice"}).json()["id"]
+        stream_json = client.post("/api/streams", json={"url": "https://twitch.tv/alice"}).json()
+        assert stream_json["hls_live_sync_seconds"] is None
+        sid = stream_json["id"]
         assert client.get(f"/streams/{sid}/index.m3u8").status_code == 503
 
     # 504 when open_stream itself exceeds probe_timeout_seconds

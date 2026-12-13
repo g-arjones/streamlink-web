@@ -84,6 +84,7 @@ class StreamView(BaseModel):
     viewer_count: int
     stream_url: str = ""
     hls_url: str = ""
+    hls_live_sync_seconds: float | None = None
     player_mode: PlayerMode
     is_offline: bool = False
     last_metadata: StreamMetadata | None = None
