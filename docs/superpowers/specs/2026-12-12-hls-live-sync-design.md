@@ -18,8 +18,9 @@ or skipping something the viewer deliberately paused to watch. Trial this on
 ## Playback
 
 Use hls.js 1.7.5 on supported LG webOS, desktop and iOS browsers. Fall back to
-native HLS where available. Keep the direct TS endpoint and existing TS paths
-for installations without FFmpeg. Automatic catch-up and pause protection
+native HLS where available. Otherwise report unsupported playback. Select by
+capability alone. FFmpeg is required for playback and already ships in Docker.
+Return a clear service error when unavailable. Automatic catch-up and pause protection
 apply to hls.js. Preserve per-viewer quality, shared HLS sessions, release on
 exit, and existing offline and error handling.
 
@@ -38,10 +39,19 @@ target, resumes playback and restores automatic catch-up. Make this action
 available by pointer and TV remote. Show estimated local delay alongside
 buffered seconds and distinguish paused, delayed and live playback.
 
-For long pauses, I propose retaining 30 segments (about a minute at the
+For long pauses, retain 30 segments (about a minute at the
 two-second segment target). Honor locally buffered media that still connects
 to the available playlist. If playback can no longer continue from the paused
 point, rejoin live on Play. This is a rolling window with no permanent recording.
+
+## One playback path
+
+Remove the /stream.ts route, direct and remuxed TS pipelines, pipeline registry,
+mpegts.js and playback user-agent rules in a separate commit. Keep MPEG-TS
+alignment at the FFmpeg input. Use hls_url as the single media URL. Remove
+default_pipeline, pipeline, player_mode and stream_url from current schemas.
+Read older config and favorites by ignoring obsolete keys. External clients
+using stream.ts will need to switch to index.m3u8.
 
 ## Verification
 
