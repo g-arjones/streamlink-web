@@ -1,10 +1,11 @@
 import type Hls from "hls.js";
 
-const MAX_CATCH_UP_RATE = 1.1;
-const MAX_DRIFT_SECONDS = 4;
+const MAX_CATCH_UP_RATE = 1;
+const MAX_DRIFT_SECONDS = 5;
 
 export function liveSyncConfig(target: number) {
   return {
+    startOnSegmentBoundary: true,
     liveSyncDuration: target,
     liveMaxLatencyDuration: target + MAX_DRIFT_SECONDS,
     maxLiveSyncPlaybackRate: MAX_CATCH_UP_RATE,

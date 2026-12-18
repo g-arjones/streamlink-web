@@ -32,8 +32,8 @@ describe("playerRecovery", () => {
     expect(MAX_RECONNECT_DELAY_MS).toBe(15000);
     expect(MAX_RECONNECT_ATTEMPTS).toBe(5);
     expect(HEALTHY_PLAYBACK_RESET_MS).toBe(10000);
-    expect(STARTUP_STALL_TIMEOUT_MS).toBe(25000);
-    expect(ACTIVE_STALL_TIMEOUT_MS).toBe(10000);
+    expect(STARTUP_STALL_TIMEOUT_MS).toBe(15000);
+    expect(ACTIVE_STALL_TIMEOUT_MS).toBe(5000);
 
     expect(computeReconnectDelayMs(-1)).toBe(1000);
     expect(computeReconnectDelayMs(0)).toBe(1000);

@@ -207,17 +207,18 @@ describe("VideoPlayer", () => {
     return { ...result, video };
   }
 
-  it("protects a pause during catch-up across Play and buffering until remote Go Live", () => {
+  it("protects a pause across Play and buffering until remote Go Live", () => {
     const { video, unmount } = startHls(3.5);
     expect(FakeHls.current.config).toMatchObject({
+      startOnSegmentBoundary: true,
       liveSyncDuration: 3.5,
-      liveMaxLatencyDuration: 7.5,
-      maxLiveSyncPlaybackRate: 1.1,
+      liveMaxLatencyDuration: 8.5,
+      maxLiveSyncPlaybackRate: 1,
       liveSyncOnStallIncrease: 0,
     });
     fireEvent.waiting(video);
     act(() => listeners.get("error")![0]("error", { fatal: false, details: "bufferStalledError" }));
-    expect(FakeHls.current.config.liveMaxLatencyDuration).toBe(7.5);
+    expect(FakeHls.current.config.liveMaxLatencyDuration).toBe(8.5);
     video.playbackRate = 1.1;
     fireEvent.pause(video);
     expect(video.playbackRate).toBe(1);
@@ -235,8 +236,8 @@ describe("VideoPlayer", () => {
     expect(screen.getByRole("button", { name: "Go Live" })).toHaveFocus();
     fireEvent.keyDown(document, { key: "Enter" });
     expect(video.currentTime).toBe(42);
-    expect(FakeHls.current.config.liveMaxLatencyDuration).toBe(7.5);
-    expect(FakeHls.current.config.maxLiveSyncPlaybackRate).toBe(1.1);
+    expect(FakeHls.current.config.liveMaxLatencyDuration).toBe(8.5);
+    expect(FakeHls.current.config.maxLiveSyncPlaybackRate).toBe(1);
     expect(loadSource).toHaveBeenCalledTimes(1);
     unmount();
     expect(destroyHls).toHaveBeenCalledTimes(1);
@@ -254,7 +255,7 @@ describe("VideoPlayer", () => {
     });
     fireEvent.play(video);
     expect(video.currentTime).toBe(expected);
-    expect(FakeHls.current.config.liveMaxLatencyDuration).toBe(expected === 12 ? Infinity : 10);
+    expect(FakeHls.current.config.liveMaxLatencyDuration).toBe(expected === 12 ? Infinity : 11);
   });
 
   it("never seeks backward on Go Live and releases once after fatal manifest failure", () => {
@@ -1112,16 +1113,16 @@ describe("VideoPlayer", () => {
       fireEvent(video, new Event("timeupdate"));
     });
 
-    // Freeze at 5s for 25s -> watchdog jumps gap to 7.05 without recreating player
+    // Freeze at 5s for 15s -> watchdog jumps gap to 7.05 without recreating player
     act(() => {
-      vi.advanceTimersByTime(25000);
+      vi.advanceTimersByTime(15000);
     });
     expect(currentTime).toBeCloseTo(7.05, 2);
     expect(loadSource).toHaveBeenCalledTimes(1);
 
-    // Stay stuck at 7.05 for another 25s -> does NOT re-jump same gap; schedules reconnect -> reloads after 1s
+    // Stay stuck at 7.05 for another 15s -> does NOT re-jump same gap; schedules reconnect -> reloads after 1s
     act(() => {
-      vi.advanceTimersByTime(25000);
+      vi.advanceTimersByTime(15000);
     });
     expect(screen.getByText(/reconnecting \(attempt 1 of 5\)/i)).toBeInTheDocument();
 
@@ -1644,7 +1645,7 @@ describe("VideoPlayer", () => {
     third.unmount();
   });
 
-  it("does not trigger startup stall timeout while paused before first playback, and times out 25s after unpausing", () => {
+  it("does not trigger startup stall timeout while paused before first playback, and times out 15s after unpausing", () => {
     vi.useFakeTimers();
     const { container } = renderPlayer();
     const video = container.querySelector("video") as HTMLVideoElement;
@@ -1656,7 +1657,7 @@ describe("VideoPlayer", () => {
     });
     expect(loadSource).toHaveBeenCalledTimes(1);
 
-    // Stay paused for 25s (> 25s startup timeout) before playback ever starts
+    // Stay paused for 25s (> 15s startup timeout) before playback ever starts
     act(() => {
       vi.advanceTimersByTime(25000);
     });
@@ -1671,9 +1672,13 @@ describe("VideoPlayer", () => {
     expect(loadSource).toHaveBeenCalledTimes(1);
     expect(screen.queryByText(/reconnecting \(attempt/i)).not.toBeInTheDocument();
 
-    // If still no frames arrive after 25s of active unpaused waiting, startup timeout triggers reconnect
+    // If still no frames arrive after 15s of active unpaused waiting, startup timeout triggers reconnect
     act(() => {
-      vi.advanceTimersByTime(24000);
+      vi.advanceTimersByTime(13999);
+    });
+    expect(screen.queryByText(/reconnecting/i)).not.toBeInTheDocument();
+    act(() => {
+      vi.advanceTimersByTime(1);
     });
     expect(screen.getByText(/reconnecting \(attempt 1 of 5\)/i)).toBeInTheDocument();
 
@@ -1963,7 +1968,29 @@ describe("VideoPlayer", () => {
     ).not.toBeNull();
   });
 
-  it("auto-selects native_hls on iOS Safari UA (when hls.js is unsupported), uses 25000ms startup timeout, and releases HLS session on quality change, pagehide, and unmount", () => {
+  it("reconnects native HLS after 5s without progress during playback", () => {
+    vi.useFakeTimers();
+    mockNavigatorCapabilities(IOS_SAFARI_UA, 5);
+    supportHls.mockReturnValue(false);
+    mockCanPlayType({ "application/vnd.apple.mpegurl": "maybe" });
+    const { container } = renderPlayer();
+    const video = container.querySelector("video")!;
+    Object.defineProperty(video, "paused", { configurable: true, value: false });
+    fireEvent.playing(video);
+    video.currentTime = 12;
+    fireEvent.timeUpdate(video);
+
+    act(() => {
+      vi.advanceTimersByTime(4999);
+    });
+    expect(screen.queryByText(/reconnecting/i)).not.toBeInTheDocument();
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(screen.getByText(/reconnecting \(attempt 1 of 5\)/i)).toBeInTheDocument();
+  });
+
+  it("auto-selects native_hls on iOS Safari UA (when hls.js is unsupported), uses 15000ms startup timeout, and releases HLS session on quality change, pagehide, and unmount", () => {
     vi.useFakeTimers();
     mockNavigatorCapabilities(IOS_SAFARI_UA, 5);
     supportHls.mockReturnValue(false);
@@ -1987,9 +2014,9 @@ describe("VideoPlayer", () => {
     expect(initialMatch).not.toBeNull();
     const clientId1 = initialMatch![1];
 
-    // Startup timeout is 25000ms in native_hls mode (not 20000ms).
+    // Startup gets a longer grace period than an active stall.
     act(() => {
-      vi.advanceTimersByTime(20000);
+      vi.advanceTimersByTime(10000);
     });
     expect(screen.queryByText(/reconnecting/i)).not.toBeInTheDocument();
 
