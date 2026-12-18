@@ -727,6 +727,29 @@ describe("App routing and state wiring", () => {
     return { requestFullscreen, exitFullscreen, restore };
   }
 
+  it("restores the switched channel on TvHome after webOS Back", async () => {
+    setUserAgent(WEBOS_UA);
+    vi.mocked(socketHook.useStreamsSocket).mockReturnValue({
+      streams: [runningStream, secondStream, quickPlayArrivalStream],
+      connected: true,
+      initialized: true,
+      error: null,
+      upsertStream: vi.fn(),
+    });
+    window.history.replaceState(null, "", "/watch/s1");
+    renderApp();
+    await waitFor(() => expect(api.getHealth).toHaveBeenCalledTimes(1));
+
+    fireEvent.keyDown(window, { key: "PageUp", code: "PageUp", keyCode: 33 });
+    expect(window.location.pathname).toBe("/watch/s2");
+    // Hide player controls, then leave playback.
+    fireEvent.keyDown(window, { key: "Unidentified", keyCode: 461 });
+    fireEvent.keyDown(window, { key: "Unidentified", keyCode: 461 });
+
+    expect(screen.getByRole("region", { name: /spotlight/i })).toHaveTextContent("Channel Two");
+    expect(screen.getByRole("button", { name: /channel two/i })).toHaveFocus();
+  });
+
   it("preserves app-level fullscreen across channel switches and VideoPlayer <-> TvHome navigation", async () => {
     const user = userEvent.setup();
     setUserAgent(WEBOS_UA);
@@ -761,13 +784,14 @@ describe("App routing and state wiring", () => {
       // Navigate back to TvHome
       await user.click(screen.getByRole("button", { name: /^home$/i }));
       expect(window.location.pathname).toBe("/");
-      expect(screen.getByRole("region", { name: /spotlight/i })).toBeInTheDocument();
+      expect(screen.getByRole("region", { name: /spotlight/i })).toHaveTextContent("Channel Two");
+      expect(screen.getByRole("button", { name: /channel two/i })).toHaveFocus();
       expect(exitFullscreen).not.toHaveBeenCalled();
       expect(document.fullscreenElement).toBe(document.documentElement);
 
       // Re-opening a stream while already fullscreen keeps fullscreen without re-requesting or exiting
       await user.click(screen.getByRole("button", { name: /watch now/i }));
-      expect(window.location.pathname).toBe("/watch/s1");
+      expect(window.location.pathname).toBe("/watch/s2");
       expect(requestFullscreen).toHaveBeenCalledTimes(1);
       expect(exitFullscreen).not.toHaveBeenCalled();
       const exitBtn = screen.getByRole("button", { name: /^exit fullscreen$/i });

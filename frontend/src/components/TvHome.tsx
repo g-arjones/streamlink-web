@@ -275,15 +275,17 @@ export function TvHome({
     [quickPlayCards, favoriteCards],
   );
 
-  const [spotlightedStreamId, setSpotlightedStreamId] = useState<string | null>(() => {
-    if (quickPlayStreams.length > 0) {
-      return quickPlayStreams[0].id;
+  const [initialFocus] = useState(() => {
+    const quickPlayIndex = quickPlayStreams.findIndex((stream) => stream.id === previousId);
+    const favoriteIndex = favorites.findIndex((stream) => stream.id === previousId);
+    if (quickPlayIndex >= 0 || (favoriteIndex < 0 && quickPlayStreams.length > 0)) {
+      const index = Math.max(0, quickPlayIndex);
+      return { zone: "quick-play-rail", index, id: quickPlayStreams[index].id };
     }
-    if (favorites.length > 0) {
-      return favorites[0].id;
-    }
-    return null;
+    const index = Math.max(0, favoriteIndex);
+    return { zone: "favorites-rail", index, id: favorites[index]?.id ?? null };
   });
+  const [spotlightedStreamId, setSpotlightedStreamId] = useState<string | null>(initialFocus.id);
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editingStream, setEditingStream] = useState<StreamView | null>(null);
@@ -357,8 +359,8 @@ export function TvHome({
   const isZoneFocusEnabled = !modalOverlayOpen && !activeQualityPickerOpen;
 
   const focusedZoneStateRef = useRef<{ zoneId: string; index: number }>({
-    zoneId: quickPlayStreams.length > 0 ? "quick-play-rail" : "favorites-rail",
-    index: 0,
+    zoneId: initialFocus.zone,
+    index: initialFocus.index,
   });
 
   const heroActionCount = useMemo(() => {
@@ -412,8 +414,6 @@ export function TvHome({
     ],
     [favorites.length, heroActionCount, quickPlayStreams.length, spotlightedStream],
   );
-
-  const initialZone = quickPlayStreams.length > 0 ? "quick-play-rail" : "favorites-rail";
 
   const latestCallbacksRef = useRef({
     favorites,
@@ -609,8 +609,8 @@ export function TvHome({
 
   const { activeZone, activeIndex, setFocus, registerElement, isFocused } = useZoneFocus({
     zones,
-    initialZone,
-    initialIndex: 0,
+    initialZone: initialFocus.zone,
+    initialIndex: initialFocus.index,
     enabled: isZoneFocusEnabled,
     onActivate: handleZoneActivate,
     onBack: actionError ? clearError : undefined,

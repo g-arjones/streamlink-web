@@ -877,7 +877,7 @@ async def test_hls_route_semantic_error_codes(tmp_path: Path) -> None:
     )
     with TestClient(missing_ffmpeg_app) as client:
         stream_json = client.post("/api/streams", json={"url": "https://twitch.tv/alice"}).json()
-        assert stream_json["hls_live_sync_seconds"] == 6
+        assert stream_json["hls_live_sync_seconds"] == 7.5
         assert stream_json["ffmpeg_available"] is False
         sid = stream_json["id"]
         response = client.get(f"/streams/{sid}/index.m3u8")
@@ -1107,7 +1107,7 @@ def test_hls_only_legacy_favorites(tmp_path: Path) -> None:
         view = client.get("/api/streams").json()[0]
         assert view["quality"] == "720p" and view["channel_number"] == 12
         assert view["hls_url"] == "/streams/old/index.m3u8"
-        assert view["hls_live_sync_seconds"] == 6
+        assert view["hls_live_sync_seconds"] == 7.5
         assert {"stream_url", "pipeline", "player_mode"}.isdisjoint(view)
         assert "default_pipeline" not in cfg.model_dump()
         assert client.get("/streams/old/stream.ts").status_code == 404

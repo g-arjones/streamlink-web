@@ -353,7 +353,11 @@ def test_create_session_expands_tilde_in_plugin_dirs(tmp_path, monkeypatch) -> N
     assert loaded_paths == [BUNDLED_PLUGINS_DIR, tilde_dir]
 
 
-def test_real_kick_plugin_receives_low_latency_option_and_coerced_hls_live_edge() -> None:
+@pytest.mark.parametrize(
+    ("options", "low_latency", "live_edge"),
+    [(None, False, 3), ({"kick-low-latency": True, "hls-live-edge": "1"}, True, 1)],
+)
+def test_real_kick_plugin_passes_hls_options_to_worker(options, low_latency, live_edge) -> None:
     import json
 
     from requests import Response
@@ -395,12 +399,7 @@ def test_real_kick_plugin_receives_low_latency_option_and_coerced_hls_live_edge(
         session.http.get = fake_get  # type: ignore[method-assign]
         return session
 
-    cfg = AppConfig(
-        streamlink_options={
-            "kick-low-latency": True,
-            "hls-live-edge": "1",
-        }
-    )
+    cfg = AppConfig() if options is None else AppConfig(streamlink_options=options)
     client = RealStreamlinkClient(cfg, session_factory=session_factory)
     meta, streams = client._resolve_streams("https://kick.com/testchannel")
 
@@ -410,15 +409,16 @@ def test_real_kick_plugin_receives_low_latency_option_and_coerced_hls_live_edge(
 
     stream = streams["1080p"]
     assert type(stream).__name__ == "KickHLSStream"
-    assert stream.low_latency is True
-    assert stream.session.get_option("hls-live-edge") == 1
+    assert stream.low_latency is low_latency
+    assert stream.session.get_option("hls-live-edge") == live_edge
     assert isinstance(stream.session.get_option("hls-live-edge"), int)
     assert "kick-low-latency" not in stream.session.options
 
     reader = stream.__reader__(stream)
     try:
-        assert reader.worker.reload_time == "segment"
-        assert reader.worker.live_edge == 1
+        if low_latency:
+            assert reader.worker.reload_time == "segment"
+        assert reader.worker.live_edge == live_edge
         assert reader.writer.stream_data is True
         assert stream.session.get_option("hls-segment-stream-data") is True
     finally:
@@ -433,7 +433,7 @@ def test_plugin_options_apply_defaults_custom_argument_names_and_coercions(
     from streamlink.plugins.nicolive import NicoLive
     from streamlink.plugins.twitch import Twitch
 
-    # 1. Defaults are populated when no plugin options are configured
+    # 1. Application defaults are applied to the session and plugins
     default_client = RealStreamlinkClient(AppConfig())
     default_session = default_client._create_session()
     twitch_default_opts = default_client._build_plugin_options("twitch", Twitch)

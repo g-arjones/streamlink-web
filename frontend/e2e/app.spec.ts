@@ -512,7 +512,7 @@ test("TV-first Cinema Spotlight & Standard Mode: D-pad navigation, live WS sync,
     const targetStream = persistedStreams.find((s) => s.name === "e2echan");
     expect(targetStream).toBeDefined();
     const targetId = targetStream!.id;
-    expect(targetStream!.hls_live_sync_seconds).toBe(6);
+    expect(targetStream!.hls_live_sync_seconds).toBe(7.5);
     expect(targetStream!.hls_url).toBe(`/streams/${targetId}/index.m3u8`);
 
     const page1StreamResponses: number[] = [];
