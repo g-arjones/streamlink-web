@@ -7,6 +7,8 @@ from pathlib import Path
 from pydantic import Field
 from pydantic_settings import BaseSettings, EnvSettingsSource, SettingsConfigDict
 
+DEFAULT_HLS_LIVE_SYNC_SECONDS = 7.5
+
 
 class AppConfig(BaseSettings):
     """Application startup configuration."""
@@ -17,13 +19,20 @@ class AppConfig(BaseSettings):
     port: int = 8000
     data_dir: Path = Path("./data")
     default_quality: str = "best"
-    probe_timeout_seconds: float = 15.0
+    probe_timeout_seconds: float = 10.0
     ffmpeg_path: str | None = None
-    hls_live_sync_seconds: float = Field(default=6.0, gt=0, allow_inf_nan=False)
+    hls_live_sync_seconds: float = Field(
+        default=DEFAULT_HLS_LIVE_SYNC_SECONDS, gt=0, allow_inf_nan=False
+    )
     hls_idle_timeout_seconds: float = Field(default=25.0, gt=0)
     hls_startup_timeout_seconds: float = Field(default=20.0, gt=0)
     streamlink_options: dict[str, str | int | float | bool | list[str] | dict[str, str]] = Field(
-        default_factory=dict
+        default_factory=lambda: {
+            "kick-low-latency": False,
+            "twitch-low-latency": False,
+            "hls-segment-stream-data": True,
+            "hls-live-edge": 3,
+        }
     )
     plugin_dirs: list[Path] = Field(default_factory=list)
 

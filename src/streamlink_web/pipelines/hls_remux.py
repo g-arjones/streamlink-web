@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
+from streamlink_web.config import DEFAULT_HLS_LIVE_SYNC_SECONDS
 from streamlink_web.pipelines._ffmpeg import (
     drain_stderr,
     feed_opened_to_stdin,
@@ -162,7 +163,7 @@ class HlsRemuxManager:
         open_viewer: Callable[[str, str | None], Awaitable[ViewerSessionLike]],
         *,
         ffmpeg_path: str | None = None,
-        live_sync_seconds: float = 6.0,
+        live_sync_seconds: float = DEFAULT_HLS_LIVE_SYNC_SECONDS,
         idle_timeout_seconds: float = 25.0,
         startup_timeout_seconds: float = 20.0,
         reaper_interval_seconds: float = 5.0,

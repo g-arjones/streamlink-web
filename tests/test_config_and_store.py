@@ -26,15 +26,39 @@ def test_load_config_creates_default_file_and_applies_env_override(tmp_path, mon
     assert isinstance(cfg, AppConfig)
     assert (tmp_path / "config.json").exists()
     assert cfg.port == 8000
-    assert cfg.hls_live_sync_seconds == 6
+    options = {
+        "kick-low-latency": False,
+        "twitch-low-latency": False,
+        "hls-segment-stream-data": True,
+        "hls-live-edge": 3,
+    }
+    assert cfg.probe_timeout_seconds == 10
+    assert cfg.hls_live_sync_seconds == 7.5
+    assert cfg.streamlink_options == options
+    written = json.loads((tmp_path / "config.json").read_text())
+    assert written["probe_timeout_seconds"] == 10
+    assert written["hls_live_sync_seconds"] == 7.5
+    assert written["streamlink_options"] == options
 
     (tmp_path / "config.json").write_text(json.dumps({"port": 9000, "default_quality": "720p"}))
     monkeypatch.setenv("STREAMLINK_WEB_PORT", "9123")
     monkeypatch.setenv("STREAMLINK_WEB_HLS_LIVE_SYNC_SECONDS", "3.5")
     cfg2 = load_config(data_dir=tmp_path)
     assert cfg2.hls_live_sync_seconds == 3.5
+    assert cfg2.streamlink_options == options
     assert cfg2.port == 9123  # env wins over file
     assert cfg2.default_quality == "720p"  # file wins over default
+
+
+def test_partial_config_preserves_explicit_values_and_empty_options(tmp_path):
+    path = tmp_path / "config.json"
+    overrides = {"probe_timeout_seconds": 12, "streamlink_options": {}}
+    path.write_text(json.dumps(overrides))
+    cfg = load_config(data_dir=tmp_path)
+    assert cfg.probe_timeout_seconds == 12
+    assert cfg.streamlink_options == {}
+    assert cfg.hls_live_sync_seconds == 7.5
+    assert json.loads(path.read_text()) == overrides
 
 
 def test_load_config_uses_env_data_dir_when_argument_omitted(tmp_path, monkeypatch):

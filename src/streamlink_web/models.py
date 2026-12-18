@@ -12,6 +12,8 @@ from pydantic import (
     model_validator,
 )
 
+from streamlink_web.config import DEFAULT_HLS_LIVE_SYNC_SECONDS
+
 MAX_CHANNEL = 9999
 ChannelNumber = Annotated[int, Field(strict=True, ge=1, le=MAX_CHANNEL)]
 
@@ -79,7 +81,7 @@ class StreamView(BaseModel):
     is_favorite: bool
     viewer_count: int
     hls_url: str = ""
-    hls_live_sync_seconds: float = 6.0
+    hls_live_sync_seconds: float = DEFAULT_HLS_LIVE_SYNC_SECONDS
     ffmpeg_available: bool = True
     is_offline: bool = False
     last_metadata: StreamMetadata | None = None

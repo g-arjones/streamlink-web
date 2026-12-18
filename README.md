@@ -71,13 +71,13 @@ Settings are resolved in precedence order:
 | — | `STREAMLINK_WEB_DATA_DIR` | `./data` | Directory containing `config.json` and `state.json`. |
 | `host` | `STREAMLINK_WEB_HOST` | `"0.0.0.0"` | Bind address for `uvicorn`. |
 | `port` | `STREAMLINK_WEB_PORT` | `8000` | HTTP/WebSocket listening port. |
-| `hls_live_sync_seconds` | `STREAMLINK_WEB_HLS_LIVE_SYNC_SECONDS` | `6.0` | Target delay in seconds behind the local HLS live edge. Accepts positive decimal numbers. |
+| `hls_live_sync_seconds` | `STREAMLINK_WEB_HLS_LIVE_SYNC_SECONDS` | `7.5` | Target delay in seconds behind the local HLS live edge. Accepts positive decimal numbers. |
 | `default_quality` | `STREAMLINK_WEB_DEFAULT_QUALITY` | `"best"` | Default quality key when none is specified. |
-| `probe_timeout_seconds` | `STREAMLINK_WEB_PROBE_TIMEOUT_SECONDS` | `15.0` | Timeout in seconds for probing metadata and opening upstream streams. |
+| `probe_timeout_seconds` | `STREAMLINK_WEB_PROBE_TIMEOUT_SECONDS` | `10.0` | Timeout in seconds for probing metadata and opening upstream streams. |
 | `ffmpeg_path` | `STREAMLINK_WEB_FFMPEG_PATH` | `null` | Optional explicit path to the `ffmpeg` binary (defaults to searching `PATH`). |
 | `hls_idle_timeout_seconds` | `STREAMLINK_WEB_HLS_IDLE_TIMEOUT_SECONDS` | `25.0` | Seconds before an idle on-demand local HLS session with no active clients is closed. |
 | `hls_startup_timeout_seconds` | `STREAMLINK_WEB_HLS_STARTUP_TIMEOUT_SECONDS` | `20.0` | Seconds to wait for `ffmpeg` to produce the initial local HLS segments before timing out. |
-| `streamlink_options` | `STREAMLINK_WEB_STREAMLINK_OPTIONS` | `{}` | Mapping of Streamlink session options (e.g. `{"twitch-disable-ads": true}`). |
+| `streamlink_options` | `STREAMLINK_WEB_STREAMLINK_OPTIONS` | `{"kick-low-latency": false, "twitch-low-latency": false, "hls-segment-stream-data": true, "hls-live-edge": 3}` | Streamlink session and plugin options. An explicit mapping replaces all defaults, including when set to `{}`. |
 | `plugin_dirs` | `STREAMLINK_WEB_PLUGIN_DIRS` | `[]` | Extra directories of custom Streamlink plugins loaded after bundled plugins (user plugins override bundled ones). |
 
 `streamlink-web` automatically loads bundled custom Streamlink plugins from `src/streamlink_web/plugins/` (including `worldsurfleague.com`), followed by any directories configured via `plugin_dirs`.
@@ -102,7 +102,7 @@ On the first startup after upgrading, existing favorites receive numbers startin
 
 ## Live delay and pauses
 
-The default target is **6 seconds** behind the local stream. To try **3.5 seconds**, set `"hls_live_sync_seconds": 3.5` in `config.json` or start the server with `STREAMLINK_WEB_HLS_LIVE_SYNC_SECONDS=3.5`. Restart after changing the setting. Source and Streamlink delay add to the local delay. FFmpeg cuts segments at keyframes, so long keyframe intervals or network jitter can cause more stalls at smaller targets.
+The default target is **7.5 seconds** behind the local stream. To try **3.5 seconds**, set `"hls_live_sync_seconds": 3.5` in `config.json` or start the server with `STREAMLINK_WEB_HLS_LIVE_SYNC_SECONDS=3.5`. Restart after changing the setting. Source and Streamlink delay add to the local delay. FFmpeg cuts segments at keyframes, so long keyframe intervals or network jitter can cause more stalls at smaller targets.
 
 With hls.js, the OSD shows estimated local **delay** and the amount of video buffered ahead (**buf**). During live playback the player can speed up to 1.1×. If delay exceeds the target by more than 4 seconds, it can seek forward without reconnecting.
 
