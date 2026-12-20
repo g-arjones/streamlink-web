@@ -1111,3 +1111,51 @@ def test_hls_only_legacy_favorites(tmp_path: Path) -> None:
         assert {"stream_url", "pipeline", "player_mode"}.isdisjoint(view)
         assert "default_pipeline" not in cfg.model_dump()
         assert client.get("/streams/old/stream.ts").status_code == 404
+
+
+def test_create_probe_metadata_contract(tmp_path: Path) -> None:
+    app = create_app(config=AppConfig(data_dir=tmp_path), streamlink_client=ApiFakeClient())
+    with TestClient(app) as client, client.websocket_connect("/ws") as ws:
+        assert ws.receive_json() == {"type": "snapshot", "streams": []}
+        url = "https://twitch.tv/alice"
+        meta = client.post("/api/probe", json={"url": url}).json()
+        payload = dict(url=url, name="My channel", quality="720p", channel_number=42)
+        response = client.post("/api/streams", json={**payload, "last_metadata": meta})
+        assert response.status_code == 201
+        view = response.json()
+        assert view["last_metadata"] == meta
+        assert all(view[k] == v for k, v in payload.items())
+        assert ws.receive_json() == {"type": "stream_updated", "stream": view}
+        assert client.get("/api/streams").json() == [view]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {},
+        {"last_metadata": None},
+        {"last_metadata": {"plugin": "twitch", "available_qualities": []}},
+    ],
+)
+def test_create_probe_metadata_optional(tmp_path: Path, extra: dict) -> None:
+    app = create_app(config=AppConfig(data_dir=tmp_path), streamlink_client=ApiFakeClient())
+    with TestClient(app) as client:
+        url = "https://twitch.tv/alice"
+        response = client.post("/api/streams", json={"url": url, **extra})
+        assert response.status_code == 201
+        meta = response.json()["last_metadata"]
+        if extra.get("last_metadata") is None:
+            assert meta is None
+        else:
+            assert meta["plugin"] == "twitch"
+            assert meta["available_qualities"] == []
+            assert all(meta[key] is None for key in ("author", "title", "category", "id"))
+
+
+def test_create_probe_metadata_invalid(tmp_path: Path) -> None:
+    app = create_app(config=AppConfig(data_dir=tmp_path), streamlink_client=ApiFakeClient())
+    with TestClient(app) as client:
+        url = "https://twitch.tv/alice"
+        invalid = {"url": url, "last_metadata": {"title": "Missing plugin"}}
+        assert client.post("/api/streams", json=invalid).status_code == 422
+        assert client.get("/api/streams").json() == []

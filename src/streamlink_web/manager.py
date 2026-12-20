@@ -262,6 +262,7 @@ class StreamManager:
             url=req.url,
             quality=quality,
             is_favorite=True,
+            last_metadata=req.last_metadata,
         )
         async with entry.lock:
             if self._shutting_down:
