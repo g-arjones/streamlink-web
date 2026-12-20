@@ -88,7 +88,14 @@ export function FavoriteModal({
   const [url, setUrl] = useState("");
   const [name, setName] = useState("");
   const [quality, setQuality] = useState("best");
-  const [probedMetadata, setProbedMetadata] = useState<StreamMetadata | null>(null);
+  const [preview, setPreview] = useState<{ url: string; metadata: StreamMetadata } | null>(null);
+  const probeGeneration = useRef(0);
+
+  function getCreateMetadata(trimmedUrl: string): StreamMetadata | null {
+    return preview?.url === trimmedUrl ? preview.metadata : null;
+  }
+
+  const probedMetadata = isEdit ? preview?.metadata : getCreateMetadata(url.trim());
   const [probing, setProbing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -117,6 +124,13 @@ export function FavoriteModal({
     [probedMetadata?.available_qualities, quality],
   );
 
+  function invalidateAddProbe(): void {
+    probeGeneration.current++;
+    setProbing(false);
+    setPreview(null);
+    setError(null);
+  }
+
   // Reset form state when modal opens.
   useEffect(() => {
     if (!opened) {
@@ -130,12 +144,17 @@ export function FavoriteModal({
     setName(stream?.name ?? "");
     setChannelDraft(null);
     setQuality(nextQuality);
-    setProbedMetadata(nextMeta);
+    setPreview(stream && nextMeta ? { url: stream.url, metadata: nextMeta } : null);
+    setProbing(false);
     setError(null);
     setActiveRow("url");
     setUrlCol(0);
     setActionsCol(0);
     setQualityPillIndex(findSelectedIndex(nextQualityOptions, nextQuality));
+    return () => {
+      // A later session may start with the very same URL.
+      probeGeneration.current++;
+    };
   }, [opened, stream]);
 
   // Save/restore document.activeElement across open/close.
@@ -208,15 +227,15 @@ export function FavoriteModal({
     }
 
     setError(null);
+    const generation = ++probeGeneration.current;
     setProbing(true);
     try {
       const metadata = await probeUrl({ url: trimmed });
-      setProbedMetadata(metadata);
-      if (!name.trim()) {
-        const autoName = metadata.author?.trim() || metadata.title?.trim() || "";
-        if (autoName) {
-          setName(autoName);
-        }
+      if (generation !== probeGeneration.current) return;
+      setPreview({ url: trimmed, metadata });
+      const autoName = metadata.author?.trim() || metadata.title?.trim();
+      if (autoName) {
+        setName((current) => ((isEdit ? name : current).trim() ? current : autoName));
       }
       setQuality((current) => {
         const resolved = resolveSupportedQuality(current, metadata.available_qualities);
@@ -225,9 +244,10 @@ export function FavoriteModal({
         return resolved;
       });
     } catch (err) {
+      if (generation !== probeGeneration.current) return;
       setError(getErrorMessage(err, "Failed to probe stream URL"));
     } finally {
-      setProbing(false);
+      if (generation === probeGeneration.current) setProbing(false);
     }
   }
 
@@ -242,7 +262,9 @@ export function FavoriteModal({
     setError(null);
     setSaving(true);
     try {
+      const metadata = isEdit ? null : getCreateMetadata(trimmedUrl);
       const payload = {
+        ...(metadata && { last_metadata: metadata }),
         name: name.trim() || null,
         url: trimmedUrl,
         quality,
@@ -425,10 +447,13 @@ export function FavoriteModal({
                   placeholder="https://twitch.tv/channel"
                   value={url}
                   onChange={(event) => {
-                    setUrl(event.currentTarget.value);
-                    if (probedMetadata) {
-                      setProbedMetadata(null);
+                    const nextUrl = event.currentTarget.value;
+                    if (isEdit) {
+                      setPreview(null);
+                    } else if (nextUrl.trim() !== url.trim()) {
+                      invalidateAddProbe();
                     }
+                    setUrl(nextUrl);
                   }}
                   onFocus={() => {
                     setActiveRow("url");
@@ -459,7 +484,7 @@ export function FavoriteModal({
             {probedMetadata && (
               <div className="cinema-meta-strip">
                 <span className="cinema-badge cinema-badge--accent">{probedMetadata.plugin}</span>
-                {probedMetadata.author && (
+                {probedMetadata.author?.trim() && (
                   <span className="cinema-badge">{probedMetadata.author}</span>
                 )}
                 {probedMetadata.category && (

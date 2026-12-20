@@ -1,8 +1,8 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "../api/client";
-import type { StreamView } from "../api/types";
+import type { StreamMetadata, StreamView } from "../api/types";
 import { FavoriteModal } from "../components/FavoriteModal";
 
 vi.mock("../api/client");
@@ -48,6 +48,15 @@ describe("FavoriteModal", () => {
     document.body.appendChild(trigger);
     trigger.focus();
 
+    const secondMetadata = {
+      plugin: "youtube",
+      id: "2",
+      author: null,
+      title: "Second Stream Title",
+      category: "News",
+      available_qualities: ["480p", "best"],
+      probed_at: "2026-12-05T12:01:00Z",
+    };
     vi.mocked(api.probeUrl)
       .mockResolvedValueOnce({
         plugin: "twitch",
@@ -58,15 +67,7 @@ describe("FavoriteModal", () => {
         available_qualities: ["1080p60", "720p60", "best"],
         probed_at: "2026-12-05T12:00:00Z",
       })
-      .mockResolvedValueOnce({
-        plugin: "youtube",
-        id: "2",
-        author: null,
-        title: "Second Stream Title",
-        category: "News",
-        available_qualities: ["480p", "best"],
-        probed_at: "2026-12-05T12:01:00Z",
-      });
+      .mockResolvedValueOnce(secondMetadata);
 
     vi.mocked(api.createStream).mockResolvedValue({
       ...existingFavorite,
@@ -116,6 +117,7 @@ describe("FavoriteModal", () => {
       expect(api.createStream).toHaveBeenCalledWith({
         name: "FirstAuthor",
         url: "https://youtube.com/@second",
+        last_metadata: secondMetadata,
         quality: "best",
       }),
     );
@@ -139,7 +141,11 @@ describe("FavoriteModal", () => {
     expect(screen.getByLabelText(/^name$/i)).toHaveValue("Existing Channel");
     expect(screen.getByRole("combobox", { name: /^quality$/i })).toHaveValue("720p60");
 
+    vi.mocked(api.probeUrl).mockResolvedValueOnce(metaB);
+    await user.click(screen.getByRole("button", { name: /probe/i }));
+    expect(await screen.findByText("Title B")).toBeVisible();
     await user.click(screen.getByRole("button", { name: /save changes/i }));
+    expect(vi.mocked(api.updateStream).mock.calls[0][1]).not.toHaveProperty("last_metadata");
     expect(api.updateStream).toHaveBeenCalledWith("fav-1", {
       name: "Existing Channel",
       url: "https://twitch.tv/existing",
@@ -404,5 +410,224 @@ describe("FavoriteModal", () => {
     window.dispatchEvent(new PopStateEvent("popstate", { state: null }));
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(window.location.pathname).toBe("/");
+  });
+});
+
+const urlA = "https://twitch.tv/a";
+const urlB = "https://twitch.tv/b";
+const metaA: StreamMetadata = {
+  ...existingFavorite.last_metadata!,
+  id: "a",
+  title: "Title A",
+  author: "Author A",
+  available_qualities: ["480p", "best"],
+};
+const metaB: StreamMetadata = {
+  ...existingFavorite.last_metadata!,
+  id: "b",
+  title: "Title B",
+  author: "Author B",
+};
+
+function pendingProbe() {
+  let resolve!: (value: StreamMetadata) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<StreamMetadata>((ok, fail) => {
+    resolve = ok;
+    reject = fail;
+  });
+  vi.mocked(api.probeUrl).mockReturnValueOnce(promise);
+  return { resolve, reject };
+}
+
+function openAdd(tvMode = false) {
+  const props = { tvMode, onClose: vi.fn() };
+  const { rerender } = render(<FavoriteModal {...props} opened />);
+  const changeUrl = (value: string) =>
+    fireEvent.change(screen.getByLabelText(/stream url/i), { target: { value } });
+  changeUrl(urlA);
+  return {
+    changeUrl,
+    reopen() {
+      rerender(<FavoriteModal {...props} opened={false} />);
+      rerender(<FavoriteModal {...props} opened />);
+      changeUrl(urlA);
+    },
+    probe: () => fireEvent.click(screen.getByRole("button", { name: /probe/i })),
+    name: () => screen.getByLabelText(/^name$/i),
+    save: () => fireEvent.click(screen.getByRole("button", { name: /save favorite/i })),
+  };
+}
+
+describe("Add Favorite probe", () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    vi.mocked(api.createStream).mockResolvedValue(existingFavorite);
+  });
+
+  it.each([
+    "early success",
+    "early error",
+    "late success",
+    "late error",
+    "return to A",
+    "reopen",
+    "B error",
+  ])("ignores obsolete probes: %s", async (scenario) => {
+    const old = pendingProbe();
+    const current = pendingProbe();
+    const form = openAdd();
+    form.probe();
+    form.changeUrl(urlB);
+    if (scenario === "return to A") form.changeUrl(urlA);
+    if (scenario === "reopen") form.reopen();
+    const button = screen.getByRole("button", { name: /probe/i });
+    expect(button).toBeEnabled();
+    form.probe();
+    const settleOld = () =>
+      act(async () => {
+        if (scenario === "early error" || scenario === "late error")
+          old.reject(new Error("A failed"));
+        else old.resolve(metaA);
+      });
+    if (scenario.startsWith("early")) {
+      await settleOld();
+      expect(button).toBeDisabled();
+      expect(form.name()).toHaveValue("");
+      expect(screen.queryByRole("alert")).toBeNull();
+    }
+    await act(async () => {
+      if (scenario === "B error") current.reject(new Error("B failed"));
+      else current.resolve(metaB);
+    });
+    if (!scenario.startsWith("early")) await settleOld();
+    expect(screen.queryByText("Title A")).toBeNull();
+    expect(screen.queryByRole("option", { name: "480p" })).toBeNull();
+    if (scenario === "B error") {
+      expect(screen.getByRole("alert")).toHaveTextContent("B failed");
+      expect(form.name()).toHaveValue("");
+    } else {
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(screen.getByText("Title B")).toBeVisible();
+      expect(form.name()).toHaveValue("Author B");
+    }
+  });
+
+  it("keeps manual name and current preview", async () => {
+    const first = pendingProbe();
+    const form = openAdd();
+    form.probe();
+    fireEvent.change(form.name(), { target: { value: "Mine" } });
+    await act(async () => first.resolve(metaA));
+    expect(form.name()).toHaveValue("Mine");
+    form.changeUrl(" " + urlA + " ");
+    vi.mocked(api.probeUrl).mockRejectedValueOnce(new Error("Retry failed"));
+    form.probe();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Retry failed");
+    expect(screen.getByText("Title A")).toBeVisible();
+  });
+
+  it.each([null, "Title"])("uses available fields with title %s", async (title) => {
+    const first = pendingProbe();
+    const form = openAdd();
+    form.probe();
+    await act(async () =>
+      first.resolve({
+        ...metaA,
+        title,
+        author: title ? "  " : null,
+        category: null,
+        available_qualities: [],
+      }),
+    );
+    expect(form.name()).toHaveValue(title ?? "");
+    expect(
+      screen.getByText("twitch").parentElement?.querySelectorAll(".cinema-badge"),
+    ).toHaveLength(1);
+    const select = screen.getByRole<HTMLSelectElement>("combobox");
+    expect(Array.from(select.options, (o) => o.value)).toEqual(["best", "worst"]);
+  });
+  it.each([
+    { tv: false, retry: "none" },
+    { tv: true, retry: "none" },
+    { tv: false, retry: "failed" },
+    { tv: true, retry: "pending" },
+    { tv: false, retry: "success" },
+  ])(
+    "submits only the matching successful preview (tv=$tv, retry=$retry)",
+    async ({ tv, retry }) => {
+      const old = pendingProbe();
+      const current = pendingProbe();
+      const form = openAdd(tv);
+      form.probe();
+      form.changeUrl(urlB);
+      form.probe();
+      await act(async () => current.resolve(metaB));
+      await act(async () => old.resolve(metaA));
+      form.changeUrl(" " + urlB + " ");
+      fireEvent.change(form.name(), { target: { value: "Mine" } });
+      fireEvent.change(screen.getByLabelText("Channel number"), { target: { value: "42" } });
+      const newer = { ...metaB, title: "New title", probed_at: "2026-12-19T12:34:56Z" };
+      const next = pendingProbe();
+      if (retry !== "none") form.probe();
+      if (retry === "failed") await act(async () => next.reject(new Error("failed")));
+      if (retry === "success") await act(async () => next.resolve(newer));
+      await act(async () => {
+        form.save();
+      });
+      if (retry === "pending") await act(async () => next.resolve(newer));
+      expect(api.createStream).toHaveBeenCalledTimes(1);
+      expect(api.createStream).toHaveBeenCalledWith({
+        url: urlB,
+        name: "Mine",
+        quality: "best",
+        channel_number: 42,
+        last_metadata: retry === "success" ? newer : metaB,
+      });
+      expect(api.updateStream).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    "skipped",
+    "failed",
+    "pending",
+    "delayed",
+    "round trip",
+    "path",
+    "query",
+    "fragment",
+    "reopened",
+  ])("saves without a current preview: %s", async (scenario) => {
+    const first = pendingProbe();
+    const form = openAdd();
+    if (scenario !== "skipped") form.probe();
+    if (scenario === "failed") await act(async () => first.reject(new Error("offline")));
+    if (["round trip", "path", "query", "fragment", "reopened"].includes(scenario))
+      await act(async () => first.resolve(metaA));
+    if (scenario === "round trip") form.changeUrl(urlB);
+    if (scenario === "reopened") form.reopen();
+    const urls: Record<string, string> = {
+      delayed: urlB,
+      path: urlB,
+      query: urlA + "?x=1",
+      fragment: urlA + "#clip",
+    };
+    const currentUrl = urls[scenario] ?? urlA;
+    form.changeUrl(currentUrl);
+    fireEvent.change(form.name(), { target: { value: "Mine" } });
+    await act(async () => {
+      form.save();
+    });
+    if (scenario === "pending" || scenario === "delayed")
+      await act(async () => first.resolve(metaA));
+    expect(api.probeUrl).toHaveBeenCalledTimes(scenario === "skipped" ? 0 : 1);
+    expect(api.createStream).toHaveBeenCalledWith({
+      url: currentUrl,
+      name: "Mine",
+      quality: "best",
+    });
+    expect(api.createStream).toHaveBeenCalledTimes(1);
+    expect(api.updateStream).not.toHaveBeenCalled();
   });
 });

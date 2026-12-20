@@ -782,3 +782,73 @@ test("HLS catches up after starvation and preserves a deliberate pause until Go 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("favorite probe survives restart", async ({ browser, page }) => {
+  const port = await getFreePort();
+  const dataDir = mkdtempSync(join(tmpdir(), "streamlink-web-probe-"));
+  const tv = await browser.newPage({ userAgent: WEBOS_USER_AGENT });
+  let server: RunningServer | undefined;
+  try {
+    server = await startE2eServer(port, dataDir);
+    const { baseUrl } = server;
+    const pages = [page, tv];
+    await Promise.all(pages.map((p) => p.goto(baseUrl)));
+    for (const p of pages) await expect(p.getByText("Connected", { exact: true })).toBeVisible();
+    const posts: string[] = [];
+    page.on("request", (request) => {
+      if (request.method() === "POST") posts.push(new URL(request.url()).pathname);
+    });
+    const url = "https://twitch.tv/e2echan";
+    await page.getByRole("button", { name: "Add Favorite" }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByLabel(/^Stream URL/).fill(url);
+    const response = page.waitForResponse(baseUrl + "/api/probe");
+    await dialog.getByRole("button", { name: "Probe" }).click();
+    const probe = await (await response).json();
+    await expect(dialog.getByLabel("Name")).toHaveValue("e2echan");
+    await dialog.getByLabel("Name").fill("Mine");
+    await dialog.getByLabel("Quality").selectOption("720p60");
+    await dialog.getByRole("button", { name: "Save Favorite" }).click();
+    await expect(dialog).toBeHidden();
+
+    async function checkFavorite() {
+      const listed = await (await page.request.get(baseUrl + "/api/streams")).json();
+      expect(listed).toHaveLength(1);
+      expect(listed[0]).toMatchObject({ url, name: "Mine", quality: "720p60" });
+      expect(listed[0].last_metadata).toEqual(probe);
+      for (const p of pages) {
+        await expect(p.getByRole("heading", { name: "Mine", exact: true })).toBeVisible();
+        await expect(p.getByText("E2E Live Test Stream", { exact: true })).toBeVisible();
+      }
+    }
+    await checkFavorite();
+    await Promise.all(pages.map((p) => p.reload()));
+    await checkFavorite();
+    await server.stop();
+    server = await startE2eServer(port, dataDir);
+    await Promise.all(pages.map((p) => p.reload()));
+    await checkFavorite();
+    await page.getByRole("button", { name: "Edit Mine" }).click();
+    for (const label of ["twitch", "e2echan", "Testing"])
+      await expect(dialog.getByText(label, { exact: true })).toBeVisible();
+    await expect(dialog.getByLabel("Quality").locator("option")).toHaveText([
+      "1080p60",
+      "720p60",
+      "best",
+      "worst",
+    ]);
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    expect(posts).toEqual(["/api/probe", "/api/streams"]);
+    const secondUrl = "https://twitch.tv/partial";
+    const result = await page.request.post(baseUrl + "/api/streams", {
+      data: { name: "Partial", url: secondUrl, last_metadata: { plugin: "twitch" } },
+    });
+    expect(result.status()).toBe(201);
+    await tv.getByRole("button", { name: /Partial/ }).focus();
+    for (const p of pages) await expect(p.getByText(secondUrl, { exact: true })).toBeVisible();
+  } finally {
+    await tv.close();
+    await server?.stop();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});

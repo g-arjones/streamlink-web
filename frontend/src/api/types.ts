@@ -24,6 +24,7 @@ export interface StreamView {
 }
 
 export interface CreateStreamRequest {
+  last_metadata?: StreamMetadata | null;
   channel_number?: number;
   name?: string | null;
   url: string;

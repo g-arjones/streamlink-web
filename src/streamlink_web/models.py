@@ -111,6 +111,7 @@ class CreateStreamRequest(ChannelAssignment):
     name: OptionalNameStr = None
     url: HttpUrlStr
     quality: str = "best"
+    last_metadata: StreamMetadata | None = None
 
 
 class UpdateStreamRequest(ChannelAssignment):

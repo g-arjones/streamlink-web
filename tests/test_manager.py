@@ -1097,12 +1097,15 @@ async def test_colliding_channel_create_publishes_only_after_save(tmp_path, monk
         await original_save(state)
 
     monkeypatch.setattr(store, "save", observe_save)
+    meta = StreamMetadata(plugin="twitch", title="Preview")
     created = await mgr.create_favorite(
-        CreateStreamRequest(url="https://twitch.tv/new", channel_number=200)
+        CreateStreamRequest(url="https://twitch.tv/new", channel_number=200, last_metadata=meta)
     )
     assert during == [[200, 201]]
     assert [s.channel_number for s in mgr.list_streams()] == [200, 201, 202]
     assert ws.events[-1]["streams"][0]["id"] == created.id
+    assert ws.events[-1]["streams"][0]["last_metadata"] == meta.model_dump(mode="json")
+    assert (await store.load()).streams[0].last_metadata == meta
     await mgr.shutdown()
 
 
@@ -1128,3 +1131,36 @@ async def test_failed_channel_delete_keeps_the_last_committed_snapshot(tmp_path,
     assert mgr.list_streams() == [stream]
     assert ws.events == before
     await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_create_probe_metadata_restart(tmp_path) -> None:
+    cfg = AppConfig(data_dir=tmp_path)
+    store = StateStore(tmp_path / "state.json")
+    client = FakeClient()
+    mgr = StreamManager(cfg, store, client, RecordingWs())
+    await mgr.startup()
+    meta = StreamMetadata(
+        plugin="twitch", id="source", title="Preview", category="News", available_qualities=["best"]
+    )
+    created = await mgr.create_favorite(
+        CreateStreamRequest(url="https://twitch.tv/alice", last_metadata=meta)
+    )
+    assert created.id != meta.id
+    assert (await store.load()).streams[0].last_metadata == meta
+    await mgr.shutdown()
+
+    client2 = FakeClient()
+    mgr2 = StreamManager(cfg, store, client2, RecordingWs())
+    await mgr2.startup()
+    assert mgr2.get_stream(created.id).last_metadata == meta
+    assert client.probe_calls == client2.probe_calls == []
+    assert client.open_calls == client2.open_calls == 0
+    renamed = await mgr2.update_stream(created.id, UpdateStreamRequest(name="Mine"))
+    assert renamed.last_metadata == meta
+    fresh = await mgr2.probe_stream(created.id)
+    assert fresh.last_metadata is not None and fresh.last_metadata != meta
+    assert (await store.load()).streams[0].last_metadata == fresh.last_metadata
+    changed = await mgr2.update_stream(created.id, UpdateStreamRequest(url="https://twitch.tv/bob"))
+    assert changed.last_metadata is None
+    await mgr2.shutdown()
