@@ -253,7 +253,7 @@ describe("StandardDashboard", () => {
     vi.mocked(api.updateStream).mockResolvedValue({ ...favWatching, quality: "720p60" });
     vi.mocked(api.probeStream).mockResolvedValue(favWatching);
     vi.mocked(api.deleteStream).mockResolvedValue(undefined);
-    vi.mocked(api.probeUrl).mockResolvedValue({
+    const newsMetadata = {
       plugin: "youtube",
       id: "yt1",
       author: "NewsChannel",
@@ -261,7 +261,8 @@ describe("StandardDashboard", () => {
       category: "News",
       available_qualities: ["1080p", "best"],
       probed_at: "2026-12-03T12:00:00Z",
-    });
+    };
+    vi.mocked(api.probeUrl).mockResolvedValue(newsMetadata);
     vi.mocked(api.createStream).mockResolvedValue({
       ...favIdle,
       id: "f3",
@@ -310,6 +311,7 @@ describe("StandardDashboard", () => {
     await waitFor(() =>
       expect(api.createStream).toHaveBeenCalledWith({
         name: "NewsChannel",
+        last_metadata: newsMetadata,
         url: "https://youtube.com/@news",
         quality: "best",
       }),

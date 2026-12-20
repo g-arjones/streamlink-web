@@ -262,7 +262,9 @@ export function FavoriteModal({
     setError(null);
     setSaving(true);
     try {
+      const metadata = isEdit ? null : getCreateMetadata(trimmedUrl);
       const payload = {
+        ...(metadata && { last_metadata: metadata }),
         name: name.trim() || null,
         url: trimmedUrl,
         quality,
