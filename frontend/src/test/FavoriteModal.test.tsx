@@ -1,8 +1,8 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "../api/client";
-import type { StreamView } from "../api/types";
+import type { StreamMetadata, StreamView } from "../api/types";
 import { FavoriteModal } from "../components/FavoriteModal";
 
 vi.mock("../api/client");
@@ -404,5 +404,141 @@ describe("FavoriteModal", () => {
     window.dispatchEvent(new PopStateEvent("popstate", { state: null }));
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(window.location.pathname).toBe("/");
+  });
+});
+
+const urlA = "https://twitch.tv/a";
+const urlB = "https://twitch.tv/b";
+const metaA: StreamMetadata = {
+  ...existingFavorite.last_metadata!,
+  id: "a",
+  title: "Title A",
+  author: "Author A",
+  available_qualities: ["480p", "best"],
+};
+const metaB: StreamMetadata = {
+  ...existingFavorite.last_metadata!,
+  id: "b",
+  title: "Title B",
+  author: "Author B",
+};
+
+function pendingProbe() {
+  let resolve!: (value: StreamMetadata) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<StreamMetadata>((ok, fail) => {
+    resolve = ok;
+    reject = fail;
+  });
+  vi.mocked(api.probeUrl).mockReturnValueOnce(promise);
+  return { resolve, reject };
+}
+
+function openAdd(tvMode = false) {
+  const props = { tvMode, onClose: vi.fn() };
+  const { rerender } = render(<FavoriteModal {...props} opened />);
+  const changeUrl = (value: string) =>
+    fireEvent.change(screen.getByLabelText(/stream url/i), { target: { value } });
+  changeUrl(urlA);
+  return {
+    changeUrl,
+    reopen() {
+      rerender(<FavoriteModal {...props} opened={false} />);
+      rerender(<FavoriteModal {...props} opened />);
+      changeUrl(urlA);
+    },
+    probe: () => fireEvent.click(screen.getByRole("button", { name: /probe/i })),
+    name: () => screen.getByLabelText(/^name$/i),
+    save: () => fireEvent.click(screen.getByRole("button", { name: /save favorite/i })),
+  };
+}
+
+describe("Add Favorite probe", () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    vi.mocked(api.createStream).mockResolvedValue(existingFavorite);
+  });
+
+  it.each([
+    "early success",
+    "early error",
+    "late success",
+    "late error",
+    "return to A",
+    "reopen",
+    "B error",
+  ])("ignores obsolete probes: %s", async (scenario) => {
+    const old = pendingProbe();
+    const current = pendingProbe();
+    const form = openAdd();
+    form.probe();
+    form.changeUrl(urlB);
+    if (scenario === "return to A") form.changeUrl(urlA);
+    if (scenario === "reopen") form.reopen();
+    const button = screen.getByRole("button", { name: /probe/i });
+    expect(button).toBeEnabled();
+    form.probe();
+    const settleOld = () =>
+      act(async () => {
+        if (scenario === "early error" || scenario === "late error")
+          old.reject(new Error("A failed"));
+        else old.resolve(metaA);
+      });
+    if (scenario.startsWith("early")) {
+      await settleOld();
+      expect(button).toBeDisabled();
+      expect(form.name()).toHaveValue("");
+      expect(screen.queryByRole("alert")).toBeNull();
+    }
+    await act(async () => {
+      if (scenario === "B error") current.reject(new Error("B failed"));
+      else current.resolve(metaB);
+    });
+    if (!scenario.startsWith("early")) await settleOld();
+    expect(screen.queryByText("Title A")).toBeNull();
+    expect(screen.queryByRole("option", { name: "480p" })).toBeNull();
+    if (scenario === "B error") {
+      expect(screen.getByRole("alert")).toHaveTextContent("B failed");
+      expect(form.name()).toHaveValue("");
+    } else {
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(screen.getByText("Title B")).toBeVisible();
+      expect(form.name()).toHaveValue("Author B");
+    }
+  });
+
+  it("keeps manual name and current preview", async () => {
+    const first = pendingProbe();
+    const form = openAdd();
+    form.probe();
+    fireEvent.change(form.name(), { target: { value: "Mine" } });
+    await act(async () => first.resolve(metaA));
+    expect(form.name()).toHaveValue("Mine");
+    form.changeUrl(" " + urlA + " ");
+    vi.mocked(api.probeUrl).mockRejectedValueOnce(new Error("Retry failed"));
+    form.probe();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Retry failed");
+    expect(screen.getByText("Title A")).toBeVisible();
+  });
+
+  it.each([null, "Title"])("uses available fields with title %s", async (title) => {
+    const first = pendingProbe();
+    const form = openAdd();
+    form.probe();
+    await act(async () =>
+      first.resolve({
+        ...metaA,
+        title,
+        author: title ? "  " : null,
+        category: null,
+        available_qualities: [],
+      }),
+    );
+    expect(form.name()).toHaveValue(title ?? "");
+    expect(
+      screen.getByText("twitch").parentElement?.querySelectorAll(".cinema-badge"),
+    ).toHaveLength(1);
+    const select = screen.getByRole<HTMLSelectElement>("combobox");
+    expect(Array.from(select.options, (o) => o.value)).toEqual(["best", "worst"]);
   });
 });
